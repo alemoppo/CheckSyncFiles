@@ -26,6 +26,7 @@
 #include "Filesystem/PathUtil.h"
 #include "Profiling/HashProfile.h"
 #include "ScanController.h"
+#include "Sync/SyncConfirm.h"
 #include "Sync/SyncExecutor.h"
 #include "Sync/SyncPlan.h"
 #include "UI/Utf.h"
@@ -1746,29 +1747,6 @@ void AppUI::RequestSyncAction(const CtxMenuItem& item) {
     dirty_.store(true);
 }
 
-std::wstring SyncConfirmText(const bv::sync::SyncPlan& plan, const std::wstring& heading) {
-    const auto& s = plan.summary;
-    std::wstring t = heading + L"\n\n";
-    t += L"File da copiare: " + std::to_wstring(s.copyFiles) + L"\n";
-    t += L"File da sostituire: " + std::to_wstring(s.replaceFiles) + L"\n";
-    t += L"File da eliminare: " + std::to_wstring(s.deleteFiles) + L"\n";
-    t += L"Cartelle da creare: " + std::to_wstring(s.createDirs) + L"\n";
-    t += L"Cartelle da eliminare: " + std::to_wstring(s.deleteDirs) + L"\n";
-    t += L"Link da creare: " + std::to_wstring(s.createLinks) +
-         L"   da sostituire: " + std::to_wstring(s.replaceLinks) +
-         L"   da eliminare: " + std::to_wstring(s.deleteLinks) + L"\n";
-    t += L"Bytes stimati in ingresso: " + std::to_wstring(s.bytesToCopy) + L"\n";
-    if (!plan.skipped.empty()) {
-        t += L"\nNon sincronizzabili (" + std::to_wstring(plan.skipped.size()) + L"):";
-        for (size_t i = 0; i < plan.skipped.size() && i < 8; ++i) {
-            t += L"\n- " + pathutil::FromUtf8(plan.skipped[i]);
-        }
-        if (plan.skipped.size() > 8) t += L"\n- ...";
-    }
-    t += L"\n\nProcedere? Eliminazioni e sostituzioni non si possono annullare.";
-    return t;
-}
-
 void AppUI::onSyncAll() {
     if (resultsOffline_) {
         localNote_ = L"Sincronizzazione non disponibile: i risultati vengono da uno "
@@ -1802,7 +1780,7 @@ void AppUI::onSyncAll() {
         return;
     }
     if (MessageBoxW(nullptr,
-                    SyncConfirmText(plan, L"Sincronizza tutto: rendi B uguale ad A.").c_str(),
+                    sync::SyncConfirmText(plan, L"Sincronizza tutto: rendi B uguale ad A.").c_str(),
                     L"Sincronizza tutto (A -> B)",
                     MB_OKCANCEL | MB_ICONWARNING) != IDOK) {
         dirty_.store(true);
@@ -1855,7 +1833,7 @@ void AppUI::onSyncSelection(bool toA) {
         (toA ? L"A uguale a B." : L"B uguale ad A.");
     const std::wstring title =
         toA ? L"Sincronizza selezionati (B -> A)" : L"Sincronizza selezionati (A -> B)";
-    if (MessageBoxW(nullptr, SyncConfirmText(plan, heading).c_str(), title.c_str(),
+    if (MessageBoxW(nullptr, sync::SyncConfirmText(plan, heading).c_str(), title.c_str(),
                     MB_OKCANCEL | MB_ICONWARNING) != IDOK) {
         dirty_.store(true);
         return;

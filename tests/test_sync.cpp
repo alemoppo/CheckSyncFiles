@@ -16,6 +16,7 @@
 #include "Filesystem/PathUtil.h"
 #include "Filesystem/ReparsePoint.h"
 #include "ScanOrchestrator.h"
+#include "Sync/SyncConfirm.h"
 #include "Sync/SyncExecutor.h"
 #include "Sync/SyncFs.h"
 #include "Sync/SyncPath.h"
@@ -1468,5 +1469,55 @@ TEST("sync-resultset: batch applier matches the row-by-row loop (randomized, fix
               << "  loop : " << dLoop << "  batch: " << dBatch;
             test::ReportFailure(__FILE__, __LINE__, m.str());
         }
+    }
+});
+
+// ---------------------------------------------------------------------------
+// M3: the confirm dialog warns about pending deletes only for B->A plans
+// (sourceIsA == false), where deletion happens on the A side. A->B plans and
+// "Sincronizza tutto" keep the identical text as before.
+// ---------------------------------------------------------------------------
+
+TEST("sync-confirm: B->A delete warning is singular/plural and A->B stays identical", [] {
+    // B->A with deletes: the ATTENZIONE line totals files+dirs+links.
+    {
+        SyncPlan p;
+        p.sourceIsA = false; // B -> A
+        p.summary.deleteFiles = 2;
+        p.summary.deleteDirs = 1;
+        p.summary.deleteLinks = 0;
+        const std::wstring t = SyncConfirmText(p, L"Sincronizza selezionati");
+        CHECK(t.find(L"ATTENZIONE: 3 elementi verranno eliminati in A.\n") !=
+              std::wstring::npos);
+    }
+    // Exactly one element -> singular phrasing.
+    {
+        SyncPlan p;
+        p.sourceIsA = false;
+        p.summary.deleteDirs = 1;
+        const std::wstring t = SyncConfirmText(p, L"Sincronizza selezionati");
+        CHECK(t.find(L"ATTENZIONE: 1 elemento verrà eliminato in A.\n") !=
+              std::wstring::npos);
+        CHECK(t.find(L"elementi verranno") == std::wstring::npos);
+    }
+    // B->A with NO deletes -> no warning line at all.
+    {
+        SyncPlan p;
+        p.sourceIsA = false;
+        p.summary.copyFiles = 4;
+        const std::wstring t = SyncConfirmText(p, L"Sincronizza selezionati");
+        CHECK(t.find(L"ATTENZIONE") == std::wstring::npos);
+    }
+    // A->B with the same deletes -> identical to the pre-M3 text (no warning).
+    {
+        SyncPlan p;
+        p.sourceIsA = true; // A -> B
+        p.summary.deleteFiles = 2;
+        p.summary.deleteDirs = 1;
+        const std::wstring t = SyncConfirmText(p, L"Sincronizza tutto");
+        CHECK(t.find(L"ATTENZIONE") == std::wstring::npos);
+        // The count lines are still present, unchanged.
+        CHECK(t.find(L"File da eliminare: 2\n") != std::wstring::npos);
+        CHECK(t.find(L"Cartelle da eliminare: 1\n") != std::wstring::npos);
     }
 });

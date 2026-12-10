@@ -8,6 +8,7 @@ add_library(bv_core STATIC
   Filesystem/PathUtil.cpp
   Filesystem/ReparsePoint.cpp
   Sync/SyncAction.cpp
+  Sync/SyncConfirm.cpp
   Sync/SyncExecutor.cpp
   Sync/SyncFs.cpp
   Sync/SyncPath.cpp
