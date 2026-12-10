@@ -21,6 +21,12 @@ namespace bv::ui {
 // to the view layer: forward-declared only so TipControlIdAt can name it).
 struct Layout;
 
+// M6: group-sync availability. None = usable; otherwise the reason (Busy:
+// a scan/verify/sync is running; Offline: results come from a snapshot;
+// NoResults: no completed live comparison). onSyncSelection shows the
+// matching note; the buttons render disabled unless None.
+enum class SyncBlock { None, Busy, Offline, NoResults };
+
 // SDL3 GUI for BackupVerifier (Phase 2). This class is ONLY the view layer: it
 // renders the orchestrator state and forwards input events to it. All scan
 // logic (inputs, worker thread, cancellation, results, export) lives in
@@ -110,8 +116,12 @@ private:
     // requested direction (toA == false is A -> B, true is B -> A), with the
     // usual confirmation and report.
     void onSyncSelection(bool toA);
+    // M6: current group-sync blocker (None = usable). Single source of truth
+    // shared by render, OnMouseDown and onSyncSelection: same checks in the
+    // same order as the notes below, so they can never disagree.
+    SyncBlock GroupSyncBlock(const bv::ScanOrchestrator::UiSnapshot& st) const;
 
-    void DrawResultsList(int yList, int listBottom);
+    void DrawResultsList(int yList, int listBottom, bool selectionEnabled);
     // "Tempistiche" view: slowest directories of the cached run, read-only
     // from uiDirTiming_ (never recomputed here). Dedicated drawing, separate
     // from DrawResultsList: different dataset, no scrolling model shared.

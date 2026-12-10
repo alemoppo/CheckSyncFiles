@@ -1353,10 +1353,11 @@ void AppUI::OnMouseDown(int mx, int my) {
     }
 
     // Multi-selection bar above the list: select all visible, clear, or sync
-    // the checked rows in either direction. Selection itself stays usable
-    // while the engine runs; only the sync buttons wait for idle.
+    // the checked rows in either direction. M6: while a scan runs selection
+    // is locked (existing checks stay, nothing changes); group sync follows
+    // GroupSyncBlock, the same predicate as render and onSyncSelection.
     {
-        const bool listSelectable = filter_ != kFilterTimings &&
+        const bool listSelectable = !st.running && filter_ != kFilterTimings &&
                                     filter_ != kFilterIdentical &&
                                     !filteredCache_.empty();
         if (listSelectable && hit(mx, my, L.selAllBtn)) {
@@ -1364,13 +1365,12 @@ void AppUI::OnMouseDown(int mx, int my) {
             dirty_.store(true);
             return;
         }
-        if (!selectedRels_.empty() && hit(mx, my, L.selNoneBtn)) {
+        if (!st.running && !selectedRels_.empty() && hit(mx, my, L.selNoneBtn)) {
             ClearRowSelection();
             dirty_.store(true);
             return;
         }
-        const bool groupReady = !st.running && !st.verifyRunning && !st.syncRunning;
-        if (groupReady && !selectedRels_.empty()) {
+        if (GroupSyncBlock(st) == SyncBlock::None && !selectedRels_.empty()) {
             if (hit(mx, my, L.syncSelABBtn)) {
                 onSyncSelection(/*toA=*/false);
                 return;
@@ -1383,8 +1383,9 @@ void AppUI::OnMouseDown(int mx, int my) {
     }
 
     // Results-list row checkboxes: fixed left gutter; the path/status text
-    // scrolls horizontally but the checkbox does not.
-    if (filter_ != kFilterTimings && filter_ != kFilterIdentical &&
+    // scrolls horizontally but the checkbox does not. M6: locked (inert) while
+    // a scan runs; the checks already set stay visible.
+    if (!st.running && filter_ != kFilterTimings && filter_ != kFilterIdentical &&
         !filteredCache_.empty()) {
         const int areaH = L.listBottom - L.yList;
         const int visible = areaH / kRowH;
@@ -1837,23 +1838,25 @@ void AppUI::onSyncAll() {
 }
 
 void AppUI::onSyncSelection(bool toA) {
-    if (resultsOffline_) {
-        localNote_ = L"Sincronizzazione non disponibile: i risultati vengono da uno "
-                     L"snapshot (lato A non live).";
-        dirty_.store(true);
-        return;
-    }
     const bv::ScanOrchestrator::UiSnapshot st = orch_.snapshot();
-    if (st.running || st.verifyRunning || st.syncRunning) {
-        localNote_ = L"Attendi il termine dell'operazione in corso.";
-        dirty_.store(true);
-        return;
-    }
-    if (!st.resultsReady || !st.sourceOk || !st.destinationOk ||
-        resultsSourceRoot_.empty() || resultsDestRoot_.empty()) {
-        localNote_ = L"Serve un confronto completato tra cartelle live.";
-        dirty_.store(true);
-        return;
+    // M6: one predicate for buttons, hit-testing and this doer; notes are the
+    // pre-M6 strings, in the same order (offline first, then busy).
+    switch (GroupSyncBlock(st)) {
+        case SyncBlock::Offline:
+            localNote_ = L"Sincronizzazione non disponibile: i risultati vengono da uno "
+                         L"snapshot (lato A non live).";
+            dirty_.store(true);
+            return;
+        case SyncBlock::Busy:
+            localNote_ = L"Attendi il termine dell'operazione in corso.";
+            dirty_.store(true);
+            return;
+        case SyncBlock::NoResults:
+            localNote_ = L"Serve un confronto completato tra cartelle live.";
+            dirty_.store(true);
+            return;
+        case SyncBlock::None:
+            break;
     }
     const std::vector<std::wstring> rels = SelectedRelPaths();
     if (rels.empty()) {
@@ -1887,6 +1890,18 @@ void AppUI::onSyncSelection(bool toA) {
         localNote_ = L"Attendi il termine dell'operazione in corso.";
     }
     dirty_.store(true);
+}
+
+SyncBlock AppUI::GroupSyncBlock(const bv::ScanOrchestrator::UiSnapshot& st) const {
+    // Order mirrors the pre-M6 early returns in onSyncSelection, so the note
+    // shown for a blocked action is exactly the one it used to show.
+    if (resultsOffline_) return SyncBlock::Offline;
+    if (st.running || st.verifyRunning || st.syncRunning) return SyncBlock::Busy;
+    if (!st.resultsReady || !st.sourceOk || !st.destinationOk ||
+        resultsSourceRoot_.empty() || resultsDestRoot_.empty()) {
+        return SyncBlock::NoResults;
+    }
+    return SyncBlock::None;
 }
 
 void AppUI::PollSyncReport() {
@@ -2987,26 +3002,34 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
 
     // ---- Selection / group-action bar ----
     {
-        const bool idle = !st.running && !st.verifyRunning && !st.syncRunning;
+        // M6: selection is locked while a scan runs; group sync uses the
+        // shared blocker predicate (None = usable).
+        const bool selEnabled = !st.running;
+        const SyncBlock groupBlock = GroupSyncBlock(st);
         const bool listSelectable = filter_ != kFilterTimings &&
                                     filter_ != kFilterIdentical &&
                                     !filteredCache_.empty();
         const bool allSel = listSelectable && AllVisibleRowsSelected();
         const bool someSel = listSelectable && AnyVisibleRowSelected();
         const bool anySel = !selectedRels_.empty();
-        const bool groupReady = idle && st.resultsReady && !resultsOffline_ &&
-                                st.sourceOk && st.destinationOk &&
-                                !resultsSourceRoot_.empty() && !resultsDestRoot_.empty();
+        const bool groupReady = groupBlock == SyncBlock::None;
         const int mix = static_cast<int>(mx), miy = static_cast<int>(my);
 
         // "Select all visible" checkbox (tri-state: all / some / none).
         const int bx = static_cast<int>(L.selAllBtn.x) + 4;
         const int by = L.yBar + 4;
         constexpr int kBox = 16;
-        FillRect(renderer_, bx, by, kBox, kBox, kField);
-        DrawRect(renderer_, bx, by, kBox, kBox,
-                 hit(mix, miy, L.selAllBtn) && listSelectable ? kAccentHover : kBorder);
-        SDL_SetRenderDrawColor(renderer_, kTextHi.r, kTextHi.g, kTextHi.b, kTextHi.a);
+        if (selEnabled) {
+            FillRect(renderer_, bx, by, kBox, kBox, kField);
+            DrawRect(renderer_, bx, by, kBox, kBox,
+                     hit(mix, miy, L.selAllBtn) && listSelectable ? kAccentHover : kBorder);
+        } else {
+            // M6: locked during a scan: faded well/edge, no hover accent.
+            FillRect(renderer_, bx, by, kBox, kBox, kCheckDisFill);
+            DrawRect(renderer_, bx, by, kBox, kBox, kCheckDisBorder);
+        }
+        const RGBA selMark = selEnabled ? kTextHi : kTextLo;
+        SDL_SetRenderDrawColor(renderer_, selMark.r, selMark.g, selMark.b, selMark.a);
         if (allSel) {
             SDL_RenderLine(renderer_, static_cast<float>(bx + 3),
                            static_cast<float>(by + 3),
@@ -3023,9 +3046,9 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
                            static_cast<float>(by + kBox / 2));
         }
         DrawTextVCenter(renderer_, fontBody_, "Seleziona visibili", bx + kBox + 8,
-                        L.yBar, 24, listSelectable ? kTextHi : kTextLo);
+                        L.yBar, 24, selEnabled && listSelectable ? kTextHi : kTextLo);
 
-        if (anySel) {
+        if (anySel && selEnabled) {
             DrawToggle(renderer_, fontBody_, "Deseleziona",
                        static_cast<int>(L.selNoneBtn.x),
                        static_cast<int>(L.selNoneBtn.y),
@@ -3079,7 +3102,8 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
     if (filter_ == kFilterTimings) {
         DrawTimings(L.yList, L.listBottom, st);
     } else {
-        DrawResultsList(L.yList, L.listBottom);
+        // M6: row checkboxes lock (disabled look) while a scan runs.
+        DrawResultsList(L.yList, L.listBottom, !st.running);
     }
     DrawSummary(L.summaryY, st.hashingErrors);
     // Tempo/Velocita share the counters row, right-aligned. Drawn after the
@@ -3398,7 +3422,7 @@ void AppUI::DrawTimings(int yList, int listBottom, const bv::ScanOrchestrator::U
     }
 }
 
-void AppUI::DrawResultsList(int yList, int listBottom) {
+void AppUI::DrawResultsList(int yList, int listBottom, bool selectionEnabled) {
     const int listTop = yList;
     const int areaH = listBottom - listTop;
     const int visible = areaH / kRowH;
@@ -3472,8 +3496,9 @@ void AppUI::DrawResultsList(int yList, int listBottom) {
         // Rows with an empty relativePath (root-level error rows) are never
         // selectable: draw a faded, disabled-looking checkbox instead of the
         // active dark well + bright edge, so it reads as unusable without
-        // shouting. Selectable rows keep exactly the previous look.
-        if (p.relativePath.empty()) {
+        // shouting. M6: same disabled look for every row while a scan runs
+        // (selection is locked then, but existing checks stay visible).
+        if (p.relativePath.empty() || !selectionEnabled) {
             FillRect(renderer_, cbx, cby, kRowCheckSize, kRowCheckSize, kCheckDisFill);
             DrawRect(renderer_, cbx, cby, kRowCheckSize, kRowCheckSize, kCheckDisBorder);
         } else {
@@ -3482,7 +3507,10 @@ void AppUI::DrawResultsList(int yList, int listBottom) {
                      selected ? kAccent : kBorder);
         }
         if (selected) {
-            SDL_SetRenderDrawColor(renderer_, kTextHi.r, kTextHi.g, kTextHi.b, kTextHi.a);
+            // M6: a locked check keeps its mark, dimmed like the rest of the
+            // disabled control.
+            const RGBA mark = selectionEnabled ? kTextHi : kTextLo;
+            SDL_SetRenderDrawColor(renderer_, mark.r, mark.g, mark.b, mark.a);
             SDL_RenderLine(renderer_, static_cast<float>(cbx + 3),
                            static_cast<float>(cby + 3),
                            static_cast<float>(cbx + kRowCheckSize - 3),
