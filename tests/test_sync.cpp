@@ -317,7 +317,7 @@ TEST("sync-plan: selection mismatch rows follow the source side in both directio
         CHECK(ab.actions[0].op == SyncOp::LinkReplace);
         const SyncPlan ba =
             BuildSelectionPlan(rs, {L"j"}, L"C:\\A", L"C:\\B", /*toA=*/true);
-        CHECK_EQ(ab.actions.size(), 1ull);
+        CHECK_EQ(ba.actions.size(), 1ull);
         CHECK(ba.actions[0].op == SyncOp::LinkReplace);
     }
 });

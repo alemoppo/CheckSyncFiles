@@ -227,6 +227,8 @@ constexpr RGBA kPanel{46, 46, 52, 255};
 constexpr RGBA kRowSel{52, 68, 96, 255}; // checked-row background
 constexpr RGBA kField{20, 20, 24, 255};
 constexpr RGBA kBorder{90, 90, 100, 255};
+constexpr RGBA kCheckDisFill{54, 54, 62, 255};   // disabled checkbox: faded well
+constexpr RGBA kCheckDisBorder{80, 80, 90, 255}; // dim edge, never accent
 constexpr RGBA kTextHi{235, 235, 240, 255};
 constexpr RGBA kTextLo{170, 170, 180, 255};
 constexpr RGBA kAccent{70, 120, 220, 255};
@@ -3391,9 +3393,18 @@ void AppUI::DrawResultsList(int yList, int listBottom) {
         // clipped to the right of the checkbox so it can never paint over it.
         const int cbx = kRowCheckX;
         const int cby = y + (kRowH - kRowCheckSize) / 2;
-        FillRect(renderer_, cbx, cby, kRowCheckSize, kRowCheckSize, kField);
-        DrawRect(renderer_, cbx, cby, kRowCheckSize, kRowCheckSize,
-                 selected ? kAccent : kBorder);
+        // Rows with an empty relativePath (root-level error rows) are never
+        // selectable: draw a faded, disabled-looking checkbox instead of the
+        // active dark well + bright edge, so it reads as unusable without
+        // shouting. Selectable rows keep exactly the previous look.
+        if (p.relativePath.empty()) {
+            FillRect(renderer_, cbx, cby, kRowCheckSize, kRowCheckSize, kCheckDisFill);
+            DrawRect(renderer_, cbx, cby, kRowCheckSize, kRowCheckSize, kCheckDisBorder);
+        } else {
+            FillRect(renderer_, cbx, cby, kRowCheckSize, kRowCheckSize, kField);
+            DrawRect(renderer_, cbx, cby, kRowCheckSize, kRowCheckSize,
+                     selected ? kAccent : kBorder);
+        }
         if (selected) {
             SDL_SetRenderDrawColor(renderer_, kTextHi.r, kTextHi.g, kTextHi.b, kTextHi.a);
             SDL_RenderLine(renderer_, static_cast<float>(cbx + 3),
