@@ -4,6 +4,9 @@
 
 #include <chrono>
 #include <filesystem>
+#include <random>
+#include <sstream>
+#include <string>
 #include <thread>
 
 #define WIN32_LEAN_AND_MEAN
@@ -1324,4 +1327,146 @@ TEST("sync-plan: single two-action plan keeps execution order", [] {
     CHECK_EQ(p.summary.deleteDirs, 1ull);
     CHECK_EQ(p.summary.replaceFiles, 1ull);
     CHECK_EQ(p.summary.bytesToCopy, 7ull);
+});
+
+// ---------------------------------------------------------------------------
+// M2 equivalence: ApplySingleResults (batch) must be indistinguishable from
+// applying ApplySingleResult row by row. Randomized inputs with a fixed seed:
+// duplicate paths, unknown paths, mixed verdicts, in-place replaces and
+// counters that saturate at zero (order-sensitive decrements).
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::string HexBytes(const void* data, size_t bytes) {
+    static const char kHex[] = "0123456789abcdef";
+    const auto* p = static_cast<const unsigned char*>(data);
+    std::string out;
+    out.reserve(bytes * 2);
+    for (size_t i = 0; i < bytes; ++i) {
+        out += kHex[p[i] >> 4];
+        out += kHex[p[i] & 15];
+    }
+    return out;
+}
+
+std::string HexW(const std::wstring& s) {
+    return HexBytes(s.data(), s.size() * sizeof(wchar_t));
+}
+
+std::string DumpRow(const FileResult& r) {
+    std::ostringstream os;
+    os << "st=" << static_cast<int>(r.status) << ";rel=" << HexW(r.relativePath)
+       << ";full=" << HexW(r.fullPath) << ";ss=" << r.sizeSource
+       << ";sd=" << r.sizeDest << ";err=" << HexW(r.errorMessage)
+       << ";dir=" << static_cast<int>(r.isDirectory)
+       << ";rk=" << static_cast<int>(r.reparseKind)
+       << ";srcDir=" << static_cast<int>(r.srcIsDirectory)
+       << ";srcRk=" << static_cast<int>(r.srcReparseKind)
+       << ";dstDir=" << static_cast<int>(r.dstIsDirectory)
+       << ";hs=" << static_cast<int>(r.hasHashSource)
+       << ";hd=" << static_cast<int>(r.hasHashDest)
+       << ";hsrc=" << HexBytes(r.hashSource.data(), r.hashSource.size())
+       << ";hdst=" << HexBytes(r.hashDest.data(), r.hashDest.size())
+       << ";vp=" << r.verifiedPercent
+       << ";vpat=" << static_cast<int>(r.verifiedPattern) << "\n";
+    return os.str();
+}
+
+std::string DumpStats(const Stats& s) {
+    std::ostringstream os;
+    os << "srcF=" << s.sourceFiles << ";srcD=" << s.sourceDirs
+       << ";dstF=" << s.destFiles << ";dstD=" << s.destDirs
+       << ";idF=" << s.identicalFiles << ";idD=" << s.identicalDirs
+       << ";msF=" << s.missingFiles << ";msD=" << s.missingDirs
+       << ";exF=" << s.extraFiles << ";exD=" << s.extraDirs
+       << ";sm=" << s.sizeMismatch << ";cm=" << s.contentMismatch
+       << ";ip=" << s.identicalPartialFiles << ";cmp=" << s.contentMismatchPartial
+       << ";re=" << s.readErrors << ";ad=" << s.accessDenied
+       << ";cds=" << s.changedDuringScan << ";bS=" << s.bytesSource
+       << ";bD=" << s.bytesDest << "\n";
+    return os.str();
+}
+
+std::string DumpResultSet(const ResultSet& rs) {
+    std::string out = DumpStats(rs.stats);
+    for (const FileResult& r : rs.problems) out += DumpRow(r);
+    return out;
+}
+
+} // namespace
+
+TEST("sync-resultset: batch applier matches the row-by-row loop (randomized, fixed seed)", [] {
+    std::mt19937 rng(20261210u); // fixed seed: reproducible on every run
+    const std::wstring kPool[] = {L"a.txt", L"b.txt", L"c", L"d.txt", L"e"};
+    const std::wstring kUnknown[] = {L"zz.txt", L"no\\such", L"ghost"};
+    const Status kRowStatus[] = {
+        Status::Missing, Status::Extra, Status::SizeMismatch, Status::ContentMismatch,
+        Status::ContentMismatchPartial, Status::ReadError, Status::AccessDenied,
+        Status::ChangedDuringScan};
+    const Status kFreshStatus[] = {
+        Status::Identical, Status::Identical, Status::Identical, Status::Identical,
+        Status::IdenticalPartial, Status::SizeMismatch, Status::ContentMismatch,
+        Status::ContentMismatchPartial, Status::ReadError, Status::AccessDenied};
+    std::uniform_int_distribution<size_t> nRows(0, 11), nFresh(0, 9), pick(0, 4);
+    std::uniform_int_distribution<int> coin(0, 1), rowSt(0, 7), freshSt(0, 9);
+    std::uniform_int_distribution<uint64_t> smallCnt(0, 3), bigCnt(0, 1000);
+
+    for (int iter = 0; iter < 500; ++iter) {
+        ResultSet base;
+        const size_t rows = nRows(rng);
+        for (size_t i = 0; i < rows; ++i) {
+            base.problems.push_back(MakeRow(kRowStatus[rowSt(rng)], kPool[pick(rng)],
+                                            coin(rng) != 0, bigCnt(rng), bigCnt(rng)));
+        }
+        // Counters: often small/zero (saturating decrements are order
+        // sensitive), sometimes large.
+        const auto setCnt = [&](uint64_t& c) {
+            c = coin(rng) ? bigCnt(rng) : smallCnt(rng);
+        };
+        setCnt(base.stats.missingFiles); setCnt(base.stats.missingDirs);
+        setCnt(base.stats.extraFiles); setCnt(base.stats.extraDirs);
+        setCnt(base.stats.identicalFiles); setCnt(base.stats.identicalDirs);
+        setCnt(base.stats.identicalPartialFiles); setCnt(base.stats.sizeMismatch);
+        setCnt(base.stats.contentMismatch); setCnt(base.stats.contentMismatchPartial);
+        setCnt(base.stats.readErrors); setCnt(base.stats.accessDenied);
+        setCnt(base.stats.changedDuringScan);
+
+        std::vector<FileResult> fresh;
+        const size_t nf = nFresh(rng);
+        fresh.reserve(nf);
+        for (size_t i = 0; i < nf; ++i) {
+            FileResult f;
+            f.status = kFreshStatus[freshSt(rng)];
+            // Half the paths hit the pool (retire/replace, duplicates too),
+            // half are unknown (stale outcomes to ignore).
+            f.relativePath = coin(rng) ? kPool[pick(rng)] : kUnknown[pick(rng) % 3];
+            f.isDirectory = coin(rng) != 0;
+            f.sizeSource = bigCnt(rng);
+            f.sizeDest = bigCnt(rng);
+            fresh.push_back(f);
+        }
+
+        ResultSet rsLoop = base;
+        ResultSet rsBatch = base;
+        size_t loopMatched = 0;
+        for (const FileResult& f : fresh) {
+            if (ApplySingleResult(rsLoop, f)) ++loopMatched;
+        }
+        const size_t batchMatched = ApplySingleResults(rsBatch, fresh);
+        if (loopMatched != batchMatched) {
+            std::ostringstream m;
+            m << "iter " << iter << ": match count " << loopMatched
+              << " != " << batchMatched;
+            test::ReportFailure(__FILE__, __LINE__, m.str());
+        }
+        const std::string dLoop = DumpResultSet(rsLoop);
+        const std::string dBatch = DumpResultSet(rsBatch);
+        if (dLoop != dBatch) {
+            std::ostringstream m;
+            m << "iter " << iter << ": batch result differs from loop result\n"
+              << "  loop : " << dLoop << "  batch: " << dBatch;
+            test::ReportFailure(__FILE__, __LINE__, m.str());
+        }
+    }
 });

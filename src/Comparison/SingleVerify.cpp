@@ -2,6 +2,9 @@
 
 #include <cstddef>
 #include <random>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -314,6 +317,103 @@ bool ApplySingleResult(ResultSet& set, const FileResult& fresh) {
         return true;
     }
     return false; // stale outcome (row gone after a new scan): ignore it
+}
+
+size_t ApplySingleResults(ResultSet& set, const std::vector<FileResult>& fresh) {
+    // Batch form of ApplySingleResult (M2): identical per-row semantics, but
+    // the relativePath -> row-index map is built once and all retired rows are
+    // removed in a single compaction pass, so the cost is O(problems + fresh)
+    // instead of the loop form's O(fresh * problems).
+    //
+    // Saturating counter fix: a stale/foreign row must never wrap a counter.
+    const auto bump = [](uint64_t& counter, int delta) {
+        if (delta < 0) {
+            if (counter > 0) counter -= 1;
+        } else {
+            counter += 1;
+        }
+    };
+    // File/dir-aware counter fix: Identical/Missing/Extra have per-type
+    // counters; every other verdict is type-neutral and ignores isDir.
+    const auto bumpStatus = [&](Status s, int delta, bool isDir) {
+        const auto bumpFileDir = [&](uint64_t& files, uint64_t& dirs) {
+            bump(isDir ? dirs : files, delta);
+        };
+        switch (s) {
+            case Status::Identical: bumpFileDir(set.stats.identicalFiles,
+                                                set.stats.identicalDirs); break;
+            case Status::Missing: bumpFileDir(set.stats.missingFiles,
+                                              set.stats.missingDirs); break;
+            case Status::Extra: bumpFileDir(set.stats.extraFiles,
+                                            set.stats.extraDirs); break;
+            case Status::SizeMismatch: bump(set.stats.sizeMismatch, delta); break;
+            case Status::ContentMismatch: bump(set.stats.contentMismatch, delta); break;
+            case Status::IdenticalPartial: bump(set.stats.identicalPartialFiles, delta); break;
+            case Status::ContentMismatchPartial:
+                bump(set.stats.contentMismatchPartial, delta);
+                break;
+            case Status::ReadError: bump(set.stats.readErrors, delta); break;
+            case Status::AccessDenied: bump(set.stats.accessDenied, delta); break;
+            case Status::ChangedDuringScan: bump(set.stats.changedDuringScan, delta); break;
+        }
+    };
+    // Map built once: relativePath -> candidate row indices, in problems
+    // order. Exact (case-sensitive) path match, like the loop form.
+    struct PathGroup {
+        std::vector<size_t> rows; // candidate row indices
+        size_t next = 0;          // first non-retired candidate
+    };
+    std::unordered_map<std::wstring, PathGroup> byPath;
+    byPath.reserve(set.problems.size() + fresh.size());
+    for (size_t i = 0; i < set.problems.size(); ++i) {
+        byPath[set.problems[i].relativePath].rows.push_back(i);
+    }
+
+    // Fresh rows are applied in the given order, so counter transitions --
+    // including saturating ones near zero -- evolve exactly like the loop.
+    // Retired rows are always consumed from the FRONT of their path group
+    // (the loop form matches the first live row) and replaced rows keep their
+    // slot, so a per-group cursor reproduces "first match" in O(1) per row.
+    std::vector<char> retired(set.problems.size(), 0);
+    size_t retiredCount = 0;
+    size_t matched = 0;
+    for (const FileResult& f : fresh) {
+        auto it = byPath.find(f.relativePath);
+        if (it == byPath.end() || it->second.next >= it->second.rows.size()) {
+            continue; // no live row with this path (stale outcome, ignore it)
+        }
+        const size_t i = it->second.rows[it->second.next];
+        const Status oldStatus = set.problems[i].status;
+        const bool oldIsDir = set.problems[i].isDirectory;
+        bumpStatus(oldStatus, -1, oldIsDir);
+        if (f.status == Status::Identical || f.status == Status::IdenticalPartial) {
+            // Retiring a row converges it: a replaced/copied path becomes a
+            // matched pair (counted), a deleted Extra path becomes absent
+            // (only the Extra counter drops, nothing is "identical").
+            if (oldStatus != Status::Extra) {
+                bumpStatus(f.status, +1, oldIsDir);
+            }
+            retired[i] = 1;
+            retiredCount += 1;
+            it->second.next += 1; // row gone: next fresh matches the next row
+        } else {
+            bumpStatus(f.status, +1, f.isDirectory);
+            set.problems[i] = f; // in-place replace: slot stays first-match
+        }
+        matched += 1;
+    }
+
+    // Single erase-remove-style pass over the retired rows, order preserved.
+    if (retiredCount > 0) {
+        size_t w = 0;
+        for (size_t r = 0; r < retired.size(); ++r) {
+            if (retired[r]) continue;
+            if (w != r) set.problems[w] = std::move(set.problems[r]);
+            ++w;
+        }
+        set.problems.resize(w); // destroys the moved-from tail
+    }
+    return matched;
 }
 
 } // namespace bv

@@ -62,4 +62,13 @@ FileResult MakeInternalVerifyError(const SingleVerifyRequest& req, const char* w
 // untouched. Returns false when no row matched (stale outcome, ignore it).
 bool ApplySingleResult(ResultSet& set, const FileResult& fresh);
 
+// Batch form of ApplySingleResult for a whole group (M2). Applies every fresh
+// row with EXACTLY the per-row semantics of ApplySingleResult above (first
+// matching row by relativePath, saturating counter fix for the old->new
+// transition, retire on Identical/IdenticalPartial, replace-in-place
+// otherwise), but builds the relativePath -> row-index map once and retires
+// all rows in a single erase-remove pass instead of rescanning problems per
+// item. Returns the number of fresh rows that matched a live row.
+size_t ApplySingleResults(ResultSet& set, const std::vector<FileResult>& fresh);
+
 } // namespace bv

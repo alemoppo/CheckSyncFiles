@@ -1875,15 +1875,19 @@ void AppUI::PollSyncReport() {
     size_t failed = 0;
     std::wstring failedLines;
     size_t failsShown = 0;
+    // M2: collect the converged rows first, then apply them all with ONE
+    // batch call instead of rescanning uiResults_.problems per item.
+    std::vector<FileResult> freshRows;
+    freshRows.reserve(rep.items.size());
     for (const bv::sync::SyncActionResult& it : rep.items) {
         if (it.ok && !it.cancelled) {
             // The action converged this path to Identical: retire the row
-            // through the single shared updater (false = no row, e.g. an
-            // ancestor dir with no row of its own: nothing to do).
+            // through the shared batch updater (no row = e.g. an ancestor dir
+            // with no row of its own: nothing to do).
             FileResult fresh;
             fresh.status = Status::Identical;
             fresh.relativePath = it.relativePath;
-            bv::ApplySingleResult(uiResults_, fresh);
+            freshRows.push_back(std::move(fresh));
         } else if (it.skipped || it.cancelled) {
             // No table change: skipped content stays visible on purpose.
         } else {
@@ -1896,8 +1900,9 @@ void AppUI::PollSyncReport() {
             }
         }
     }
+    if (!freshRows.empty()) bv::ApplySingleResults(uiResults_, freshRows);
     // M1b: rebuild the filtered cache BEFORE pruning the selection. The
-    // ApplySingleResult calls above retired rows from uiResults_.problems, so
+    // batch apply above retired rows from uiResults_.problems, so
     // filteredCache_ now holds dangling pointers. PruneRowSelection ends with
     // refreshVisibleSelectionState, which dereferences every cached pointer;
     // rebuilding first refills the cache from the live problems so that read
