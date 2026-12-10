@@ -29,6 +29,8 @@
 #include "Sync/SyncConfirm.h"
 #include "Sync/SyncExecutor.h"
 #include "Sync/SyncPlan.h"
+#include "UI/ListGeometry.h"
+#include "UI/RowSelection.h"
 #include "UI/Utf.h"
 
 namespace bv::ui {
@@ -38,7 +40,7 @@ constexpr int kMargin = 12;
 constexpr int kLabelW = 100;
 constexpr int kFieldH = 28;
 constexpr int kGap = 8;
-constexpr int kRowH = 20;
+constexpr int kRowH = listgeo::kRowH;
 constexpr int kBrowseW = 76;
 
 // Geometry for the whole window, shared by render() (drawing) and
@@ -1365,12 +1367,12 @@ void AppUI::OnMouseDown(int mx, int my) {
             dirty_.store(true);
             return;
         }
-        if (!st.running && !selectedRels_.empty() && hit(mx, my, L.selNoneBtn)) {
+        if (!st.running && !rowSel_.selected().empty() && hit(mx, my, L.selNoneBtn)) {
             ClearRowSelection();
             dirty_.store(true);
             return;
         }
-        if (GroupSyncBlock(st) == SyncBlock::None && !selectedRels_.empty()) {
+        if (GroupSyncBlock(st) == SyncBlock::None && !rowSel_.selected().empty()) {
             if (hit(mx, my, L.syncSelABBtn)) {
                 onSyncSelection(/*toA=*/false);
                 return;
@@ -1384,26 +1386,18 @@ void AppUI::OnMouseDown(int mx, int my) {
 
     // Results-list row checkboxes: fixed left gutter; the path/status text
     // scrolls horizontally but the checkbox does not. M6: locked (inert) while
-    // a scan runs; the checks already set stay visible.
+    // a scan runs; the checks already set stay visible. M8: the row under the
+    // cursor comes from the pure listgeo::RowIndexAt, so a click outside the
+    // drawn rows (partial bottom strip, scroll clamping) is always inert.
     if (!st.running && filter_ != kFilterTimings && filter_ != kFilterIdentical &&
         !filteredCache_.empty()) {
-        const int areaH = L.listBottom - L.yList;
-        const int visible = areaH / kRowH;
-        if (visible > 0 && mx >= kMargin && mx < kMargin + kRowCheckHitW &&
-            my >= L.yList && my < L.listBottom) {
-            const int maxScroll =
-                std::max(0, static_cast<int>(filteredCache_.size()) - visible);
-            const int row = (my - L.yList) / kRowH;
-            // Only fully drawn rows are clickable: when the list height is
-            // not a multiple of kRowH the bottom strip paints no row, so a
-            // click there must not toggle a row the user cannot see.
-            if (row >= 0 && row < visible) {
-                const int idx = std::clamp(scroll_, 0, maxScroll) + row;
-                if (idx >= 0 && idx < static_cast<int>(filteredCache_.size())) {
-                    const bool shift = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
-                    ToggleRowSelection(filteredCache_, static_cast<size_t>(idx), shift);
-                }
-            }
+        const int idx = listgeo::RowIndexAt(
+            L.yList, L.listBottom, scroll_,
+            static_cast<int>(filteredCache_.size()), mx, my, kMargin,
+            kMargin + kRowCheckHitW);
+        if (idx >= 0) {
+            const bool shift = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
+            ToggleRowSelection(filteredCache_, static_cast<size_t>(idx), shift);
             dirty_.store(true);
             return;
         }
@@ -2260,8 +2254,7 @@ void AppUI::SuspendOnce() {
 }
 
 bool AppUI::IsRowSelected(const FileResult& row) const {
-    return selectedRels_.find(pathutil::FoldForCompare(row.relativePath)) !=
-           selectedRels_.end();
+    return rowSel_.IsSelected(row.relativePath);
 }
 
 void AppUI::refreshVisibleSelectionState() {
@@ -2277,124 +2270,41 @@ void AppUI::refreshVisibleSelectionState() {
                "filteredCache_ pointer outside uiResults_.problems (stale cache)");
     }
 #endif
-    // Root-level error rows (empty relativePath) are never selectable, so
-    // the tri-state reflects only the selectable visible rows.
-    size_t selected = 0;
-    size_t selectable = 0;
-    for (const FileResult* r : filteredCache_) {
-        if (r->relativePath.empty()) continue;
-        ++selectable;
-        if (IsRowSelected(*r)) ++selected;
-    }
-    allVisibleSelected_ = selectable > 0 && selected == selectable;
-    anyVisibleSelected_ = selected > 0;
+    // M8: cache only -- the pure helper (tests/test_ui_logic) recomputes the
+    // tri-state from the selection + visible rows with identical semantics
+    // (empty-path rows excluded, all/any flags).
+    const VisibleSelectionState ts =
+        ComputeVisibleSelectionState(rowSel_, filteredCache_);
+    allVisibleSelected_ = ts.all;
+    anyVisibleSelected_ = ts.any;
 }
 
 void AppUI::ToggleRowSelection(const std::vector<const FileResult*>& rows, size_t idx,
                                bool shift) {
-    if (idx >= rows.size()) return;
-    // Root-level error rows have no relative path: there is nothing to plan
-    // for them, so they are never selectable (the click is inert).
-    if (rows[idx]->relativePath.empty()) return;
-    const std::wstring key = pathutil::FoldForCompare(rows[idx]->relativePath);
-    if (shift && !selectionAnchor_.empty()) {
-        size_t anchor = rows.size();
-        for (size_t i = 0; i < rows.size(); ++i) {
-            if (pathutil::FoldForCompare(rows[i]->relativePath) == selectionAnchor_) {
-                anchor = i;
-                break;
-            }
-        }
-        if (anchor < rows.size()) {
-            // Shift-extend from the anchor row to the clicked row. The range
-            // follows the clicked row's state, so shift-clicking a checked row
-            // clears the whole range (and vice versa).
-            const bool select = !IsRowSelected(*rows[idx]);
-            const size_t lo = std::min(anchor, idx);
-            const size_t hi = std::max(anchor, idx);
-            for (size_t i = lo; i <= hi; ++i) {
-                // Skip non-selectable root error rows inside the range.
-                if (rows[i]->relativePath.empty()) continue;
-                const std::wstring k =
-                    pathutil::FoldForCompare(rows[i]->relativePath);
-                if (select) {
-                    selectedRels_.insert(k);
-                } else {
-                    selectedRels_.erase(k);
-                }
-            }
-            refreshVisibleSelectionState();
-            return;
-        }
-        // Anchor filtered away: fall through to a plain toggle below.
-    }
-    if (selectedRels_.erase(key) == 0) selectedRels_.insert(key);
-    selectionAnchor_ = key;
+    // M8: set + shift anchor live in the pure RowSelection class.
+    rowSel_.Toggle(rows, idx, shift);
     refreshVisibleSelectionState();
 }
 
 void AppUI::SelectAllVisibleRows(bool select) {
-    if (filteredCache_.empty()) return;
-    for (const FileResult* r : filteredCache_) {
-        // Root-level error rows are not selectable (nothing to plan for).
-        if (r->relativePath.empty()) continue;
-        const std::wstring key = pathutil::FoldForCompare(r->relativePath);
-        if (select) {
-            selectedRels_.insert(key);
-        } else {
-            selectedRels_.erase(key);
-        }
-    }
-    if (select) {
-        // Anchor at the first selectable row for a subsequent shift-click.
-        for (const FileResult* r : filteredCache_) {
-            if (!r->relativePath.empty()) {
-                selectionAnchor_ = pathutil::FoldForCompare(r->relativePath);
-                break;
-            }
-        }
-    } else if (!selectionAnchor_.empty() &&
-               selectedRels_.find(selectionAnchor_) == selectedRels_.end()) {
-        selectionAnchor_.clear();
-    }
+    // M8: pure selection operation (anchor at the first selectable row).
+    rowSel_.SelectAll(filteredCache_, select);
     refreshVisibleSelectionState();
 }
 
 void AppUI::ClearRowSelection() {
-    selectedRels_.clear();
-    selectionAnchor_.clear();
+    rowSel_.Clear();
     refreshVisibleSelectionState();
 }
 
 void AppUI::PruneRowSelection() {
-    std::unordered_set<std::wstring> live;
-    live.reserve(uiResults_.problems.size());
-    for (const FileResult& r : uiResults_.problems) {
-        live.insert(pathutil::FoldForCompare(r.relativePath));
-    }
-    for (auto it = selectedRels_.begin(); it != selectedRels_.end();) {
-        if (live.find(*it) == live.end()) {
-            it = selectedRels_.erase(it);
-        } else {
-            ++it;
-        }
-    }
-    if (!selectionAnchor_.empty() && live.find(selectionAnchor_) == live.end()) {
-        selectionAnchor_.clear();
-    }
+    // M8: pure prune against the live result rows (and the anchor).
+    rowSel_.Prune(uiResults_.problems);
     refreshVisibleSelectionState();
 }
 
 std::vector<std::wstring> AppUI::SelectedRelPaths() const {
-    std::vector<std::wstring> out;
-    out.reserve(selectedRels_.size());
-    for (const FileResult& r : uiResults_.problems) {
-        // Empty relative paths are root-level error rows: never plannable.
-        if (!r.relativePath.empty() && IsRowSelected(r)) {
-            out.push_back(r.relativePath);
-        }
-    }
-    return out;
+    return rowSel_.SelectedRelPaths(uiResults_.problems);
 }
 
 void AppUI::syncResultsCache(const bv::ScanOrchestrator::UiSnapshot& st) {
@@ -3011,7 +2921,7 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
                                     !filteredCache_.empty();
         const bool allSel = listSelectable && AllVisibleRowsSelected();
         const bool someSel = listSelectable && AnyVisibleRowSelected();
-        const bool anySel = !selectedRels_.empty();
+        const bool anySel = !rowSel_.selected().empty();
         const bool groupReady = groupBlock == SyncBlock::None;
         const int mix = static_cast<int>(mx), miy = static_cast<int>(my);
 
@@ -3066,7 +2976,7 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
         const int countX = static_cast<int>(L.selNoneBtn.x + L.selNoneBtn.w) + 14;
         if (countX + 120 < static_cast<int>(L.syncSelABBtn.x)) {
             DrawTextVCenter(renderer_, fontBody_,
-                            std::to_string(selectedRels_.size()) + " selezionati",
+                            std::to_string(rowSel_.selected().size()) + " selezionati",
                             countX, L.yBar, 24, kTextLo);
         }
 

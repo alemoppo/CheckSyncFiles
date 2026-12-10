@@ -12,6 +12,7 @@
 #include "Profiling/DirTiming.h"
 #include "ScanOrchestrator.h"
 #include "Sync/SyncPlan.h"
+#include "UI/RowSelection.h"
 
 struct TTF_Font;
 
@@ -306,10 +307,9 @@ private:
     // storage. refreshVisibleSelectionState carries a debug-only assert that
     // enforces this range.
     std::vector<const FileResult*> filteredCache_;
-    // Multi-select state: folded relative paths of the checked rows and the
-    // folded key of the shift-range anchor (last plain checkbox click).
-    std::unordered_set<std::wstring> selectedRels_;
-    std::wstring selectionAnchor_;
+    // M8: multi-select set + shift anchor, extracted to the pure RowSelection
+    // class (unit-tested in tests/test_ui_logic); semantics unchanged.
+    RowSelection rowSel_;
     // Tri-state of the visible rows, refreshed only when the selection or the
     // filtered cache changes (never per frame).
     bool allVisibleSelected_ = false;

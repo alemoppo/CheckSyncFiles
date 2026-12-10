@@ -1,0 +1,268 @@
+// Tests for the pure UI logic extracted in M8: RowSelection (checkbox set,
+// shift anchor, tri-state, prune) and ListGeometry (row hit-testing). No SDL,
+// no I/O: deterministic unit tests.
+
+#include <string>
+#include <vector>
+
+#include "Comparison/ComparisonResult.h"
+#include "Filesystem/PathUtil.h"
+#include "TestHarness.h"
+#include "UI/ListGeometry.h"
+#include "UI/RowSelection.h"
+
+using namespace bv;
+using namespace bv::ui;
+namespace listgeo = bv::ui::listgeo;
+
+namespace {
+
+FileResult Row(const std::wstring& rel) {
+    FileResult r;
+    r.relativePath = rel;
+    return r;
+}
+
+std::vector<const FileResult*> Ptrs(const std::vector<FileResult>& rows) {
+    std::vector<const FileResult*> out;
+    out.reserve(rows.size());
+    for (const FileResult& r : rows) out.push_back(&r);
+    return out;
+}
+
+// The stored keys are FoldForCompare(relativePath): normalise expectations.
+std::wstring Fold(const std::wstring& s) { return pathutil::FoldForCompare(s); }
+
+} // namespace
+
+TEST("ui-rowsel: plain toggle, folded keys, empty-path rows inert", [] {
+    const std::vector<FileResult> rows = {Row(L"a.txt"), Row(L""), Row(L"B.TXT")};
+    const std::vector<const FileResult*> ptrs = Ptrs(rows);
+    RowSelection sel;
+
+    CHECK(!sel.IsSelected(L"a.txt"));
+    // Folded match: the stored key is case-insensitive.
+    sel.Toggle(ptrs, 0, /*shift=*/false);
+    CHECK(sel.IsSelected(L"A.TXT"));
+    CHECK(sel.anchor() == Fold(L"a.txt"));
+    CHECK_EQ(sel.selected().size(), 1ull);
+
+    // Plain toggle on the same row clears it; the anchor stays on the key.
+    sel.Toggle(ptrs, 0, false);
+    CHECK(!sel.IsSelected(L"a.txt"));
+    CHECK(sel.anchor() == Fold(L"a.txt"));
+    CHECK(sel.selected().empty());
+
+    // Root-level error rows (empty relativePath) are never selectable.
+    sel.Toggle(ptrs, 1, false);
+    sel.Toggle(ptrs, 1, /*shift=*/true);
+    CHECK(sel.selected().empty());
+
+    // Out-of-range indices are inert, never a crash.
+    sel.Toggle(ptrs, 99, false);
+    CHECK(sel.selected().empty());
+});
+
+TEST("ui-rowsel: shift range follows the clicked row's new state", [] {
+    const std::vector<FileResult> rows = {Row(L"a"), Row(L""),  Row(L"b"),
+                                          Row(L"c"), Row(L"d")};
+    const std::vector<const FileResult*> ptrs = Ptrs(rows);
+    RowSelection sel;
+
+    // Plain click anchors on "b".
+    sel.Toggle(ptrs, 2, false);
+    CHECK(sel.IsSelected(L"b"));
+    CHECK(sel.anchor() == Fold(L"b"));
+
+    // Shift-click "d": anchor..clicked all selected (clicked row was clear).
+    sel.Toggle(ptrs, 4, true);
+    CHECK(sel.IsSelected(L"b"));
+    CHECK(sel.IsSelected(L"c"));
+    CHECK(sel.IsSelected(L"d"));
+    CHECK(sel.anchor() == Fold(L"b")); // shift never moves the anchor
+
+    // Shift-click "a" (clear) extends the range upward, skipping the empty
+    // root-error row at index 1.
+    sel.Toggle(ptrs, 0, true);
+    CHECK(sel.IsSelected(L"a"));
+
+    // Shift-click an already selected row clears only the anchor..row range.
+    sel.Toggle(ptrs, 2, true); // range b..b
+    CHECK(!sel.IsSelected(L"b"));
+    CHECK(sel.IsSelected(L"a"));
+    CHECK(sel.IsSelected(L"c"));
+    CHECK(sel.IsSelected(L"d"));
+
+    // Shift on the empty-path row is inert, even with a live anchor.
+    sel.Toggle(ptrs, 1, true);
+    CHECK(sel.IsSelected(L"a"));
+    CHECK(sel.IsSelected(L"c"));
+});
+
+TEST("ui-rowsel: a dead anchor degrades to a plain click", [] {
+    const std::vector<FileResult> rows1 = {Row(L"a"), Row(L"b")};
+    RowSelection sel;
+    sel.Toggle(Ptrs(rows1), 0, false);
+    CHECK(sel.anchor() == Fold(L"a"));
+
+    // The anchor row is not in the new (filtered) model: shift behaves like a
+    // plain toggle on the clicked row and re-anchors there.
+    const std::vector<FileResult> rows2 = {Row(L"x"), Row(L"y")};
+    const std::vector<const FileResult*> ptrs2 = Ptrs(rows2);
+    sel.Toggle(ptrs2, 1, /*shift=*/true);
+    CHECK(sel.IsSelected(L"y"));
+    CHECK(sel.IsSelected(L"a")); // earlier selection survives
+    CHECK(!sel.IsSelected(L"x"));
+    CHECK(sel.anchor() == Fold(L"y"));
+});
+
+TEST("ui-rowsel: select-all / deselect-all and anchor rules", [] {
+    const std::vector<FileResult> rows = {Row(L"a"), Row(L""), Row(L"b")};
+    const std::vector<const FileResult*> ptrs = Ptrs(rows);
+    RowSelection sel;
+
+    sel.SelectAll(ptrs, /*select=*/true);
+    CHECK_EQ(sel.selected().size(), 2ull); // empty-path row excluded
+    CHECK(sel.IsSelected(L"a"));
+    CHECK(sel.IsSelected(L"b"));
+    CHECK(sel.anchor() == Fold(L"a")); // first selectable row
+    VisibleSelectionState ts = ComputeVisibleSelectionState(sel, ptrs);
+    CHECK(ts.all);
+    CHECK(ts.any);
+
+    // Deselect one: not all anymore, still any; it becomes the anchor.
+    sel.Toggle(ptrs, 2, false);
+    ts = ComputeVisibleSelectionState(sel, ptrs);
+    CHECK(!ts.all);
+    CHECK(ts.any);
+    CHECK(sel.anchor() == Fold(L"b"));
+
+    // Deselect all: everything goes, the dead anchor is cleared.
+    sel.SelectAll(ptrs, false);
+    CHECK(sel.selected().empty());
+    CHECK(sel.anchor().empty());
+    ts = ComputeVisibleSelectionState(sel, ptrs);
+    CHECK(!ts.all);
+    CHECK(!ts.any);
+
+    // Empty model: select-all is a no-op.
+    sel.SelectAll({}, true);
+    CHECK(sel.selected().empty());
+});
+
+TEST("ui-rowsel: prune drops dead keys and a dead anchor", [] {
+    const std::vector<FileResult> rows = {Row(L"a"), Row(L"b"), Row(L"c")};
+    const std::vector<const FileResult*> ptrs = Ptrs(rows);
+    RowSelection sel;
+    sel.Toggle(ptrs, 0, false); // anchor "a"
+    sel.Toggle(ptrs, 1, true);  // select a..b
+    CHECK(sel.IsSelected(L"a"));
+    CHECK(sel.IsSelected(L"b"));
+    CHECK(sel.anchor() == Fold(L"a"));
+
+    // "a" and its anchor disappear: the key goes, the anchor is cleared.
+    sel.Prune({Row(L"b"), Row(L"c")});
+    CHECK(!sel.IsSelected(L"a"));
+    CHECK(sel.IsSelected(L"b"));
+    CHECK(sel.anchor().empty());
+
+    // A live anchor survives a prune.
+    sel.SelectAll(Ptrs({Row(L"b"), Row(L"c")}), true); // anchor "b"
+    CHECK(sel.anchor() == Fold(L"b"));
+    sel.Prune({Row(L"b"), Row(L"c")});
+    CHECK(sel.anchor() == Fold(L"b"));
+    CHECK(sel.IsSelected(L"c"));
+});
+
+TEST("ui-rowsel: SelectedRelPaths keeps live order and original casing", [] {
+    const std::vector<FileResult> live = {Row(L"Dir\\A.TXT"), Row(L""), Row(L"b.txt")};
+    RowSelection sel;
+    sel.Toggle(Ptrs(live), 2, false);        // select "b.txt"
+    sel.Toggle(Ptrs(live), 0, true);         // select the range (Folding on A)
+    std::vector<std::wstring> out = sel.SelectedRelPaths(live);
+    CHECK_EQ(out.size(), 2ull);
+    CHECK(out[0] == L"Dir\\A.TXT"); // original casing, live order
+    CHECK(out[1] == L"b.txt");
+
+    // A selected key with no live row is not returned.
+    const std::vector<FileResult> gone = {Row(L"other.txt")};
+    CHECK(sel.SelectedRelPaths(gone).empty());
+
+    // Empty relative paths are never returned (even if "selected").
+    RowSelection odd;
+    odd.Toggle(Ptrs({Row(L"")}), 0, false); // inert
+    CHECK(odd.SelectedRelPaths({Row(L"")}).empty());
+});
+
+TEST("ui-rowsel: visible tri-state excludes empty-path rows", [] {
+    RowSelection sel;
+    // Nothing visible: all/any both false.
+    VisibleSelectionState ts = ComputeVisibleSelectionState(sel, {});
+    CHECK(!ts.all);
+    CHECK(!ts.any);
+
+    // Only a non-selectable row visible: still all/any false.
+    const std::vector<FileResult> onlyEmpty = {Row(L"")};
+    ts = ComputeVisibleSelectionState(sel, Ptrs(onlyEmpty));
+    CHECK(!ts.all);
+    CHECK(!ts.any);
+
+    const std::vector<FileResult> rows = {Row(L"a"), Row(L""), Row(L"b")};
+    const std::vector<const FileResult*> ptrs = Ptrs(rows);
+    sel.Toggle(ptrs, 0, false); // only "a"
+    ts = ComputeVisibleSelectionState(sel, ptrs);
+    CHECK(!ts.all);
+    CHECK(ts.any);
+
+    sel.SelectAll(ptrs, true); // both selectable rows
+    ts = ComputeVisibleSelectionState(sel, ptrs);
+    CHECK(ts.all);
+    CHECK(ts.any);
+});
+
+TEST("ui-listgeo: RowIndexAt edges (gutter, partial strip, scroll clamp)", [] {
+    const int top = 100;
+    const int rows5 = 5; // fully visible rows
+    const int bottom = top + rows5 * listgeo::kRowH + 7; // partial strip below
+    const int gx0 = 12, gx1 = 36; // kMargin .. kMargin + kRowCheckHitW
+
+    // Rows 0..4 inside the list; the 7px strip below is inert.
+    CHECK_EQ(listgeo::RowIndexAt(top, bottom, 0, 100, gx0, top, gx0, gx1), 0);
+    CHECK_EQ(listgeo::RowIndexAt(top, bottom, 0, 100, gx0,
+                                 top + 4 * listgeo::kRowH, gx0, gx1),
+             4);
+    CHECK_EQ(listgeo::RowIndexAt(top, bottom, 0, 100, gx0,
+                                 top + 5 * listgeo::kRowH, gx0, gx1),
+             -1); // partial strip paints no row
+    CHECK_EQ(listgeo::RowIndexAt(top, bottom, 0, 100, gx0, bottom - 1, gx0, gx1),
+             -1); // last pixel is inside the strip, not a row
+
+    // Horizontal gutter bounds: x0 inclusive, x1 exclusive.
+    CHECK_EQ(listgeo::RowIndexAt(top, bottom, 0, 100, gx0, top, gx0, gx1), 0);
+    CHECK_EQ(listgeo::RowIndexAt(top, bottom, 0, 100, gx1 - 1, top, gx0, gx1), 0);
+    CHECK_EQ(listgeo::RowIndexAt(top, bottom, 0, 100, gx0 - 1, top, gx0, gx1), -1);
+    CHECK_EQ(listgeo::RowIndexAt(top, bottom, 0, 100, gx1, top, gx0, gx1), -1);
+
+    // Vertically outside the viewport.
+    CHECK_EQ(listgeo::RowIndexAt(top, bottom, 0, 100, gx0, top - 1, gx0, gx1), -1);
+    CHECK_EQ(listgeo::RowIndexAt(top, bottom, 0, 100, gx0, bottom, gx0, gx1), -1);
+
+    // Scroll is clamped to [0, rowCount - visible].
+    CHECK_EQ(listgeo::RowIndexAt(top, bottom, -5, 100, gx0, top, gx0, gx1), 0);
+    CHECK_EQ(listgeo::RowIndexAt(top, bottom, 1000, 100, gx0, top, gx0, gx1), 95);
+    CHECK_EQ(listgeo::RowIndexAt(top, bottom, 3, 100, gx0, top, gx0, gx1), 3);
+
+    // Fewer rows than visible slots: rows past the end are inert.
+    CHECK_EQ(listgeo::RowIndexAt(top, bottom, 0, 3, gx0, top, gx0, gx1), 0);
+    CHECK_EQ(listgeo::RowIndexAt(top, bottom, 0, 3, gx0,
+                                 top + 3 * listgeo::kRowH, gx0, gx1),
+             -1);
+
+    // Degenerate viewports and empty models.
+    CHECK_EQ(listgeo::RowIndexAt(top, top, 0, 10, gx0, top, gx0, gx1), -1);
+    CHECK_EQ(listgeo::RowIndexAt(top, top - 10, 0, 10, gx0, top, gx0, gx1), -1);
+    CHECK_EQ(listgeo::RowIndexAt(top, top + listgeo::kRowH - 1, 0, 10, gx0, top,
+                                 gx0, gx1),
+             -1); // shorter than one row: no visible row
+    CHECK_EQ(listgeo::RowIndexAt(top, bottom, 0, 0, gx0, top, gx0, gx1), -1);
+});

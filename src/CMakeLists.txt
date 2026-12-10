@@ -32,6 +32,7 @@ add_library(bv_core STATIC
   ScanController.cpp
   ScanOrchestrator.cpp
   Threading/ThreadPool.cpp
+  UI/RowSelection.cpp
 )
 target_include_directories(bv_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(bv_core PUBLIC kernel32 bcrypt)
