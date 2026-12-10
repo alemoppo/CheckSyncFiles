@@ -361,7 +361,9 @@ opens a selection dialog and verifies **only the destination** against the snaps
 read): a second click or choosing a source with Browse returns to online mode. The "Salva progressi"
 checkbox (right of AVVIA) arms saving a resumable session (`<base>.bvss` + `<base>.bvj`, default name
 derived from the source) at the end of the next runs, with periodic checkpoints every 1000 rows / 30 s
-while armed; when armed the box stays checked and shows the session file name, unchecking disarms it.
+while armed; the label is always "Salva progressi": when armed the box stays checked and the
+session file name is shown in its tooltip instead of replacing the label; during a scan the
+control is drawn disabled (dimmed box and X, no hover) and cannot be toggled; unchecking disarms it.
 RIPRENDI arms resuming a previous session (open dialog for a `.bvss` file): unchanged files are reused
 and only the rest is re-verified; empty source/destination fields are pre-filled from the session
 (explicitly typed roots always win), and the footer shows cumulative time since the first run. Snapshot and

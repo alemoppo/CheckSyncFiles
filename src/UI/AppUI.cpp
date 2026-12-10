@@ -2762,8 +2762,11 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
     }
 
     // ---- Checkbox "Salva progressi" (arm session capture) ----
-    // Toggle semantics mirror the old SESSIONE button: checked + session file
-    // name when armed; grayed out (and inert) during a scan.
+    // Toggle semantics mirror the old SESSIONE button: checked while armed,
+    // inert during a scan. M5: while running the whole control reads as
+    // disabled (faded well/edge, no hover accent, dimmed label and X) and the
+    // label never changes: it is always "Salva progressi" (the armed session
+    // file name lives in the tooltip instead of replacing the label).
     const bool armedSession = !st.sessionOut.empty();
     const bool overSaveChk = !running && hit(static_cast<int>(mx), static_cast<int>(my),
                                              L.saveProgChk);
@@ -2771,22 +2774,33 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
         const int bx = static_cast<int>(L.saveProgChk.x) + 8;
         const int by = static_cast<int>(L.saveProgChk.y) + 7; // 16px box, centred in the row
         constexpr int kBox = 16;
-        FillRect(renderer_, bx, by, kBox, kBox, armedSession ? kAccent : kField);
-        DrawRect(renderer_, bx, by, kBox, kBox, overSaveChk ? kAccentHover : kBorder);
-        if (armedSession) {
-            SDL_SetRenderDrawColor(renderer_, kTextHi.r, kTextHi.g, kTextHi.b, kTextHi.a);
-            SDL_RenderLine(renderer_, static_cast<float>(bx + 3), static_cast<float>(by + 3),
-                           static_cast<float>(bx + kBox - 3),
-                           static_cast<float>(by + kBox - 3));
-            SDL_RenderLine(renderer_, static_cast<float>(bx + 3),
-                           static_cast<float>(by + kBox - 3),
-                           static_cast<float>(bx + kBox - 3), static_cast<float>(by + 3));
+        if (running) {
+            FillRect(renderer_, bx, by, kBox, kBox, kCheckDisFill);
+            DrawRect(renderer_, bx, by, kBox, kBox, kCheckDisBorder);
+            if (armedSession) {
+                // Armed but locked by the running scan: dimmed X, same mark.
+                SDL_SetRenderDrawColor(renderer_, kTextLo.r, kTextLo.g, kTextLo.b, kTextLo.a);
+                SDL_RenderLine(renderer_, static_cast<float>(bx + 3), static_cast<float>(by + 3),
+                               static_cast<float>(bx + kBox - 3),
+                               static_cast<float>(by + kBox - 3));
+                SDL_RenderLine(renderer_, static_cast<float>(bx + 3),
+                               static_cast<float>(by + kBox - 3),
+                               static_cast<float>(bx + kBox - 3), static_cast<float>(by + 3));
+            }
+        } else {
+            FillRect(renderer_, bx, by, kBox, kBox, armedSession ? kAccent : kField);
+            DrawRect(renderer_, bx, by, kBox, kBox, overSaveChk ? kAccentHover : kBorder);
+            if (armedSession) {
+                SDL_SetRenderDrawColor(renderer_, kTextHi.r, kTextHi.g, kTextHi.b, kTextHi.a);
+                SDL_RenderLine(renderer_, static_cast<float>(bx + 3), static_cast<float>(by + 3),
+                               static_cast<float>(bx + kBox - 3),
+                               static_cast<float>(by + kBox - 3));
+                SDL_RenderLine(renderer_, static_cast<float>(bx + 3),
+                               static_cast<float>(by + kBox - 3),
+                               static_cast<float>(bx + kBox - 3), static_cast<float>(by + 3));
+            }
         }
-        // Armed: show where the progress goes (session file name); otherwise
-        // the fixed label. Both fit the 100px label area of the checkbox.
-        std::wstring sesLab = armedSession ? BaseName(st.sessionOut) : L"Salva progressi";
-        if (sesLab.size() > 12) sesLab = L"..." + sesLab.substr(sesLab.size() - 9);
-        DrawTextVCenter(renderer_, fontBody_, ToUtf8(sesLab), bx + kBox + 8,
+        DrawTextVCenter(renderer_, fontBody_, "Salva progressi", bx + kBox + 8,
                         static_cast<int>(L.saveProgChk.y), static_cast<int>(L.saveProgChk.h),
                         running ? kTextLo : kTextHi);
     }
