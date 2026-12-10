@@ -17,6 +17,10 @@ struct TTF_Font;
 
 namespace bv::ui {
 
+// Window geometry computed per frame (definition in AppUI.cpp, kept private
+// to the view layer: forward-declared only so TipControlIdAt can name it).
+struct Layout;
+
 // SDL3 GUI for BackupVerifier (Phase 2). This class is ONLY the view layer: it
 // renders the orchestrator state and forwards input events to it. All scan
 // logic (inputs, worker thread, cancellation, results, export) lives in
@@ -117,6 +121,10 @@ private:
 
     // hits ------------------------------------------------------------------
     bool hit(int mx, int my, const SDL_FRect& r) const;
+    // M4: tooltip control id at (mx, my): 1..7 for the action-button row
+    // controls in tooltip order, 0 when none. Single source of truth for both
+    // the tooltip mapping (render) and click suppression (OnMouseDown).
+    int TipControlIdAt(const Layout& L, int mx, int my) const;
 
     // UI state (main thread) ------------------------------------------------
     SDL_Window* window_ = nullptr;
@@ -138,11 +146,21 @@ private:
     bool standbyDone_ = false;
     // Hover tooltips on the action-button row: id of the hovered control
     // (0 = none), the tick when the current hover started (the tooltip only
-    // appears after a short delay), and whether a repaint is still pending
-    // until that delay elapses with a perfectly still mouse.
+    // appears after a 450 ms delay), and whether a repaint is still pending
+    // until that delay elapses with a perfectly still mouse. tipPending_ is
+    // true only while that delay window is open, so the busy repaint it
+    // causes is bounded to ~450 ms per hover, never an endless spin.
     int tipHoverId_ = 0;
     Uint64 tipEnterTicks_ = 0;
     bool tipPending_ = false;
+    // M4: control whose tooltip is suppressed after a left click on it
+    // (0 = none). Cleared as soon as the hovered control changes, so the
+    // tooltip never pops up on a button the user just pressed.
+    int tipSuppressedId_ = 0;
+    // M4: false while the OS cursor is outside the window (mouse leave /
+    // focus lost). render() then forces hoverId = 0: no tooltip is pending
+    // or shown for a hover that no longer physically exists.
+    bool mouseInside_ = false;
     uint8_t filter_ = kFilterAll;
     int scroll_ = 0;
 

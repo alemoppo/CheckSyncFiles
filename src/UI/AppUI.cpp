@@ -33,14 +33,48 @@
 
 namespace bv::ui {
 
-namespace {
-
+// Window geometry constants (constexpr: internal linkage, shared with Layout).
 constexpr int kMargin = 12;
 constexpr int kLabelW = 100;
 constexpr int kFieldH = 28;
 constexpr int kGap = 8;
 constexpr int kRowH = 20;
 constexpr int kBrowseW = 76;
+
+// Geometry for the whole window, shared by render() (drawing) and
+// OnMouseDown() (hit-testing) so the two can never drift apart. Declared in
+// AppUI.h (forward) so the AppUI::TipControlIdAt helper can name it; only
+// AppUI.cpp sees the definition.
+struct Layout {
+    int labelX = kMargin;
+    int fieldX = 0;      // field left edge
+    int fieldW = 0;      // field width
+    int browseX = 0;     // browse button left edge
+    int browseW = kBrowseW;
+
+    // NOTE: no y4 — the thread-selection row was removed (Auto is resolved
+    // from the IO class); y5 chains directly off y3b to leave no gap.
+    int y1 = 0, y2 = 0, y3 = 0, y3b = 0, y5 = 0;
+    int yCkpt = 0; // Phase 4: checkpoint interval steppers (session armed)
+    int yBar = 0;  // selection / group-action bar above the results list
+    int y6 = 0, y7 = 0, y8 = 0, yList = 0, listBottom = 0, summaryY = 0;
+    int hTrackY = 0; // 12px horizontal-scrollbar strip just below the list
+    int metricsY = 0; // footer row above the counters (standby checkbox)
+
+    SDL_FRect sourceField, destField;
+    SDL_FRect sourceBrowse, destBrowse;
+
+    SDL_FRect startBtn, snapBtn, exportBtn, caricaBtn;
+    // Phase 3: "Salva progressi" checkbox (session capture arming, right of
+    // AVVIA) + resume button (right of CARICA SNAP.).
+    SDL_FRect saveProgChk, resumeBtn;
+    // Sync: global "Sincronizza tutto" A -> B (right of RIPRENDI).
+    SDL_FRect syncBtn;
+    // Multi-selection bar (above the list).
+    SDL_FRect selAllBtn, selNoneBtn, syncSelABBtn, syncSelBABtn;
+};
+
+namespace {
 
 // Results-list row geometry: fixed checkbox gutter, then status and path.
 // Path/status scroll horizontally, the checkbox stays put.
@@ -130,37 +164,6 @@ int SliderPercentFromX(int mx) {
     const int p = static_cast<int>(frac * 100.0 + 0.5);
     return std::clamp(p, 0, 100);
 }
-
-// Geometry for the whole window, shared by render() (drawing) and
-// OnMouseDown() (hit-testing) so the two can never drift apart.
-struct Layout {
-    int labelX = kMargin;
-    int fieldX = 0;      // field left edge
-    int fieldW = 0;      // field width
-    int browseX = 0;     // browse button left edge
-    int browseW = kBrowseW;
-
-    // NOTE: no y4 — the thread-selection row was removed (Auto is resolved
-    // from the IO class); y5 chains directly off y3b to leave no gap.
-    int y1 = 0, y2 = 0, y3 = 0, y3b = 0, y5 = 0;
-    int yCkpt = 0; // Phase 4: checkpoint interval steppers (session armed)
-    int yBar = 0;  // selection / group-action bar above the results list
-    int y6 = 0, y7 = 0, y8 = 0, yList = 0, listBottom = 0, summaryY = 0;
-    int hTrackY = 0; // 12px horizontal-scrollbar strip just below the list
-    int metricsY = 0; // footer row above the counters (standby checkbox)
-
-    SDL_FRect sourceField, destField;
-    SDL_FRect sourceBrowse, destBrowse;
-
-    SDL_FRect startBtn, snapBtn, exportBtn, caricaBtn;
-    // Phase 3: "Salva progressi" checkbox (session capture arming, right of
-    // AVVIA) + resume button (right of CARICA SNAP.).
-    SDL_FRect saveProgChk, resumeBtn;
-    // Sync: global "Sincronizza tutto" A -> B (right of RIPRENDI).
-    SDL_FRect syncBtn;
-    // Multi-selection bar (above the list).
-    SDL_FRect selAllBtn, selNoneBtn, syncSelABBtn, syncSelBABtn;
-};
 
 Layout ComputeLayout(int W, int H) {
     Layout L;
@@ -957,6 +960,20 @@ bool AppUI::hit(int mx, int my, const SDL_FRect& r) const {
     return mx >= r.x && mx < r.x + r.w && my >= r.y && my < r.y + r.h;
 }
 
+int AppUI::TipControlIdAt(const Layout& L, int mx, int my) const {
+    // Action-button row in tooltip order: 1..7, 0 = no control. Same hit
+    // rectangles as the drawing code, so the tooltip can never point at a
+    // control that is not under the cursor.
+    if (hit(mx, my, L.startBtn)) return 1;
+    if (hit(mx, my, L.saveProgChk)) return 2;
+    if (hit(mx, my, L.snapBtn)) return 3;
+    if (hit(mx, my, L.exportBtn)) return 4;
+    if (hit(mx, my, L.caricaBtn)) return 5;
+    if (hit(mx, my, L.resumeBtn)) return 6;
+    if (hit(mx, my, L.syncBtn)) return 7;
+    return 0;
+}
+
 void AppUI::processEvents() {
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
@@ -972,6 +989,7 @@ void AppUI::processEvents() {
                 dirty_ = true;
                 break;
             case SDL_EVENT_MOUSE_MOTION:
+                mouseInside_ = true; // M4: hover state is valid again
                 dirty_ = true; // refresh hover highlights
                 if (sliderDragging_) {
                     orch_.setVerifyPercent(SliderPercentFromX(static_cast<int>(ev.motion.x)));
@@ -1018,6 +1036,8 @@ void AppUI::processEvents() {
                 if (ev.button.button == SDL_BUTTON_RIGHT) {
                     OnRightClick(static_cast<int>(ev.button.x), static_cast<int>(ev.button.y));
                 } else if (ev.button.button == SDL_BUTTON_LEFT) {
+                    // M4: repaint so a click-suppressed tooltip disappears.
+                    dirty_ = true;
                     if (ctxOpen_) {
                         OnContextMenuClick(static_cast<int>(ev.button.x),
                                            static_cast<int>(ev.button.y));
@@ -1030,6 +1050,23 @@ void AppUI::processEvents() {
                 scrollbarDragging_ = false;
                 hDragging_ = false;
                 sliderDragging_ = false;
+                break;
+            case SDL_EVENT_WINDOW_MOUSE_ENTER:
+                // M4: cursor back inside the window: hover/tooltips valid.
+                mouseInside_ = true;
+                dirty_ = true;
+                break;
+            case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+            case SDL_EVENT_WINDOW_FOCUS_LOST:
+                // M4: cursor outside the window (or window unfocused, e.g.
+                // alt-tab): drop hover/tooltip state so nothing stays pending
+                // or drawn, and stop the busy tooltip repaint.
+                mouseInside_ = false;
+                tipHoverId_ = 0;
+                tipEnterTicks_ = 0;
+                tipPending_ = false;
+                tipSuppressedId_ = 0;
+                dirty_ = true;
                 break;
             case SDL_EVENT_MOUSE_WHEEL:
                 // `mouse_x/mouse_y` are the cursor position; `x/y` are only the
@@ -1066,6 +1103,11 @@ void AppUI::processEvents() {
 
 void AppUI::OnMouseDown(int mx, int my) {
     const Layout L = ComputeLayout(winW_, winH_);
+
+    // M4: a left click suppresses the tooltip of the control under the
+    // cursor until the hover target changes, so no tooltip pops up on the
+    // button the user just pressed (0 when no control is hit: no effect).
+    tipSuppressedId_ = TipControlIdAt(L, mx, my);
 
     const bv::ScanOrchestrator::UiSnapshot st = orch_.snapshot();
     const bool running = st.running;
@@ -3033,27 +3075,30 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
                       kTextLo);
     }
     // ---- Hover tooltips (action-button row) ----
-    // Id-per-control hover tracking with a short show delay. While the delay
-    // is pending, tipPending_ keeps the run loop repainting so the tooltip
-    // appears even with a perfectly still mouse.
+    // Id-per-control hover tracking with a 450 ms show delay. While that
+    // delay window is open tipPending_ keeps the run loop repainting so the
+    // tooltip appears even with a perfectly still mouse; the busy repaint is
+    // bounded to the window itself (once shown or abandoned it stops).
     {
-        int hoverId = 0;
-        if (hit(static_cast<int>(mx), static_cast<int>(my), L.startBtn)) hoverId = 1;
-        else if (hit(static_cast<int>(mx), static_cast<int>(my), L.saveProgChk)) hoverId = 2;
-        else if (hit(static_cast<int>(mx), static_cast<int>(my), L.snapBtn)) hoverId = 3;
-        else if (hit(static_cast<int>(mx), static_cast<int>(my), L.exportBtn)) hoverId = 4;
-        else if (hit(static_cast<int>(mx), static_cast<int>(my), L.caricaBtn)) hoverId = 5;
-        else if (hit(static_cast<int>(mx), static_cast<int>(my), L.resumeBtn)) hoverId = 6;
-        else if (hit(static_cast<int>(mx), static_cast<int>(my), L.syncBtn)) hoverId = 7;
+        // M4: with the cursor outside the window (leave/focus lost) no
+        // control can be hovered: force hoverId = 0.
+        const int hoverId =
+            mouseInside_ ? TipControlIdAt(L, static_cast<int>(mx), static_cast<int>(my)) : 0;
 
         const Uint64 now = SDL_GetTicks();
         if (hoverId != tipHoverId_) {
             tipHoverId_ = hoverId;
             tipEnterTicks_ = now;
+            // M4: the hover target changed: any click suppression ends.
+            tipSuppressedId_ = 0;
         }
         constexpr Uint64 kTipDelayMs = 450;
-        const bool tipShown = tipHoverId_ != 0 && now - tipEnterTicks_ >= kTipDelayMs;
-        tipPending_ = tipHoverId_ != 0 && !tipShown;
+        // M4: after a left click on a control its tooltip stays hidden until
+        // the hover target changes.
+        const bool tipSuppressed = tipHoverId_ != 0 && tipHoverId_ == tipSuppressedId_;
+        const bool tipShown =
+            !tipSuppressed && tipHoverId_ != 0 && now - tipEnterTicks_ >= kTipDelayMs;
+        tipPending_ = !tipSuppressed && tipHoverId_ != 0 && !tipShown;
         if (tipShown) {
             std::string tipText;
             switch (tipHoverId_) {
@@ -3065,8 +3110,14 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
                                     "corso).";
                     break;
                 case 2:
-                    tipText = "Arma il salvataggio dei progressi della scansione su file, "
-                              "per riprendarla dopo con RIPRENDI.";
+                    // M4: two texts — un-armed explains the action; armed
+                    // names the session file it is writing to.
+                    tipText = armedSession
+                                  ? "Salvataggio dei progressi attivo nel file " +
+                                        ToUtf8(BaseName(st.sessionOut)) +
+                                        ". Riclicca per disattivarlo."
+                                  : "Arma il salvataggio dei progressi della scansione su file, "
+                                    "per riprenderla dopo con RIPRENDI.";
                     break;
                 case 3:
                     tipText = "Salva i risultati correnti in un file snapshot (.bvss), "
