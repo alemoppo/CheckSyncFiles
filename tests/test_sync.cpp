@@ -1521,3 +1521,150 @@ TEST("sync-confirm: B->A delete warning is singular/plural and A->B stays identi
         CHECK(t.find(L"Cartelle da eliminare: 1\n") != std::wstring::npos);
     }
 });
+
+// ---------------------------------------------------------------------------
+// M7: selection-sync coverage gaps. T2 (ancestor with Identical sibling) and
+// the file-level guarded ancestor skip are already covered by
+// "sync-e2e: selective A->B delete keeps an unselected identical sibling" and
+// "sync-exec: selection plan preserves unselected extras in a shared dir".
+// ---------------------------------------------------------------------------
+
+// T1: end-to-end B->A delete of a Missing row. Missing means "only in A", so
+// syncing B over A removes it from A; the unselected Missing row must survive.
+TEST("sync-e2e: selective B->A delete removes a Missing file from A only", [] {
+    const std::wstring a = MakeTempDir();
+    const std::wstring b = MakeTempDir();
+    CHECK(WriteFileBytes(a + L"\\gone.txt", "x", 1));
+    CHECK(WriteFileBytes(a + L"\\keep.txt", "k", 1));
+    CHECK(WriteFileBytes(b + L"\\keep.txt", "k", 1));
+
+    ResultSet rs;
+    rs.problems.push_back(MakeRow(Status::Missing, L"gone.txt", false, 1));
+    rs.problems.push_back(MakeRow(Status::Missing, L"keep.txt", false, 1));
+
+    const SyncPlan plan = BuildSelectionPlan(rs, {L"gone.txt"}, a, b, /*toA=*/true);
+    CHECK_EQ(plan.actions.size(), 1ull);
+    CHECK(plan.actions[0].op == SyncOp::FileDelete);
+    CHECK(plan.actions[0].relativePath == L"gone.txt");
+    CHECK(!plan.sourceIsA);
+    CHECK_EQ(plan.summary.deleteFiles, 1ull);
+    CHECK_EQ(plan.summary.copyFiles, 0ull);
+
+    const SyncReport rep = ExecutePlan(plan, nullptr);
+    CHECK_EQ(rep.failedCount, 0ull);
+    CHECK_EQ(rep.doneCount, 1ull);
+    CHECK_EQ(rep.skippedCount, 0ull);
+    CHECK(!fs::exists(a + L"\\gone.txt"));
+    CHECK(ReadAll(a + L"\\keep.txt") == "k"); // unselected Missing row kept
+    CHECK(ReadAll(b + L"\\keep.txt") == "k"); // B never modified
+});
+
+// T3: a selected Extra DIRECTORY row (not just an ancestor) goes through the
+// guarded delete: its unlisted child aborts the removal and the whole tree is
+// preserved and reported as skipped, never as a failure.
+TEST("sync-e2e: selected Extra directory delete is guarded against unlisted content", [] {
+    const std::wstring a = MakeTempDir();
+    const std::wstring b = MakeTempDir();
+    CHECK(fs::create_directories(b + L"\\stale_dir"));
+    CHECK(WriteFileBytes(b + L"\\stale_dir\\hidden.txt", "h", 1));
+
+    ResultSet rs;
+    rs.problems.push_back(MakeRow(Status::Extra, L"stale_dir", true));
+    const SyncPlan plan = BuildSelectionPlan(rs, {L"stale_dir"}, a, b, /*toA=*/false);
+    CHECK_EQ(plan.actions.size(), 1ull);
+    CHECK(plan.actions[0].op == SyncOp::DirDelete);
+    CHECK(plan.actions[0].relativePath == L"stale_dir");
+
+    const SyncReport rep = ExecutePlan(plan, nullptr);
+    CHECK_EQ(rep.failedCount, 0ull);
+    CHECK_EQ(rep.doneCount, 0ull);
+    CHECK_EQ(rep.skippedCount, 1ull);
+    CHECK(fs::is_directory(b + L"\\stale_dir"));
+    CHECK(ReadAll(b + L"\\stale_dir\\hidden.txt") == "h");
+});
+
+// T4: one row per action kind, mixed into one selection: every summary
+// counter must land in the right field in both directions.
+TEST("sync-plan: mixed selection fills every summary counter in both directions", [] {
+    ResultSet rs;
+    rs.problems.push_back(MakeRow(Status::Missing, L"m.txt", false, 10));
+    rs.problems.push_back(MakeRow(Status::Extra, L"e.txt", false, 0, 4));
+    rs.problems.push_back(MakeRow(Status::SizeMismatch, L"c.txt", false, 7, 9));
+    rs.problems.push_back(MakeRow(Status::Missing, L"md", true));
+    rs.problems.push_back(MakeRow(Status::Extra, L"ed", true));
+    rs.problems.push_back(
+        MakeRow(Status::Missing, L"ml", true, 0, 0, ReparseKind::Junction));
+    rs.problems.push_back(
+        MakeRow(Status::Extra, L"el", false, 0, 4, ReparseKind::SymlinkFile));
+    rs.problems.push_back(MakeMismatchRow(L"jl", true, ReparseKind::Junction, true,
+                                          ReparseKind::Junction, 0, 0,
+                                          Status::ContentMismatch));
+    const std::vector<std::wstring> sel = {L"m.txt", L"e.txt", L"c.txt", L"md",
+                                           L"ed",    L"ml",   L"el",    L"jl"};
+
+    // A -> B: copy m.txt, replace c.txt, delete e.txt and el, create md,
+    // delete ed, create ml, replace jl.
+    const SyncPlan ab = BuildSelectionPlan(rs, sel, L"C:\\A", L"C:\\B", /*toA=*/false);
+    CHECK_EQ(ab.actions.size(), 8ull);
+    CHECK_EQ(ab.summary.copyFiles, 1ull);
+    CHECK_EQ(ab.summary.replaceFiles, 1ull);
+    CHECK_EQ(ab.summary.deleteFiles, 1ull);
+    CHECK_EQ(ab.summary.createDirs, 1ull);
+    CHECK_EQ(ab.summary.deleteDirs, 1ull);
+    CHECK_EQ(ab.summary.createLinks, 1ull);
+    CHECK_EQ(ab.summary.replaceLinks, 1ull);
+    CHECK_EQ(ab.summary.deleteLinks, 1ull);
+    CHECK_EQ(ab.summary.bytesToCopy, 17ull); // 10 (copy) + 7 (replace source)
+
+    // B -> A: the mirror image; byte estimates follow the B-side sizes.
+    const SyncPlan ba = BuildSelectionPlan(rs, sel, L"C:\\A", L"C:\\B", /*toA=*/true);
+    CHECK_EQ(ba.actions.size(), 8ull);
+    CHECK_EQ(ba.summary.copyFiles, 1ull);
+    CHECK_EQ(ba.summary.replaceFiles, 1ull);
+    CHECK_EQ(ba.summary.deleteFiles, 1ull);
+    CHECK_EQ(ba.summary.createDirs, 1ull);
+    CHECK_EQ(ba.summary.deleteDirs, 1ull);
+    CHECK_EQ(ba.summary.createLinks, 1ull);
+    CHECK_EQ(ba.summary.replaceLinks, 1ull);
+    CHECK_EQ(ba.summary.deleteLinks, 1ull);
+    CHECK_EQ(ba.summary.bytesToCopy, 13ull); // 4 (copy) + 9 (replace source)
+});
+
+// T5: degenerate selections: empty, unknown path, duplicates in other case,
+// and an empty relativePath row (never plannable, only a skip).
+TEST("sync-plan: selection edge cases (empty, unknown, duplicate, empty path)", [] {
+    ResultSet rs;
+    rs.problems.push_back(MakeRow(Status::Extra, L"dup.txt"));
+    rs.problems.push_back(MakeRow(Status::Missing, L"", false, 3));
+
+    // Empty selection: nothing planned and nothing skipped; roots still set.
+    {
+        const SyncPlan p = BuildSelectionPlan(rs, {}, L"C:\\A", L"C:\\B", false);
+        CHECK(p.actions.empty());
+        CHECK(p.skipped.empty());
+        CHECK(p.sourceRoot == L"C:\\A" && p.destRoot == L"C:\\B");
+        CHECK(p.sourceIsA);
+    }
+    // Unknown rel: matches no row, so no action and no skip.
+    {
+        const SyncPlan p =
+            BuildSelectionPlan(rs, {L"nope.txt"}, L"C:\\A", L"C:\\B", false);
+        CHECK(p.actions.empty());
+        CHECK(p.skipped.empty());
+    }
+    // Duplicate selection in another case collapses to a single action.
+    {
+        const SyncPlan p = BuildSelectionPlan(rs, {L"dup.txt", L"DUP.TXT", L"dup.txt"},
+                                              L"C:\\A", L"C:\\B", false);
+        CHECK_EQ(p.actions.size(), 1ull);
+        CHECK(p.actions[0].op == SyncOp::FileDelete);
+        CHECK_EQ(p.summary.deleteFiles, 1ull);
+    }
+    // Empty relativePath: selected but unplannable, skipped out-of-root.
+    {
+        const SyncPlan p = BuildSelectionPlan(rs, {L""}, L"C:\\A", L"C:\\B", false);
+        CHECK(p.actions.empty());
+        CHECK_EQ(p.skipped.size(), 1ull);
+        CHECK(p.skipped[0].find("percorso fuori radice") != std::string::npos);
+    }
+});
