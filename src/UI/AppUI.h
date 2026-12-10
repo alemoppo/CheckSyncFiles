@@ -268,6 +268,15 @@ private:
     // Filtered view of uiResults_.problems, rebuilt only by rebuildFilteredCache
     // (new results or filter change). Render + mouse handlers read this instead
     // of rescanning problems every frame/event.
+    //
+    // INVARIANT (M1): every pointer here must address a row inside the LIVE
+    // uiResults_.problems storage. The cache is therefore only valid between a
+    // rebuildFilteredCache() and the next mutation of uiResults_. Any code that
+    // mutates uiResults_ (syncResultsCache, PollSingleVerify, PollSyncReport)
+    // must either clear this cache before the mutation or rebuild it before any
+    // reader runs -- never read it while it still points into replaced/freed
+    // storage. refreshVisibleSelectionState carries a debug-only assert that
+    // enforces this range.
     std::vector<const FileResult*> filteredCache_;
     // Multi-select state: folded relative paths of the checked rows and the
     // folded key of the shift-range anchor (last plain checkbox click).

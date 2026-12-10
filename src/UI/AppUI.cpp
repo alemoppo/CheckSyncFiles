@@ -1,6 +1,7 @@
 #include "UI/AppUI.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -1895,8 +1896,14 @@ void AppUI::PollSyncReport() {
             }
         }
     }
-    PruneRowSelection();
+    // M1b: rebuild the filtered cache BEFORE pruning the selection. The
+    // ApplySingleResult calls above retired rows from uiResults_.problems, so
+    // filteredCache_ now holds dangling pointers. PruneRowSelection ends with
+    // refreshVisibleSelectionState, which dereferences every cached pointer;
+    // rebuilding first refills the cache from the live problems so that read
+    // is safe (and the later prune refresh recomputes the tri-state anyway).
     rebuildFilteredCache();
+    PruneRowSelection();
     localNote_ = L"Sincronizzazione: " + std::to_wstring(rep.doneCount) + L" completate, " +
                  std::to_wstring(failed) + L" fallite, " +
                  std::to_wstring(rep.skippedCount) + L" saltate.";
@@ -2218,6 +2225,18 @@ bool AppUI::IsRowSelected(const FileResult& row) const {
 }
 
 void AppUI::refreshVisibleSelectionState() {
+#ifndef NDEBUG
+    // M1e: invariant guard. Every pointer cached in filteredCache_ must
+    // address a row inside the live uiResults_.problems storage. A stale
+    // cache (pointer into a replaced/freed problems vector) would be caught
+    // here instead of silently dereferencing freed memory below.
+    const FileResult* base = uiResults_.problems.data();
+    const size_t count = uiResults_.problems.size();
+    for (const FileResult* r : filteredCache_) {
+        assert(r >= base && r < base + count &&
+               "filteredCache_ pointer outside uiResults_.problems (stale cache)");
+    }
+#endif
     // Root-level error rows (empty relativePath) are never selectable, so
     // the tri-state reflects only the selectable visible rows.
     size_t selected = 0;
@@ -2340,6 +2359,15 @@ std::vector<std::wstring> AppUI::SelectedRelPaths() const {
 
 void AppUI::syncResultsCache(const bv::ScanOrchestrator::UiSnapshot& st) {
     if (st.resultsReady && !resultsReadySeen_) {
+        // M1a: invalidate the filtered cache BEFORE swapping in the new
+        // results. filteredCache_ holds pointers into the old uiResults_.
+        // problems; once that vector is replaced those pointers dangle, and
+        // any reader in between (ClearRowSelection -> refreshVisibleSelection
+        // State) would dereference freed memory. Clearing first makes the
+        // cache empty (safe to read) until rebuildFilteredCache refills it.
+        filteredCache_.clear();
+        allVisibleSelected_ = false;
+        anyVisibleSelected_ = false;
         uiResults_ = orch_.results();
         resultsSourceRoot_ = st.source;
         resultsDestRoot_ = st.dest;
