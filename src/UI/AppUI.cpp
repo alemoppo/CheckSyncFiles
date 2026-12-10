@@ -1347,10 +1347,15 @@ void AppUI::OnMouseDown(int mx, int my) {
             const int maxScroll =
                 std::max(0, static_cast<int>(filteredCache_.size()) - visible);
             const int row = (my - L.yList) / kRowH;
-            const int idx = std::clamp(scroll_, 0, maxScroll) + row;
-            if (idx >= 0 && idx < static_cast<int>(filteredCache_.size())) {
-                const bool shift = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
-                ToggleRowSelection(filteredCache_, static_cast<size_t>(idx), shift);
+            // Only fully drawn rows are clickable: when the list height is
+            // not a multiple of kRowH the bottom strip paints no row, so a
+            // click there must not toggle a row the user cannot see.
+            if (row >= 0 && row < visible) {
+                const int idx = std::clamp(scroll_, 0, maxScroll) + row;
+                if (idx >= 0 && idx < static_cast<int>(filteredCache_.size())) {
+                    const bool shift = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
+                    ToggleRowSelection(filteredCache_, static_cast<size_t>(idx), shift);
+                }
             }
             dirty_.store(true);
             return;
@@ -1476,8 +1481,14 @@ void AppUI::OnRightClick(int mx, int my) {
         dirty_ = true;
         return;
     }
+    const int row = (my - L.yList) / kRowH;
+    // Same rule as the checkbox hit-test: only fully drawn rows respond.
+    if (row < 0 || row >= visible) {
+        dirty_ = true;
+        return;
+    }
     const int maxScroll = std::max(0, static_cast<int>(filteredCache_.size()) - visible);
-    const int idx = std::clamp(scroll_, 0, maxScroll) + (my - L.yList) / kRowH;
+    const int idx = std::clamp(scroll_, 0, maxScroll) + row;
     if (idx < 0 || idx >= static_cast<int>(filteredCache_.size())) {
         dirty_ = true;
         return;
@@ -2205,17 +2216,25 @@ bool AppUI::IsRowSelected(const FileResult& row) const {
 }
 
 void AppUI::refreshVisibleSelectionState() {
+    // Root-level error rows (empty relativePath) are never selectable, so
+    // the tri-state reflects only the selectable visible rows.
     size_t selected = 0;
+    size_t selectable = 0;
     for (const FileResult* r : filteredCache_) {
+        if (r->relativePath.empty()) continue;
+        ++selectable;
         if (IsRowSelected(*r)) ++selected;
     }
-    allVisibleSelected_ = !filteredCache_.empty() && selected == filteredCache_.size();
+    allVisibleSelected_ = selectable > 0 && selected == selectable;
     anyVisibleSelected_ = selected > 0;
 }
 
 void AppUI::ToggleRowSelection(const std::vector<const FileResult*>& rows, size_t idx,
                                bool shift) {
     if (idx >= rows.size()) return;
+    // Root-level error rows have no relative path: there is nothing to plan
+    // for them, so they are never selectable (the click is inert).
+    if (rows[idx]->relativePath.empty()) return;
     const std::wstring key = pathutil::FoldForCompare(rows[idx]->relativePath);
     if (shift && !selectionAnchor_.empty()) {
         size_t anchor = rows.size();
@@ -2233,6 +2252,8 @@ void AppUI::ToggleRowSelection(const std::vector<const FileResult*>& rows, size_
             const size_t lo = std::min(anchor, idx);
             const size_t hi = std::max(anchor, idx);
             for (size_t i = lo; i <= hi; ++i) {
+                // Skip non-selectable root error rows inside the range.
+                if (rows[i]->relativePath.empty()) continue;
                 const std::wstring k =
                     pathutil::FoldForCompare(rows[i]->relativePath);
                 if (select) {
@@ -2254,6 +2275,8 @@ void AppUI::ToggleRowSelection(const std::vector<const FileResult*>& rows, size_
 void AppUI::SelectAllVisibleRows(bool select) {
     if (filteredCache_.empty()) return;
     for (const FileResult* r : filteredCache_) {
+        // Root-level error rows are not selectable (nothing to plan for).
+        if (r->relativePath.empty()) continue;
         const std::wstring key = pathutil::FoldForCompare(r->relativePath);
         if (select) {
             selectedRels_.insert(key);
@@ -2262,8 +2285,13 @@ void AppUI::SelectAllVisibleRows(bool select) {
         }
     }
     if (select) {
-        selectionAnchor_ =
-            pathutil::FoldForCompare(filteredCache_.front()->relativePath);
+        // Anchor at the first selectable row for a subsequent shift-click.
+        for (const FileResult* r : filteredCache_) {
+            if (!r->relativePath.empty()) {
+                selectionAnchor_ = pathutil::FoldForCompare(r->relativePath);
+                break;
+            }
+        }
     } else if (!selectionAnchor_.empty() &&
                selectedRels_.find(selectionAnchor_) == selectedRels_.end()) {
         selectionAnchor_.clear();

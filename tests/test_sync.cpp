@@ -217,6 +217,161 @@ TEST("sync-exec: selection plan preserves unselected extras in a shared dir", []
     CHECK(!fs::exists(b + L"\\only_a.txt")); // unselected Missing not copied
 });
 
+TEST("sync-e2e: selective A->B delete keeps an unselected identical sibling", [] {
+    // dir/drop.txt is Extra; dir/identical.txt is Identical on both sides.
+    // Identical rows never reach ResultSet::problems, so the ancestor guard
+    // must come from the executor's emptiness check, not from claimed rows:
+    // the guarded DirDelete is scheduled but refuses to remove dir.
+    const std::wstring a = MakeTempDir();
+    const std::wstring b = MakeTempDir();
+    CHECK(fs::create_directories(a + L"\\dir"));
+    CHECK(fs::create_directories(b + L"\\dir"));
+    CHECK(WriteFileBytes(a + L"\\dir\\identical.txt", "same", 4));
+    CHECK(WriteFileBytes(b + L"\\dir\\identical.txt", "same", 4));
+    CHECK(WriteFileBytes(b + L"\\dir\\drop.txt", "x", 1));
+
+    ResultSet rs;
+    rs.problems.push_back(MakeRow(Status::Extra, L"dir\\drop.txt"));
+    // No row for dir\\identical.txt: identical files are counters, not problems.
+    const SyncPlan plan =
+        BuildSelectionPlan(rs, {L"dir\\drop.txt"}, a, b, /*toA=*/false);
+    // FileDelete drop.txt + the guarded ancestor DirDelete for dir.
+    CHECK_EQ(plan.actions.size(), 2ull);
+    CHECK(plan.actions[0].op == SyncOp::FileDelete);
+    CHECK(plan.actions[0].relativePath == L"dir\\drop.txt");
+    CHECK(plan.actions[1].op == SyncOp::DirDelete);
+    CHECK(plan.actions[1].relativePath == L"dir");
+    const SyncReport rep = ExecutePlan(plan, nullptr);
+    CHECK_EQ(rep.failedCount, 0ull);
+    CHECK_EQ(rep.doneCount, 1ull);
+    CHECK_EQ(rep.skippedCount, 1ull); // dir still holds identical.txt
+    CHECK(!fs::exists(b + L"\\dir\\drop.txt"));
+    CHECK(fs::is_directory(b + L"\\dir"));
+    CHECK(ReadAll(b + L"\\dir\\identical.txt") == "same");
+    CHECK(ReadAll(a + L"\\dir\\identical.txt") == "same"); // A untouched
+});
+
+TEST("sync-plan: selection mismatch rows follow the source side in both directions", [] {
+    // A file / B empty dir: A->B clears the dir then replaces the file;
+    // B->A creates the dir (the executor clears the live file inline).
+    {
+        ResultSet rs;
+        rs.problems.push_back(MakeMismatchRow(L"foo", false, ReparseKind::None, true,
+                                              ReparseKind::None, 10, 0));
+        const SyncPlan ab =
+            BuildSelectionPlan(rs, {L"foo"}, L"C:\\A", L"C:\\B", /*toA=*/false);
+        CHECK_EQ(ab.actions.size(), 2ull);
+        CHECK(ab.actions[0].op == SyncOp::DirDelete);
+        CHECK(ab.actions[0].relativePath == L"foo");
+        CHECK(ab.actions[1].op == SyncOp::FileReplace);
+        CHECK_EQ(ab.summary.bytesToCopy, 10ull); // sizeSource of the file side
+        CHECK(ab.sourceIsA);
+
+        const SyncPlan ba =
+            BuildSelectionPlan(rs, {L"foo"}, L"C:\\A", L"C:\\B", /*toA=*/true);
+        CHECK_EQ(ba.actions.size(), 1ull);
+        CHECK(ba.actions[0].op == SyncOp::DirCreate);
+        CHECK(!ba.sourceIsA);
+        CHECK_EQ(ba.summary.bytesToCopy, 0ull); // sizeDest of the dir side
+    }
+    // A file / B file symlink: A->B plain replace (the executor unlinks the
+    // conflicting link inline); B->A link replace (the link side is the src).
+    {
+        ResultSet rs;
+        rs.problems.push_back(MakeMismatchRow(L"x", false, ReparseKind::None, false,
+                                              ReparseKind::SymlinkFile, 5, 1));
+        const SyncPlan ab =
+            BuildSelectionPlan(rs, {L"x"}, L"C:\\A", L"C:\\B", /*toA=*/false);
+        CHECK_EQ(ab.actions.size(), 1ull);
+        CHECK(ab.actions[0].op == SyncOp::FileReplace);
+        const SyncPlan ba =
+            BuildSelectionPlan(rs, {L"x"}, L"C:\\A", L"C:\\B", /*toA=*/true);
+        CHECK_EQ(ba.actions.size(), 1ull);
+        CHECK(ba.actions[0].op == SyncOp::LinkReplace);
+    }
+    // A file symlink / B file: the mirror image, srcReparseKind drives it.
+    {
+        ResultSet rs;
+        rs.problems.push_back(MakeMismatchRow(L"x", false, ReparseKind::SymlinkFile,
+                                              false, ReparseKind::None, 1, 5));
+        const SyncPlan ab =
+            BuildSelectionPlan(rs, {L"x"}, L"C:\\A", L"C:\\B", /*toA=*/false);
+        CHECK_EQ(ab.actions.size(), 1ull);
+        CHECK(ab.actions[0].op == SyncOp::LinkReplace);
+        const SyncPlan ba =
+            BuildSelectionPlan(rs, {L"x"}, L"C:\\A", L"C:\\B", /*toA=*/true);
+        CHECK_EQ(ba.actions.size(), 1ull);
+        CHECK(ba.actions[0].op == SyncOp::FileReplace);
+    }
+    // Dir junctions on both sides with different targets: the link side
+    // drives the replace in both directions (dstReparseKind never confuses
+    // FileResult::isDirectory, which stays false for mismatch rows).
+    {
+        ResultSet rs;
+        rs.problems.push_back(MakeMismatchRow(L"j", true, ReparseKind::Junction, true,
+                                              ReparseKind::Junction, 0, 0,
+                                              Status::ContentMismatch));
+        const SyncPlan ab =
+            BuildSelectionPlan(rs, {L"j"}, L"C:\\A", L"C:\\B", /*toA=*/false);
+        CHECK_EQ(ab.actions.size(), 1ull);
+        CHECK(ab.actions[0].op == SyncOp::LinkReplace);
+        const SyncPlan ba =
+            BuildSelectionPlan(rs, {L"j"}, L"C:\\A", L"C:\\B", /*toA=*/true);
+        CHECK_EQ(ab.actions.size(), 1ull);
+        CHECK(ba.actions[0].op == SyncOp::LinkReplace);
+    }
+});
+
+TEST("sync-plan: selection skips unsupported reparse kinds, never copies", [] {
+    // A real unsupported reparse point cannot be created without a filter
+    // driver, so the guard is proven at plan level: a selected row carrying
+    // an unsupported kind on either side must never become a copy/replace or
+    // a delete action, in either direction.
+    ResultSet rs;
+    rs.problems.push_back(
+        MakeRow(Status::Missing, L"u1", false, 7, 0, ReparseKind::Other));
+    rs.problems.push_back(
+        MakeRow(Status::Extra, L"u2", false, 0, 0, ReparseKind::Unknown));
+    rs.problems.push_back(
+        MakeMismatchRow(L"u3", false, ReparseKind::Other, false, ReparseKind::None, 7, 0));
+    rs.problems.push_back(
+        MakeMismatchRow(L"u4", false, ReparseKind::None, false, ReparseKind::Unknown, 1, 7));
+    const std::vector<std::wstring> sel = {L"u1", L"u2", L"u3", L"u4"};
+    const SyncPlan ab = BuildSelectionPlan(rs, sel, L"C:\\A", L"C:\\B", /*toA=*/false);
+    CHECK(ab.actions.empty());
+    CHECK_EQ(ab.skipped.size(), 4ull);
+    const SyncPlan ba = BuildSelectionPlan(rs, sel, L"C:\\A", L"C:\\B", /*toA=*/true);
+    CHECK(ba.actions.empty());
+    CHECK_EQ(ba.skipped.size(), 4ull);
+});
+
+TEST("sync-plan: selection matching and source claims are case-insensitive", [] {
+    // FoldForCompare drives both the selected-row match and the ancestor
+    // claims: a selection typed in another case still plans the row, and an
+    // unselected row in another case still claims its ancestor.
+    ResultSet rs;
+    rs.problems.push_back(MakeRow(Status::Extra, L"dir\\Drop.TXT"));
+    const SyncPlan p =
+        BuildSelectionPlan(rs, {L"DIR\\drop.txt"}, L"C:\\A", L"C:\\B", /*toA=*/false);
+    // The folded selection matches the row despite the case difference; the
+    // ancestor DirDelete is scheduled too since no row claims "dir".
+    CHECK_EQ(p.actions.size(), 2ull);
+    CHECK(p.actions[0].op == SyncOp::FileDelete);
+    CHECK(p.actions[0].relativePath == L"dir\\Drop.TXT"); // row's own spelling
+    CHECK(p.actions[1].op == SyncOp::DirDelete);
+    CHECK(p.actions[1].relativePath == L"dir");
+
+    // The ancestor delete would be scheduled for "mix", but the unselected
+    // Missing row (differently cased) claims it on the source side.
+    ResultSet rs2;
+    rs2.problems.push_back(MakeRow(Status::Extra, L"mix\\drop.txt"));
+    rs2.problems.push_back(MakeRow(Status::Missing, L"MIX\\keep.txt", false, 1));
+    const SyncPlan p2 =
+        BuildSelectionPlan(rs2, {L"mix\\drop.txt"}, L"C:\\A", L"C:\\B", /*toA=*/false);
+    CHECK_EQ(p2.actions.size(), 1ull);
+    CHECK(p2.actions[0].op == SyncOp::FileDelete);
+});
+
 TEST("sync-plan: single manual actions", [] {
     const FileResult missing = MakeRow(Status::Missing, L"n.txt", false, 40);
     SyncPlan p = BuildSingleActionPlan(missing, ManualOp::CopyToDst, L"C:\\A", L"C:\\B",
@@ -733,6 +888,76 @@ TEST("sync-exec: extra symlink copies B->A as a link", [] {
     CHECK_EQ(rep.failedCount, 0ull);
     CHECK(GetReparseKind(a + L"\\alias", false) == ReparseKind::SymlinkFile);
     CHECK(ReadLinkTarget(a + L"\\alias") == a + L"\\real.txt");
+});
+
+TEST("sync-exec: selection moves file symlinks (or skips without rights)", [] {
+    // Selected Extra symlink on B -> recreated on A as a (rebased) symlink.
+    {
+        const std::wstring a = MakeTempDir();
+        const std::wstring b = MakeTempDir();
+        CHECK(WriteFileBytes(b + L"\\real.txt", "r", 1));
+        std::wstring linkErr;
+        if (!TryFileSymlink(b + L"\\alias", b + L"\\real.txt", linkErr)) {
+            SKIP_WITHOUT_PRIVILEGE(linkErr);
+        }
+        ResultSet rs;
+        rs.problems.push_back(
+            MakeRow(Status::Extra, L"alias", false, 0, 0, ReparseKind::SymlinkFile));
+        const SyncPlan plan =
+            BuildSelectionPlan(rs, {L"alias"}, a, b, /*toA=*/true);
+        CHECK_EQ(plan.actions.size(), 1ull);
+        CHECK(plan.actions[0].op == SyncOp::LinkCreate);
+        const SyncReport rep = ExecutePlan(plan, nullptr);
+        CHECK_EQ(rep.failedCount, 0ull);
+        CHECK(GetReparseKind(a + L"\\alias", false) == ReparseKind::SymlinkFile);
+        CHECK(ReadLinkTarget(a + L"\\alias") == a + L"\\real.txt");
+    }
+    // Selected A file / B symlink mismatch, A->B: plain replace, the link is
+    // unlinked inline and never written through.
+    {
+        const std::wstring a = MakeTempDir();
+        const std::wstring b = MakeTempDir();
+        CHECK(WriteFileBytes(b + L"\\real.txt", "r", 1));
+        std::wstring linkErr;
+        if (!TryFileSymlink(b + L"\\alias", b + L"\\real.txt", linkErr)) {
+            SKIP_WITHOUT_PRIVILEGE(linkErr);
+        }
+        CHECK(WriteFileBytes(a + L"\\alias", "plain", 5));
+        ResultSet rs;
+        rs.problems.push_back(MakeMismatchRow(L"alias", false, ReparseKind::None, false,
+                                              ReparseKind::SymlinkFile, 5, 1));
+        const SyncPlan plan =
+            BuildSelectionPlan(rs, {L"alias"}, a, b, /*toA=*/false);
+        CHECK_EQ(plan.actions.size(), 1ull);
+        CHECK(plan.actions[0].op == SyncOp::FileReplace);
+        const SyncReport rep = ExecutePlan(plan, nullptr);
+        CHECK_EQ(rep.failedCount, 0ull);
+        CHECK(GetReparseKind(b + L"\\alias", false) == ReparseKind::None);
+        CHECK(ReadAll(b + L"\\alias") == "plain");
+    }
+});
+
+TEST("sync-exec: selected extra junction syncs B->A as a link", [] {
+    // Junctions need no privileges, so this runs everywhere: a selected
+    // Extra directory link on B is recreated on A as a (rebased) junction.
+    const std::wstring a = MakeTempDir();
+    const std::wstring b = MakeTempDir();
+    CHECK(fs::create_directory(a + L"\\real"));
+    CHECK(fs::create_directory(b + L"\\real"));
+    std::wstring err;
+    CHECK(CreateLink(b + L"\\j", b + L"\\real", ReparseKind::Junction, err));
+    ResultSet rs;
+    rs.problems.push_back(
+        MakeRow(Status::Extra, L"j", true, 0, 0, ReparseKind::Junction));
+    const SyncPlan plan =
+        BuildSelectionPlan(rs, {L"j"}, a, b, /*toA=*/true);
+    CHECK_EQ(plan.actions.size(), 1ull);
+    CHECK(plan.actions[0].op == SyncOp::LinkCreate);
+    const SyncReport rep = ExecutePlan(plan, nullptr);
+    CHECK_EQ(rep.failedCount, 0ull);
+    CHECK_EQ(rep.doneCount, 1ull);
+    CHECK(GetReparseKind(a + L"\\j", false) == ReparseKind::Junction);
+    CHECK(ReadLinkTarget(a + L"\\j") == a + L"\\real");
 });
 
 TEST("sync-exec: write through a dest junction is refused, outside untouched", [] {
