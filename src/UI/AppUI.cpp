@@ -40,6 +40,14 @@ constexpr int kGap = 8;
 constexpr int kRowH = 20;
 constexpr int kBrowseW = 76;
 
+// Results-list row geometry: fixed checkbox gutter, then status and path.
+// Path/status scroll horizontally, the checkbox stays put.
+constexpr int kRowCheckX = kMargin + 4;
+constexpr int kRowCheckSize = 14;
+constexpr int kRowCheckHitW = 24;
+constexpr int kRowStatusX = kMargin + 28;
+constexpr int kRowTextX = kMargin + 146;
+
 // Right-click context menu metrics.
 constexpr int kCtxRowH = 26;
 constexpr int kCtxPadX = 12;
@@ -134,6 +142,7 @@ struct Layout {
     // from the IO class); y5 chains directly off y3b to leave no gap.
     int y1 = 0, y2 = 0, y3 = 0, y3b = 0, y5 = 0;
     int yCkpt = 0; // Phase 4: checkpoint interval steppers (session armed)
+    int yBar = 0;  // selection / group-action bar above the results list
     int y6 = 0, y7 = 0, y8 = 0, yList = 0, listBottom = 0, summaryY = 0;
     int hTrackY = 0; // 12px horizontal-scrollbar strip just below the list
     int metricsY = 0; // footer row above the counters (standby checkbox)
@@ -146,6 +155,8 @@ struct Layout {
     SDL_FRect sessionBtn, resumeBtn;
     // Sync: global "Sincronizza tutto" A -> B (right of RIPRENDI).
     SDL_FRect syncBtn;
+    // Multi-selection bar (above the list).
+    SDL_FRect selAllBtn, selNoneBtn, syncSelABBtn, syncSelBABtn;
 };
 
 Layout ComputeLayout(int W, int H) {
@@ -167,7 +178,8 @@ Layout ComputeLayout(int W, int H) {
     L.y6 = L.yCkpt + 28;
     L.y7 = L.y6 + 30;
     L.y8 = L.y7 + 32;
-    L.yList = L.y8 + 34;
+    L.yBar = L.y8 + 32; // selection/group-action bar (26px + gaps)
+    L.yList = L.yBar + 30;
     L.listBottom = H - 64;
     L.hTrackY = L.listBottom + 2; // 12px strip, 2px gap to metricsY (H-48)
     L.summaryY = H - 26;
@@ -189,6 +201,14 @@ Layout ComputeLayout(int W, int H) {
     L.sessionBtn = {static_cast<float>(kMargin + 550), static_cast<float>(L.y5), 120.0f, 30.0f};
     L.resumeBtn = {static_cast<float>(kMargin + 680), static_cast<float>(L.y5), 130.0f, 30.0f};
     L.syncBtn = {static_cast<float>(kMargin + 820), static_cast<float>(L.y5), 140.0f, 30.0f};
+
+    L.selAllBtn = {static_cast<float>(kMargin), static_cast<float>(L.yBar), 190.0f, 24.0f};
+    L.selNoneBtn = {static_cast<float>(kMargin + 198), static_cast<float>(L.yBar), 92.0f,
+                    24.0f};
+    L.syncSelBABtn = {static_cast<float>(W - kMargin - 160),
+                      static_cast<float>(L.yBar), 160.0f, 24.0f};
+    L.syncSelABBtn = {L.syncSelBABtn.x - 6.0f - 160.0f, static_cast<float>(L.yBar),
+                      160.0f, 24.0f};
     return L;
 }
 
@@ -198,6 +218,7 @@ struct RGBA {
 };
 constexpr RGBA kBg{30, 30, 34, 255};
 constexpr RGBA kPanel{46, 46, 52, 255};
+constexpr RGBA kRowSel{52, 68, 96, 255}; // checked-row background
 constexpr RGBA kField{20, 20, 24, 255};
 constexpr RGBA kBorder{90, 90, 100, 255};
 constexpr RGBA kTextHi{235, 235, 240, 255};
@@ -1211,6 +1232,57 @@ void AppUI::OnMouseDown(int mx, int my) {
         }
     }
 
+    // Multi-selection bar above the list: select all visible, clear, or sync
+    // the checked rows in either direction. Selection itself stays usable
+    // while the engine runs; only the sync buttons wait for idle.
+    {
+        const bool listSelectable = filter_ != kFilterTimings &&
+                                    filter_ != kFilterIdentical &&
+                                    !filteredCache_.empty();
+        if (listSelectable && hit(mx, my, L.selAllBtn)) {
+            SelectAllVisibleRows(!AllVisibleRowsSelected());
+            dirty_.store(true);
+            return;
+        }
+        if (!selectedRels_.empty() && hit(mx, my, L.selNoneBtn)) {
+            ClearRowSelection();
+            dirty_.store(true);
+            return;
+        }
+        const bool groupReady = !st.running && !st.verifyRunning && !st.syncRunning;
+        if (groupReady && !selectedRels_.empty()) {
+            if (hit(mx, my, L.syncSelABBtn)) {
+                onSyncSelection(/*toA=*/false);
+                return;
+            }
+            if (hit(mx, my, L.syncSelBABtn)) {
+                onSyncSelection(/*toA=*/true);
+                return;
+            }
+        }
+    }
+
+    // Results-list row checkboxes: fixed left gutter; the path/status text
+    // scrolls horizontally but the checkbox does not.
+    if (filter_ != kFilterTimings && filter_ != kFilterIdentical &&
+        !filteredCache_.empty()) {
+        const int areaH = L.listBottom - L.yList;
+        const int visible = areaH / kRowH;
+        if (visible > 0 && mx >= kMargin && mx < kMargin + kRowCheckHitW &&
+            my >= L.yList && my < L.listBottom) {
+            const int maxScroll =
+                std::max(0, static_cast<int>(filteredCache_.size()) - visible);
+            const int row = (my - L.yList) / kRowH;
+            const int idx = std::clamp(scroll_, 0, maxScroll) + row;
+            if (idx >= 0 && idx < static_cast<int>(filteredCache_.size())) {
+                const bool shift = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
+                ToggleRowSelection(filteredCache_, static_cast<size_t>(idx), shift);
+            }
+            dirty_.store(true);
+            return;
+        }
+    }
+
     // Tempistiche view: A/B side selector at the top of the list area.
     if (filter_ == kFilterTimings) {
         const SDL_FRect ra{static_cast<float>(kMargin), static_cast<float>(L.yList),
@@ -1537,6 +1609,7 @@ void AppUI::PollSingleVerify() {
     if (bv::ApplySingleResult(uiResults_, out.result)) {
         rebuildFilteredCache();
     }
+    PruneRowSelection();
     dirty_.store(true);
 }
 
@@ -1585,9 +1658,9 @@ void AppUI::RequestSyncAction(const CtxMenuItem& item) {
     dirty_.store(true);
 }
 
-std::wstring SyncConfirmText(const bv::sync::SyncPlan& plan) {
+std::wstring SyncConfirmText(const bv::sync::SyncPlan& plan, const std::wstring& heading) {
     const auto& s = plan.summary;
-    std::wstring t = L"Sincronizza tutto: rendi B uguale ad A.\n\n";
+    std::wstring t = heading + L"\n\n";
     t += L"File da copiare: " + std::to_wstring(s.copyFiles) + L"\n";
     t += L"File da sostituire: " + std::to_wstring(s.replaceFiles) + L"\n";
     t += L"File da eliminare: " + std::to_wstring(s.deleteFiles) + L"\n";
@@ -1640,11 +1713,66 @@ void AppUI::onSyncAll() {
         dirty_.store(true);
         return;
     }
-    if (MessageBoxW(nullptr, SyncConfirmText(plan).c_str(), L"Sincronizza tutto (A -> B)",
+    if (MessageBoxW(nullptr,
+                    SyncConfirmText(plan, L"Sincronizza tutto: rendi B uguale ad A.").c_str(),
+                    L"Sincronizza tutto (A -> B)",
                     MB_OKCANCEL | MB_ICONWARNING) != IDOK) {
         dirty_.store(true);
         return;
     }
+    syncWasGlobal_ = true;
+    localNote_.clear();
+    if (!orch_.requestSync(plan)) {
+        localNote_ = L"Attendi il termine dell'operazione in corso.";
+    }
+    dirty_.store(true);
+}
+
+void AppUI::onSyncSelection(bool toA) {
+    if (resultsOffline_) {
+        localNote_ = L"Sincronizzazione non disponibile: i risultati vengono da uno "
+                     L"snapshot (lato A non live).";
+        dirty_.store(true);
+        return;
+    }
+    const bv::ScanOrchestrator::UiSnapshot st = orch_.snapshot();
+    if (st.running || st.verifyRunning || st.syncRunning) {
+        localNote_ = L"Attendi il termine dell'operazione in corso.";
+        dirty_.store(true);
+        return;
+    }
+    if (!st.resultsReady || !st.sourceOk || !st.destinationOk ||
+        resultsSourceRoot_.empty() || resultsDestRoot_.empty()) {
+        localNote_ = L"Serve un confronto completato tra cartelle live.";
+        dirty_.store(true);
+        return;
+    }
+    const std::vector<std::wstring> rels = SelectedRelPaths();
+    if (rels.empty()) {
+        localNote_ = L"Nessuna riga selezionata.";
+        dirty_.store(true);
+        return;
+    }
+    const bv::sync::SyncPlan plan = bv::sync::BuildSelectionPlan(
+        uiResults_, rels, resultsSourceRoot_, resultsDestRoot_, toA);
+    if (plan.actions.empty()) {
+        localNote_ = plan.skipped.empty()
+                         ? L"Nessuna azione eseguibile sulle righe selezionate."
+                         : L"Azione saltata: " + pathutil::FromUtf8(plan.skipped[0]);
+        dirty_.store(true);
+        return;
+    }
+    const std::wstring heading =
+        L"Sincronizza selezionati (" + std::to_wstring(rels.size()) + L" righe): rendi " +
+        (toA ? L"A uguale a B." : L"B uguale ad A.");
+    const std::wstring title =
+        toA ? L"Sincronizza selezionati (B -> A)" : L"Sincronizza selezionati (A -> B)";
+    if (MessageBoxW(nullptr, SyncConfirmText(plan, heading).c_str(), title.c_str(),
+                    MB_OKCANCEL | MB_ICONWARNING) != IDOK) {
+        dirty_.store(true);
+        return;
+    }
+    // Group runs always show the final report, like "Sincronizza tutto".
     syncWasGlobal_ = true;
     localNote_.clear();
     if (!orch_.requestSync(plan)) {
@@ -1680,6 +1808,7 @@ void AppUI::PollSyncReport() {
             }
         }
     }
+    PruneRowSelection();
     rebuildFilteredCache();
     localNote_ = L"Sincronizzazione: " + std::to_wstring(rep.doneCount) + L" completate, " +
                  std::to_wstring(failed) + L" fallite, " +
@@ -1909,6 +2038,7 @@ void AppUI::startScanFromUi() {
     // startLiveScan ignores invalid inputs (no source/destination), mirroring
     // the previous behaviour of silently doing nothing on an empty AVVIA click.
     localNote_.clear();
+    ClearRowSelection(); // old rows may disappear when the new results arrive
     orch_.startLiveScan();
 }
 
@@ -1995,6 +2125,115 @@ void AppUI::SuspendOnce() {
     }
 }
 
+bool AppUI::IsRowSelected(const FileResult& row) const {
+    return selectedRels_.find(pathutil::FoldForCompare(row.relativePath)) !=
+           selectedRels_.end();
+}
+
+void AppUI::refreshVisibleSelectionState() {
+    size_t selected = 0;
+    for (const FileResult* r : filteredCache_) {
+        if (IsRowSelected(*r)) ++selected;
+    }
+    allVisibleSelected_ = !filteredCache_.empty() && selected == filteredCache_.size();
+    anyVisibleSelected_ = selected > 0;
+}
+
+void AppUI::ToggleRowSelection(const std::vector<const FileResult*>& rows, size_t idx,
+                               bool shift) {
+    if (idx >= rows.size()) return;
+    const std::wstring key = pathutil::FoldForCompare(rows[idx]->relativePath);
+    if (shift && !selectionAnchor_.empty()) {
+        size_t anchor = rows.size();
+        for (size_t i = 0; i < rows.size(); ++i) {
+            if (pathutil::FoldForCompare(rows[i]->relativePath) == selectionAnchor_) {
+                anchor = i;
+                break;
+            }
+        }
+        if (anchor < rows.size()) {
+            // Shift-extend from the anchor row to the clicked row. The range
+            // follows the clicked row's state, so shift-clicking a checked row
+            // clears the whole range (and vice versa).
+            const bool select = !IsRowSelected(*rows[idx]);
+            const size_t lo = std::min(anchor, idx);
+            const size_t hi = std::max(anchor, idx);
+            for (size_t i = lo; i <= hi; ++i) {
+                const std::wstring k =
+                    pathutil::FoldForCompare(rows[i]->relativePath);
+                if (select) {
+                    selectedRels_.insert(k);
+                } else {
+                    selectedRels_.erase(k);
+                }
+            }
+            refreshVisibleSelectionState();
+            return;
+        }
+        // Anchor filtered away: fall through to a plain toggle below.
+    }
+    if (selectedRels_.erase(key) == 0) selectedRels_.insert(key);
+    selectionAnchor_ = key;
+    refreshVisibleSelectionState();
+}
+
+void AppUI::SelectAllVisibleRows(bool select) {
+    if (filteredCache_.empty()) return;
+    for (const FileResult* r : filteredCache_) {
+        const std::wstring key = pathutil::FoldForCompare(r->relativePath);
+        if (select) {
+            selectedRels_.insert(key);
+        } else {
+            selectedRels_.erase(key);
+        }
+    }
+    if (select) {
+        selectionAnchor_ =
+            pathutil::FoldForCompare(filteredCache_.front()->relativePath);
+    } else if (!selectionAnchor_.empty() &&
+               selectedRels_.find(selectionAnchor_) == selectedRels_.end()) {
+        selectionAnchor_.clear();
+    }
+    refreshVisibleSelectionState();
+}
+
+void AppUI::ClearRowSelection() {
+    selectedRels_.clear();
+    selectionAnchor_.clear();
+    refreshVisibleSelectionState();
+}
+
+void AppUI::PruneRowSelection() {
+    std::unordered_set<std::wstring> live;
+    live.reserve(uiResults_.problems.size());
+    for (const FileResult& r : uiResults_.problems) {
+        live.insert(pathutil::FoldForCompare(r.relativePath));
+    }
+    for (auto it = selectedRels_.begin(); it != selectedRels_.end();) {
+        if (live.find(*it) == live.end()) {
+            it = selectedRels_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (!selectionAnchor_.empty() && live.find(selectionAnchor_) == live.end()) {
+        selectionAnchor_.clear();
+    }
+    refreshVisibleSelectionState();
+}
+
+std::vector<std::wstring> AppUI::SelectedRelPaths() const {
+    std::vector<std::wstring> out;
+    out.reserve(selectedRels_.size());
+    for (const FileResult& r : uiResults_.problems) {
+        // Empty relative paths are root-level error rows: never plannable.
+        if (!r.relativePath.empty() && IsRowSelected(r)) {
+            out.push_back(r.relativePath);
+        }
+    }
+    return out;
+}
+
 void AppUI::syncResultsCache(const bv::ScanOrchestrator::UiSnapshot& st) {
     if (st.resultsReady && !resultsReadySeen_) {
         uiResults_ = orch_.results();
@@ -2009,6 +2248,7 @@ void AppUI::syncResultsCache(const bv::ScanOrchestrator::UiSnapshot& st) {
         scroll_ = 0;
         timingScroll_ = 0;
         localNote_.clear(); // a new run replaces any sync feedback
+        ClearRowSelection(); // checkboxes refer to the previous result set
         CloseContextMenu();
         rebuildFilteredCache();
     }
@@ -2035,8 +2275,9 @@ void AppUI::rebuildFilteredCache() {
         }
     }
     if (longestChars > 0) {
-        contentW_ = 120 + MeasureRowText(fontBody_, fontBold_, lhead, ltail) + 8;
+        contentW_ = kRowTextX + MeasureRowText(fontBody_, fontBold_, lhead, ltail) + 8;
     }
+    refreshVisibleSelectionState();
 }
 
 std::vector<const bv::FileResult*> AppUI::FilteredRows() const {
@@ -2561,6 +2802,96 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
                    hit(static_cast<int>(mx), static_cast<int>(my), frc));
     }
 
+    // ---- Selection / group-action bar ----
+    {
+        const bool idle = !st.running && !st.verifyRunning && !st.syncRunning;
+        const bool listSelectable = filter_ != kFilterTimings &&
+                                    filter_ != kFilterIdentical &&
+                                    !filteredCache_.empty();
+        const bool allSel = listSelectable && AllVisibleRowsSelected();
+        const bool someSel = listSelectable && AnyVisibleRowSelected();
+        const bool anySel = !selectedRels_.empty();
+        const bool groupReady = idle && st.resultsReady && !resultsOffline_ &&
+                                st.sourceOk && st.destinationOk &&
+                                !resultsSourceRoot_.empty() && !resultsDestRoot_.empty();
+        const int mix = static_cast<int>(mx), miy = static_cast<int>(my);
+
+        // "Select all visible" checkbox (tri-state: all / some / none).
+        const int bx = static_cast<int>(L.selAllBtn.x) + 4;
+        const int by = L.yBar + 4;
+        constexpr int kBox = 16;
+        FillRect(renderer_, bx, by, kBox, kBox, kField);
+        DrawRect(renderer_, bx, by, kBox, kBox,
+                 hit(mix, miy, L.selAllBtn) && listSelectable ? kAccentHover : kBorder);
+        SDL_SetRenderDrawColor(renderer_, kTextHi.r, kTextHi.g, kTextHi.b, kTextHi.a);
+        if (allSel) {
+            SDL_RenderLine(renderer_, static_cast<float>(bx + 3),
+                           static_cast<float>(by + 3),
+                           static_cast<float>(bx + kBox - 3),
+                           static_cast<float>(by + kBox - 3));
+            SDL_RenderLine(renderer_, static_cast<float>(bx + 3),
+                           static_cast<float>(by + kBox - 3),
+                           static_cast<float>(bx + kBox - 3),
+                           static_cast<float>(by + 3));
+        } else if (someSel) {
+            SDL_RenderLine(renderer_, static_cast<float>(bx + 3),
+                           static_cast<float>(by + kBox / 2),
+                           static_cast<float>(bx + kBox - 3),
+                           static_cast<float>(by + kBox / 2));
+        }
+        DrawTextVCenter(renderer_, fontBody_, "Seleziona visibili", bx + kBox + 8,
+                        L.yBar, 24, listSelectable ? kTextHi : kTextLo);
+
+        if (anySel) {
+            DrawToggle(renderer_, fontBody_, "Deseleziona",
+                       static_cast<int>(L.selNoneBtn.x),
+                       static_cast<int>(L.selNoneBtn.y),
+                       static_cast<int>(L.selNoneBtn.w),
+                       static_cast<int>(L.selNoneBtn.h), false,
+                       hit(mix, miy, L.selNoneBtn));
+        } else {
+            DrawToggleDisabled(renderer_, fontBody_, "Deseleziona",
+                               static_cast<int>(L.selNoneBtn.x),
+                               static_cast<int>(L.selNoneBtn.y),
+                               static_cast<int>(L.selNoneBtn.w),
+                               static_cast<int>(L.selNoneBtn.h));
+        }
+
+        const int countX = static_cast<int>(L.selNoneBtn.x + L.selNoneBtn.w) + 14;
+        if (countX + 120 < static_cast<int>(L.syncSelABBtn.x)) {
+            DrawTextVCenter(renderer_, fontBody_,
+                            std::to_string(selectedRels_.size()) + " selezionati",
+                            countX, L.yBar, 24, kTextLo);
+        }
+
+        const bool canGroup = groupReady && anySel;
+        const char* abLabel = "Sincronizza A -> B";
+        const char* baLabel = "Sincronizza B -> A";
+        if (canGroup) {
+            DrawToggle(renderer_, fontBody_, abLabel, static_cast<int>(L.syncSelABBtn.x),
+                       static_cast<int>(L.syncSelABBtn.y),
+                       static_cast<int>(L.syncSelABBtn.w),
+                       static_cast<int>(L.syncSelABBtn.h), true,
+                       hit(mix, miy, L.syncSelABBtn));
+            DrawToggle(renderer_, fontBody_, baLabel, static_cast<int>(L.syncSelBABtn.x),
+                       static_cast<int>(L.syncSelBABtn.y),
+                       static_cast<int>(L.syncSelBABtn.w),
+                       static_cast<int>(L.syncSelBABtn.h), true,
+                       hit(mix, miy, L.syncSelBABtn));
+        } else {
+            DrawToggleDisabled(renderer_, fontBody_, abLabel,
+                               static_cast<int>(L.syncSelABBtn.x),
+                               static_cast<int>(L.syncSelABBtn.y),
+                               static_cast<int>(L.syncSelABBtn.w),
+                               static_cast<int>(L.syncSelABBtn.h));
+            DrawToggleDisabled(renderer_, fontBody_, baLabel,
+                               static_cast<int>(L.syncSelBABtn.x),
+                               static_cast<int>(L.syncSelBABtn.y),
+                               static_cast<int>(L.syncSelBABtn.w),
+                               static_cast<int>(L.syncSelBABtn.h));
+        }
+    }
+
     // ---- Results list / Tempistiche view ----
     if (filter_ == kFilterTimings) {
         DrawTimings(L.yList, L.listBottom, st);
@@ -2874,11 +3205,36 @@ void AppUI::DrawResultsList(int yList, int listBottom) {
         if (idx >= static_cast<int>(rows.size())) break;
         const FileResult& p = *rows[idx];
         const int y = listTop + i * kRowH;
-        if (i % 2 == 0) {
+        const bool selected = IsRowSelected(p);
+        if (selected) {
+            FillRect(renderer_, kMargin, y, cw, kRowH, kRowSel);
+        } else if (i % 2 == 0) {
             FillRect(renderer_, kMargin, y, cw, kRowH, kPanel);
         }
+
+        // Fixed checkbox gutter; the text below scrolls horizontally and is
+        // clipped to the right of the checkbox so it can never paint over it.
+        const int cbx = kRowCheckX;
+        const int cby = y + (kRowH - kRowCheckSize) / 2;
+        FillRect(renderer_, cbx, cby, kRowCheckSize, kRowCheckSize, kField);
+        DrawRect(renderer_, cbx, cby, kRowCheckSize, kRowCheckSize,
+                 selected ? kAccent : kBorder);
+        if (selected) {
+            SDL_SetRenderDrawColor(renderer_, kTextHi.r, kTextHi.g, kTextHi.b, kTextHi.a);
+            SDL_RenderLine(renderer_, static_cast<float>(cbx + 3),
+                           static_cast<float>(cby + 3),
+                           static_cast<float>(cbx + kRowCheckSize - 3),
+                           static_cast<float>(cby + kRowCheckSize - 3));
+            SDL_RenderLine(renderer_, static_cast<float>(cbx + 3),
+                           static_cast<float>(cby + kRowCheckSize - 3),
+                           static_cast<float>(cbx + kRowCheckSize - 3),
+                           static_cast<float>(cby + 3));
+        }
+
+        const SDL_Rect textClip{kMargin + kRowCheckHitW, y, cw - kRowCheckHitW, kRowH};
+        SDL_SetRenderClipRect(renderer_, &textClip);
         DrawTextVCenter(renderer_, fontBody_, ToUtf8(StatusName(p.status)),
-                        kMargin + 2 - scrollX_, y, kRowH, StatusColor(p.status));
+                        kRowStatusX - scrollX_, y, kRowH, StatusColor(p.status));
         // Full untruncated text: overflow is reachable via the horizontal
         // scrollbar below (the list clip cuts it visually).
         std::wstring head, tail;
@@ -2889,7 +3245,7 @@ void AppUI::DrawResultsList(int yList, int listBottom) {
             ToUtf8(sep == std::wstring::npos ? std::wstring() : head.substr(0, sep + 1));
         const std::string nameU8 =
             ToUtf8(sep == std::wstring::npos ? head : head.substr(sep + 1));
-        int tx = kMargin + 120 - scrollX_;
+        int tx = kRowTextX - scrollX_;
         tx += DrawTextVCenterW(renderer_, fontBody_, dirU8, tx, y, kRowH, kTextHi);
         if (!nameU8.empty()) {
             tx += DrawTextVCenterBold(renderer_, fontBody_, nameU8, tx, y, kRowH, kTextHi);
@@ -2897,6 +3253,7 @@ void AppUI::DrawResultsList(int yList, int listBottom) {
         if (!tail.empty()) {
             DrawTextVCenter(renderer_, fontBody_, ToUtf8(tail), tx, y, kRowH, kTextHi);
         }
+        SDL_SetRenderClipRect(renderer_, &clip);
     }
 
     SDL_SetRenderClipRect(renderer_, nullptr);

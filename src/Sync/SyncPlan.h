@@ -12,8 +12,8 @@ namespace sync {
 
 // An ordered, executable A->B (or B->A for manual single actions) plan built
 // from comparison rows. Pure data: no filesystem access at build time.
-// Order: CreateDir (shallow first) -> file copies/replaces -> link
-// creates/replaces -> file/link deletes -> DeleteDir (deep first).
+// Order: DirCreate (shallow first) -> file/link deletes -> DeleteDir (deep
+// first) -> file copies/replaces -> link creates/replaces.
 struct SyncPlan {
     std::wstring sourceRoot; // live side the content comes from
     std::wstring destRoot;   // live side being modified
@@ -42,6 +42,16 @@ struct SyncPlan {
 // "Sincronizza tutto": render destRoot equal to sourceRoot.
 SyncPlan BuildSyncPlan(const ResultSet& results, const std::wstring& sourceRoot,
                        const std::wstring& destRoot, bool sourceIsA = true);
+
+// "Sincronizza selezionati": the same per-row sync semantics as a full plan,
+// but only rows whose folded path is in `selectedRels` emit actions. Ancestor
+// cleanup still considers ALL rows in `results`, so a directory shared with an
+// unselected row is never scheduled for deletion. `toA == false` means A -> B
+// (source A, destination B); `toA == true` means B -> A.
+SyncPlan BuildSelectionPlan(const ResultSet& results,
+                            const std::vector<std::wstring>& selectedRels,
+                            const std::wstring& rootA, const std::wstring& rootB,
+                            bool toA);
 
 // Single-row manual operations (context menu): the plan holds one action.
 // DeleteOp removes whatever the row describes at the DEST side; CreateDirOp

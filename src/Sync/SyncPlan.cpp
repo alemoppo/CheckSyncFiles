@@ -1,6 +1,7 @@
 #include "Sync/SyncPlan.h"
 
 #include <algorithm>
+#include <unordered_set>
 
 #include "Filesystem/PathUtil.h"
 #include "Sync/SyncPath.h"
@@ -14,7 +15,7 @@ namespace {
 //   (deep-first) -> FileCopy/FileReplace -> LinkCreate/LinkReplace.
 // Deletes run before writes so a destination cleared for a type change is
 // gone when the replacement is written; the guarded DirDelete never removes
-// a path the source side claims (see nonExtraRels below).
+// a path the source side claims (see claimedRels in FinishPlan).
 struct Groups {
     std::vector<SyncAction> createDirs;
     std::vector<SyncAction> deletes; // FileDelete + LinkDelete
@@ -193,72 +194,30 @@ bool AppendMismatchReplace(SyncPlan& plan, Groups& g, const std::wstring& rel,
 
 // An ancestor scheduled for guarded deletion must not be a path the source
 // side claims (it must survive): skip it when it equals, or is a parent of,
-// any non-Extra row.
-bool IsClaimedBySource(const std::vector<std::wstring>& sortedNonExtra,
+// any claimed row.
+bool IsClaimedBySource(const std::vector<std::wstring>& sortedClaimed,
                        const std::wstring& dir) {
-    auto it = std::lower_bound(sortedNonExtra.begin(), sortedNonExtra.end(), dir);
-    if (it != sortedNonExtra.end() && *it == dir) return true;
+    auto it = std::lower_bound(sortedClaimed.begin(), sortedClaimed.end(), dir);
+    if (it != sortedClaimed.end() && *it == dir) return true;
     const std::wstring prefix = dir + L"\\";
-    it = std::lower_bound(sortedNonExtra.begin(), sortedNonExtra.end(), prefix);
-    return it != sortedNonExtra.end() && it->compare(0, prefix.size(), prefix) == 0;
+    it = std::lower_bound(sortedClaimed.begin(), sortedClaimed.end(), prefix);
+    return it != sortedClaimed.end() && it->compare(0, prefix.size(), prefix) == 0;
 }
 
-} // namespace
-
-SyncPlan BuildSyncPlan(const ResultSet& results, const std::wstring& sourceRoot,
-                       const std::wstring& destRoot, bool sourceIsA) {
-    SyncPlan plan;
-    plan.sourceRoot = sourceRoot;
-    plan.destRoot = destRoot;
-    plan.sourceIsA = sourceIsA;
-    Groups g;
-    std::vector<std::wstring> dirAncestors;
-    std::vector<std::wstring> nonExtraRels; // folded, sorted below
-
-    for (const FileResult& r : results.problems) {
-        // Containment first: a forged/stale row must never reach the executor.
-        if (ResolveWithinRoot(destRoot, r.relativePath).empty()) {
-            PushSkip(plan, r, "percorso fuori dalla radice di destinazione");
-            continue;
-        }
-        if (r.status != Status::Extra) {
-            nonExtraRels.push_back(pathutil::FoldForCompare(r.relativePath));
-        }
-        switch (r.status) {
-            case Status::Missing: {
-                const OneSide src{r.srcIsDirectory, r.srcReparseKind, r.sizeSource};
-                AppendMissingLike(plan, g, r.relativePath, src, /*allowDir=*/true);
-                break;
-            }
-            case Status::Extra: {
-                const OneSide dst{r.dstIsDirectory, r.reparseKind, 0};
-                AppendExtraLike(plan, g, r.relativePath, dst, dirAncestors,
-                                /*scheduleAncestors=*/true);
-                break;
-            }
-            case Status::SizeMismatch:
-            case Status::ContentMismatch:
-            case Status::ContentMismatchPartial: {
-                const OneSide src{r.srcIsDirectory, r.srcReparseKind, r.sizeSource};
-                const OneSide dst{r.dstIsDirectory, r.reparseKind, 0};
-                AppendMismatchReplace(plan, g, r.relativePath, src, dst);
-                break;
-            }
-            default:
-                // Identical* never stored; ReadError/AccessDenied/
-                // ChangedDuringScan are not plannable.
-                PushSkip(plan, r, "stato non sincronizzabile");
-                break;
-        }
-    }
+// Shared tail of every multi-row plan: guarded ancestor deletes (deepest
+// first, minus source-claimed paths), then the fixed group order.
+// `claimedRels` lists the folded paths that exist on the SOURCE side, so an
+// ancestor that holds unselected source content is never scheduled.
+void FinishPlan(SyncPlan& plan, Groups& g, std::vector<std::wstring>& dirAncestors,
+                std::vector<std::wstring>& claimedRels) {
+    std::sort(claimedRels.begin(), claimedRels.end());
+    claimedRels.erase(std::unique(claimedRels.begin(), claimedRels.end()),
+                      claimedRels.end());
 
     // Ancestor dirs of extra rows: guarded DirDelete, deepest first,
     // deduplicated, minus source-claimed paths. Ancestors join the deletable
     // set (sibling deletes may have emptied them; the recursion still
     // verifies every entry, so shared content keeps aborting safely).
-    std::sort(nonExtraRels.begin(), nonExtraRels.end());
-    nonExtraRels.erase(std::unique(nonExtraRels.begin(), nonExtraRels.end()),
-                       nonExtraRels.end());
     std::sort(dirAncestors.begin(), dirAncestors.end());
     dirAncestors.erase(std::unique(dirAncestors.begin(), dirAncestors.end()),
                        dirAncestors.end());
@@ -267,8 +226,8 @@ SyncPlan BuildSyncPlan(const ResultSet& results, const std::wstring& sourceRoot,
                   return a.size() > b.size();
               });
     for (const std::wstring& dir : dirAncestors) {
-        // nonExtraRels is folded: fold the candidate too (case-insensitive).
-        if (IsClaimedBySource(nonExtraRels, pathutil::FoldForCompare(dir))) continue;
+        // claimedRels is folded: fold the candidate too (case-insensitive).
+        if (IsClaimedBySource(claimedRels, pathutil::FoldForCompare(dir))) continue;
         bool known = false;
         for (const SyncAction& d : g.deleteDirs) {
             if (d.relativePath == dir) {
@@ -302,6 +261,134 @@ SyncPlan BuildSyncPlan(const ResultSet& results, const std::wstring& sourceRoot,
     plan.actions.insert(plan.actions.end(), g.deleteDirs.begin(), g.deleteDirs.end());
     plan.actions.insert(plan.actions.end(), g.fileWrites.begin(), g.fileWrites.end());
     plan.actions.insert(plan.actions.end(), g.linkWrites.begin(), g.linkWrites.end());
+}
+
+} // namespace
+
+SyncPlan BuildSyncPlan(const ResultSet& results, const std::wstring& sourceRoot,
+                       const std::wstring& destRoot, bool sourceIsA) {
+    SyncPlan plan;
+    plan.sourceRoot = sourceRoot;
+    plan.destRoot = destRoot;
+    plan.sourceIsA = sourceIsA;
+    Groups g;
+    std::vector<std::wstring> dirAncestors;
+    std::vector<std::wstring> claimedRels; // folded, sorted by FinishPlan
+
+    for (const FileResult& r : results.problems) {
+        // Containment first: a forged/stale row must never reach the executor.
+        if (ResolveWithinRoot(destRoot, r.relativePath).empty()) {
+            PushSkip(plan, r, "percorso fuori dalla radice di destinazione");
+            continue;
+        }
+        if (r.status != Status::Extra) {
+            claimedRels.push_back(pathutil::FoldForCompare(r.relativePath));
+        }
+        switch (r.status) {
+            case Status::Missing: {
+                const OneSide src{r.srcIsDirectory, r.srcReparseKind, r.sizeSource};
+                AppendMissingLike(plan, g, r.relativePath, src, /*allowDir=*/true);
+                break;
+            }
+            case Status::Extra: {
+                const OneSide dst{r.dstIsDirectory, r.reparseKind, 0};
+                AppendExtraLike(plan, g, r.relativePath, dst, dirAncestors,
+                                /*scheduleAncestors=*/true);
+                break;
+            }
+            case Status::SizeMismatch:
+            case Status::ContentMismatch:
+            case Status::ContentMismatchPartial: {
+                const OneSide src{r.srcIsDirectory, r.srcReparseKind, r.sizeSource};
+                const OneSide dst{r.dstIsDirectory, r.reparseKind, 0};
+                AppendMismatchReplace(plan, g, r.relativePath, src, dst);
+                break;
+            }
+            default:
+                // Identical* never stored; ReadError/AccessDenied/
+                // ChangedDuringScan are not plannable.
+                PushSkip(plan, r, "stato non sincronizzabile");
+                break;
+        }
+    }
+
+    FinishPlan(plan, g, dirAncestors, claimedRels);
+    return plan;
+}
+
+SyncPlan BuildSelectionPlan(const ResultSet& results,
+                            const std::vector<std::wstring>& selectedRels,
+                            const std::wstring& rootA, const std::wstring& rootB,
+                            bool toA) {
+    SyncPlan plan;
+    plan.sourceRoot = toA ? rootB : rootA;
+    plan.destRoot = toA ? rootA : rootB;
+    plan.sourceIsA = !toA;
+
+    std::unordered_set<std::wstring> selected;
+    selected.reserve(selectedRels.size());
+    for (const std::wstring& rel : selectedRels) {
+        selected.insert(pathutil::FoldForCompare(rel));
+    }
+    if (selected.empty()) return plan;
+
+    Groups g;
+    std::vector<std::wstring> dirAncestors;
+    std::vector<std::wstring> claimedRels; // folded, sorted by FinishPlan
+
+    for (const FileResult& r : results.problems) {
+        const std::wstring folded = pathutil::FoldForCompare(r.relativePath);
+        // Source-side claims come from ALL rows, not just the selected ones:
+        // an ancestor shared with an unselected row must never be scheduled.
+        // In A -> B the source is A (everything but Extra exists there); in
+        // B -> A the source is B (everything but Missing exists there).
+        if (toA ? (r.status != Status::Missing) : (r.status != Status::Extra)) {
+            claimedRels.push_back(folded);
+        }
+        if (selected.find(folded) == selected.end()) continue;
+
+        if (ResolveWithinRoot(rootA, r.relativePath).empty() ||
+            ResolveWithinRoot(rootB, r.relativePath).empty()) {
+            PushSkip(plan, r, "percorso fuori radice");
+            continue;
+        }
+        const OneSide sideA{r.srcIsDirectory, r.srcReparseKind, r.sizeSource};
+        const OneSide sideB{r.dstIsDirectory, r.reparseKind, r.sizeDest};
+        const OneSide& src = toA ? sideB : sideA;
+        const OneSide& dst = toA ? sideA : sideB;
+        switch (r.status) {
+            case Status::Missing:
+                // Only in A: copy to B (A -> B) or delete from A (B -> A).
+                if (toA) {
+                    AppendExtraLike(plan, g, r.relativePath, dst, dirAncestors,
+                                    /*scheduleAncestors=*/true);
+                } else {
+                    AppendMissingLike(plan, g, r.relativePath, src,
+                                      /*allowDir=*/true);
+                }
+                break;
+            case Status::Extra:
+                // Only in B: delete from B (A -> B) or copy to A (B -> A).
+                if (toA) {
+                    AppendMissingLike(plan, g, r.relativePath, src,
+                                      /*allowDir=*/true);
+                } else {
+                    AppendExtraLike(plan, g, r.relativePath, dst, dirAncestors,
+                                    /*scheduleAncestors=*/true);
+                }
+                break;
+            case Status::SizeMismatch:
+            case Status::ContentMismatch:
+            case Status::ContentMismatchPartial:
+                AppendMismatchReplace(plan, g, r.relativePath, src, dst);
+                break;
+            default:
+                PushSkip(plan, r, "stato non sincronizzabile");
+                break;
+        }
+    }
+
+    FinishPlan(plan, g, dirAncestors, claimedRels);
     return plan;
 }
 

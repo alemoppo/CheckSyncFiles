@@ -136,6 +136,87 @@ TEST("sync-plan: extra ancestors are scheduled deepest-first", [] {
     CHECK(plan.actions[3].relativePath == L"ex");
 });
 
+TEST("sync-plan: selection plan emits only selected rows in both directions", [] {
+    ResultSet rs;
+    rs.problems.push_back(MakeRow(Status::Missing, L"keep.txt", false, 7));
+    rs.problems.push_back(MakeRow(Status::Missing, L"sel_missing.txt", false, 40));
+    rs.problems.push_back(MakeRow(Status::Extra, L"sel_extra.txt"));
+    rs.problems.push_back(MakeRow(Status::SizeMismatch, L"sel_chg.txt", false, 50, 60));
+    const std::vector<std::wstring> sel = {L"sel_missing.txt", L"sel_extra.txt",
+                                           L"sel_chg.txt"};
+
+    const SyncPlan ab = BuildSelectionPlan(rs, sel, L"C:\\A", L"C:\\B", /*toA=*/false);
+    CHECK_EQ(ab.actions.size(), 3ull);
+    // Order: delete (Extra), then file writes (copy, replace).
+    CHECK(ab.actions[0].op == SyncOp::FileDelete);
+    CHECK(ab.actions[0].relativePath == L"sel_extra.txt");
+    CHECK(ab.actions[1].op == SyncOp::FileCopy);
+    CHECK(ab.actions[1].relativePath == L"sel_missing.txt");
+    CHECK(ab.actions[2].op == SyncOp::FileReplace);
+    CHECK(ab.actions[2].relativePath == L"sel_chg.txt");
+    CHECK_EQ(ab.summary.bytesToCopy, 90ull); // 40 + 50
+    CHECK(ab.skipped.empty());
+    CHECK(ab.sourceRoot == L"C:\\A" && ab.destRoot == L"C:\\B");
+
+    const SyncPlan ba = BuildSelectionPlan(rs, sel, L"C:\\A", L"C:\\B", /*toA=*/true);
+    CHECK_EQ(ba.actions.size(), 3ull);
+    CHECK(ba.sourceRoot == L"C:\\B" && ba.destRoot == L"C:\\A");
+    CHECK(ba.actions[0].op == SyncOp::FileDelete); // Missing -> delete in A
+    CHECK(ba.actions[0].relativePath == L"sel_missing.txt");
+    CHECK(ba.actions[1].op == SyncOp::FileCopy); // Extra -> copy into A
+    CHECK(ba.actions[1].relativePath == L"sel_extra.txt");
+    CHECK(ba.actions[2].op == SyncOp::FileReplace);
+    CHECK(ba.actions[2].relativePath == L"sel_chg.txt");
+    CHECK_EQ(ba.summary.bytesToCopy, 60ull); // sizeDest of sel_chg.txt
+});
+
+TEST("sync-plan: selection ancestors respect source claims in both directions", [] {
+    // A -> B: the unselected Missing row proves "mix" exists on the source
+    // side, so deleting dir/drop.txt must not schedule the parent dir.
+    ResultSet ab;
+    ab.problems.push_back(MakeRow(Status::Extra, L"mix\\drop.txt"));
+    ab.problems.push_back(MakeRow(Status::Missing, L"mix\\keep.txt", false, 1));
+    const SyncPlan pab =
+        BuildSelectionPlan(ab, {L"mix\\drop.txt"}, L"C:\\A", L"C:\\B", /*toA=*/false);
+    CHECK_EQ(pab.actions.size(), 1ull);
+    CHECK(pab.actions[0].op == SyncOp::FileDelete);
+
+    // B -> A: the unselected Extra row proves "mix" exists on the source side.
+    ResultSet ba;
+    ba.problems.push_back(MakeRow(Status::Missing, L"mix\\only_a.txt"));
+    ba.problems.push_back(MakeRow(Status::Extra, L"mix\\keep_b.txt"));
+    const SyncPlan pba =
+        BuildSelectionPlan(ba, {L"mix\\only_a.txt"}, L"C:\\A", L"C:\\B", /*toA=*/true);
+    CHECK_EQ(pba.actions.size(), 1ull);
+    CHECK(pba.actions[0].op == SyncOp::FileDelete);
+});
+
+TEST("sync-exec: selection plan preserves unselected extras in a shared dir", [] {
+    const std::wstring a = MakeTempDir();
+    const std::wstring b = MakeTempDir();
+    CHECK(fs::create_directories(b + L"\\dir"));
+    CHECK(WriteFileBytes(b + L"\\dir\\drop.txt", "d", 1));
+    CHECK(WriteFileBytes(b + L"\\dir\\keep.txt", "k", 1));
+    CHECK(WriteFileBytes(a + L"\\only_a.txt", "a", 1));
+
+    ResultSet rs;
+    rs.problems.push_back(MakeRow(Status::Extra, L"dir\\drop.txt"));
+    rs.problems.push_back(MakeRow(Status::Extra, L"dir\\keep.txt"));
+    rs.problems.push_back(MakeRow(Status::Missing, L"only_a.txt", false, 1));
+    const SyncPlan plan =
+        BuildSelectionPlan(rs, {L"dir\\drop.txt"}, a, b, /*toA=*/false);
+    // FileDelete drop.txt + guarded ancestor DirDelete dir.
+    CHECK_EQ(plan.actions.size(), 2ull);
+    const SyncReport rep = ExecutePlan(plan, nullptr);
+    CHECK_EQ(rep.failedCount, 0ull);
+    CHECK_EQ(rep.doneCount, 1ull);
+    CHECK_EQ(rep.skippedCount, 1ull); // dir still holds keep.txt
+    CHECK(!fs::exists(b + L"\\dir\\drop.txt"));
+    CHECK(ReadAll(b + L"\\dir\\keep.txt") == "k");
+    CHECK(fs::is_directory(b + L"\\dir"));
+    CHECK(!fs::exists(b + L"\\only_a.txt")); // unselected Missing not copied
+});
+
 TEST("sync-plan: single manual actions", [] {
     const FileResult missing = MakeRow(Status::Missing, L"n.txt", false, 40);
     SyncPlan p = BuildSingleActionPlan(missing, ManualOp::CopyToDst, L"C:\\A", L"C:\\B",

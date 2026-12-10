@@ -333,7 +333,12 @@ The GUI runs the scan on a separate thread, shows progress, progress bar, AVVIA 
 ESPORTA CSV / **CARICA SNAP.** (offline comparison), the filterable problems list (All / Identical /
 Missing / Extra / Size / Content / Errors / **Timelines**) with scroll (mouse wheel +
 draggable sidebar scrollbar: drag the thumb or click on the track) and the choice of the **enumeration
-backend** (Auto / Win32 / MFT). The comparison mode is chosen only from the verification slider
+backend** (Auto / Win32 / MFT). Every result row carries a checkbox in the fixed left gutter;
+shift-click on a checkbox selects the whole range from the last clicked row to that one. The
+selection bar above the list has a tri-state "Seleziona visibili" checkbox, "Deseleziona", the
+selected-row count and the group actions "Sincronizza A -> B" / "Sincronizza B -> A", which apply
+the usual per-row sync semantics only to the checked rows (with the same confirmation and final
+report as the global sync). The comparison mode is chosen only from the verification slider
 (0% = Size, 1-99% = Partial Content, 100% = Full Content): Presence and case-sensitive remain available
 only from CLI. The Timelines view shows the slowest directories of the run (A/B selector,
 Enumeration + Hash panels with "Top-N estimated" note for hash, global hash cache hit count;
@@ -373,14 +378,21 @@ with a snapshot): "Copia A -> B" / "Copia B -> A", "Sostituisci con A -> B" /
 "Sostituisci con B -> A" (files and links), "Elimina da B", "Crea cartella in
 B", "Crea link in B", "Elimina cartella/link da B" (recursive deletes ask for
 confirmation). The SINCRONIZZA button makes B equal to A: it builds a plan
-(create dirs -> copy/replace files -> create/replace links -> delete files and
-links -> delete dirs, deepest first), shows a summary with counts, estimated
+(create dirs -> delete files/links -> delete dirs deepest first -> copy/replace
+files -> create/replace links), shows a summary with counts, estimated
 bytes and non-syncable items, and runs only after confirmation, with a
 determinate progress bar, current operation, INTERROMPI to stop, and a final
 report (completed/failed/skipped). Errors are collected and independent actions
 continue; user cancel and disk-full stop the plan (completed actions stay, no
 rollback, no backup: destructive steps run only after your confirmation).
 Successful actions retire their row through the same updater as "Riscansiona".
+
+Group sync ("Sincronizza A -> B" / "Sincronizza B -> A" in the selection bar)
+applies exactly the same per-row matrix to the checked rows only. Ancestor
+directory cleanup still considers every row of the result set, so a directory
+shared with an unselected row is never scheduled for deletion; if a selected
+Extra row lives next to unselected Extra content, the guarded recursive delete
+removes only the selected entries and preserves the rest.
 
 Links are tree elements, never followed: file/dir symlinks and junctions are
 compared by (kind, target) — absolute targets inside their own root compare

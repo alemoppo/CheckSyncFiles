@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include <SDL3/SDL.h>
@@ -82,6 +83,30 @@ private:
     // results arrive or the filter changes, so per-frame rendering and mouse
     // handlers never rescan the whole problem list.
     void rebuildFilteredCache();
+
+    // Multi-row selection (checkboxes in the results list). Selection is
+    // stored by folded relative path so rows survive cache rebuilds/filters;
+    // shift-click extends from the last plain click to the clicked row.
+    bool IsRowSelected(const FileResult& row) const;
+    // Cached tri-state of the visible rows (see refreshVisibleSelectionState),
+    // so the per-frame bar never rescans the whole filtered list.
+    bool AllVisibleRowsSelected() const { return allVisibleSelected_; }
+    bool AnyVisibleRowSelected() const { return anyVisibleSelected_; }
+    void refreshVisibleSelectionState();
+    void ToggleRowSelection(const std::vector<const FileResult*>& rows, size_t idx,
+                            bool shift);
+    void SelectAllVisibleRows(bool select);
+    void ClearRowSelection();
+    // Drops keys whose row no longer exists (sync/verify retired it) and an
+    // anchor that is gone.
+    void PruneRowSelection();
+    // Selected rows that still exist in uiResults_ (original casing).
+    std::vector<std::wstring> SelectedRelPaths() const;
+    // Group action on the checked rows: each selected row is synced in the
+    // requested direction (toA == false is A -> B, true is B -> A), with the
+    // usual confirmation and report.
+    void onSyncSelection(bool toA);
+
     void DrawResultsList(int yList, int listBottom);
     // "Tempistiche" view: slowest directories of the cached run, read-only
     // from uiDirTiming_ (never recomputed here). Dedicated drawing, separate
@@ -237,6 +262,14 @@ private:
     // (new results or filter change). Render + mouse handlers read this instead
     // of rescanning problems every frame/event.
     std::vector<const FileResult*> filteredCache_;
+    // Multi-select state: folded relative paths of the checked rows and the
+    // folded key of the shift-range anchor (last plain checkbox click).
+    std::unordered_set<std::wstring> selectedRels_;
+    std::wstring selectionAnchor_;
+    // Tri-state of the visible rows, refreshed only when the selection or the
+    // filtered cache changes (never per frame).
+    bool allVisibleSelected_ = false;
+    bool anyVisibleSelected_ = false;
 
     // All business state lives here; the view reads a per-frame snapshot.
     bv::ScanOrchestrator orch_;
