@@ -330,7 +330,9 @@ GUI executable: `build_gui/src/bv_gui.exe`. At startup the GUI must find the SDL
 `C:\msys64\mingw64\bin` to PATH or copy them next to the `.exe`.
 
 The GUI runs the scan on a separate thread, shows progress, progress bar, AVVIA / INTERROMPI / SNAPSHOT /
-ESPORTA CSV / **CARICA SNAP.** (offline comparison), the filterable problems list (All / Identical /
+ESPORTA CSV / **CARICA SNAP.** (offline comparison), the **"Salva progressi"** checkbox (session
+capture arming, right of AVVIA) and hover tooltips explaining each action button, the filterable
+problems list (All / Identical /
 Missing / Extra / Size / Content / Errors / **Timelines**) with scroll (mouse wheel +
 draggable sidebar scrollbar: drag the thumb or click on the track) and the choice of the **enumeration
 backend** (Auto / Win32 / MFT). Every result row carries a checkbox in the fixed left gutter;
@@ -356,13 +358,14 @@ re-running the full scan. In offline comparison the source does not exist: sourc
 registered paths from the snapshot. The SNAPSHOT button captures the source index into a binary file;
 EXPORT CSV saves non-identical entries of the last scan (native Windows save dialogs). LOAD SNAP.
 opens a selection dialog and verifies **only the destination** against the snapshot (the source is not
-read): a second click or choosing a source with Browse returns to online mode. SESSIONE arms saving a
-resumable session (`<base>.bvss` + `<base>.bvj`, default name derived from the source) at the end of the
-next runs, with periodic checkpoints every 1000 rows / 30 s while armed; a second click disarms it.
+read): a second click or choosing a source with Browse returns to online mode. The "Salva progressi"
+checkbox (right of AVVIA) arms saving a resumable session (`<base>.bvss` + `<base>.bvj`, default name
+derived from the source) at the end of the next runs, with periodic checkpoints every 1000 rows / 30 s
+while armed; when armed the box stays checked and shows the session file name, unchecking disarms it.
 RIPRENDI arms resuming a previous session (open dialog for a `.bvss` file): unchanged files are reused
 and only the rest is re-verified; empty source/destination fields are pre-filled from the session
 (explicitly typed roots always win), and the footer shows cumulative time since the first run. Snapshot and
-resume arming are mutually exclusive. Cancelling a run with SESSIONE armed still saves whatever was
+resume arming are mutually exclusive. Cancelling a run with the checkbox armed still saves whatever was
 finalized (`Interrupted` state), resumable later. Below the buttons, the Checkpoint row tunes the
 periodic flush while a session is armed (rows and seconds steppers cycling fixed ladders;
 0 = that trigger off, both 0 = save at the end only; defaults 1000 rows / 30 s). The "Standby

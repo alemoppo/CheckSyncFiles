@@ -136,6 +136,13 @@ private:
     // standbyDone_; cancelled/failed runs never suspend).
     bool standbyAfterRun_ = false;
     bool standbyDone_ = false;
+    // Hover tooltips on the action-button row: id of the hovered control
+    // (0 = none), the tick when the current hover started (the tooltip only
+    // appears after a short delay), and whether a repaint is still pending
+    // until that delay elapses with a perfectly still mouse.
+    int tipHoverId_ = 0;
+    Uint64 tipEnterTicks_ = 0;
+    bool tipPending_ = false;
     uint8_t filter_ = kFilterAll;
     int scroll_ = 0;
 

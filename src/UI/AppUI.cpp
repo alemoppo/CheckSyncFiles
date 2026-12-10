@@ -151,8 +151,9 @@ struct Layout {
     SDL_FRect sourceBrowse, destBrowse;
 
     SDL_FRect startBtn, snapBtn, exportBtn, caricaBtn;
-    // Phase 3: session capture arming + resume (right of CARICA SNAP.).
-    SDL_FRect sessionBtn, resumeBtn;
+    // Phase 3: "Salva progressi" checkbox (session capture arming, right of
+    // AVVIA) + resume button (right of CARICA SNAP.).
+    SDL_FRect saveProgChk, resumeBtn;
     // Sync: global "Sincronizza tutto" A -> B (right of RIPRENDI).
     SDL_FRect syncBtn;
     // Multi-selection bar (above the list).
@@ -195,12 +196,17 @@ Layout ComputeLayout(int W, int H) {
                     static_cast<float>(kBrowseW), static_cast<float>(kFieldH)};
 
     L.startBtn = {static_cast<float>(kMargin), static_cast<float>(L.y5), 120.0f, 30.0f};
-    L.snapBtn = {static_cast<float>(kMargin + 130), static_cast<float>(L.y5), 120.0f, 30.0f};
-    L.exportBtn = {static_cast<float>(kMargin + 260), static_cast<float>(L.y5), 120.0f, 30.0f};
-    L.caricaBtn = {static_cast<float>(kMargin + 390), static_cast<float>(L.y5), 150.0f, 30.0f};
-    L.sessionBtn = {static_cast<float>(kMargin + 550), static_cast<float>(L.y5), 120.0f, 30.0f};
-    L.resumeBtn = {static_cast<float>(kMargin + 680), static_cast<float>(L.y5), 130.0f, 30.0f};
-    L.syncBtn = {static_cast<float>(kMargin + 820), static_cast<float>(L.y5), 140.0f, 30.0f};
+    // "Salva progressi" checkbox: 16px box + 8px gap + the 100px label, plus
+    // a little padding; the buttons after it shift right by the 12px net
+    // width (132 vs the old 120px SESSIONE button). Right edge (984) stays
+    // inside the 1000px window.
+    L.saveProgChk = {static_cast<float>(kMargin + 130), static_cast<float>(L.y5), 132.0f,
+                     30.0f};
+    L.snapBtn = {static_cast<float>(kMargin + 272), static_cast<float>(L.y5), 120.0f, 30.0f};
+    L.exportBtn = {static_cast<float>(kMargin + 402), static_cast<float>(L.y5), 120.0f, 30.0f};
+    L.caricaBtn = {static_cast<float>(kMargin + 532), static_cast<float>(L.y5), 150.0f, 30.0f};
+    L.resumeBtn = {static_cast<float>(kMargin + 692), static_cast<float>(L.y5), 130.0f, 30.0f};
+    L.syncBtn = {static_cast<float>(kMargin + 832), static_cast<float>(L.y5), 140.0f, 30.0f};
 
     L.selAllBtn = {static_cast<float>(kMargin), static_cast<float>(L.yBar), 190.0f, 24.0f};
     L.selNoneBtn = {static_cast<float>(kMargin + 198), static_cast<float>(L.yBar), 92.0f,
@@ -430,6 +436,71 @@ void DrawToggleDisabled(SDL_Renderer* ren, TTF_Font* font, const std::string& la
     FillRect(ren, x, y, w, h, kField);
     DrawRect(ren, x, y, w, h, kBorder);
     DrawTextCenterIn(ren, font, label, x, y, w, h, kTextLo);
+}
+
+// Greedy word wrap of a UTF-8 string into lines that fit maxW pixels (font
+// metrics). Words longer than maxW stay on their own line (they just overflow
+// the wrap budget, which never happens for the short tooltip sentences).
+std::vector<std::string> WrapTextLines(TTF_Font* font, const std::string& text, int maxW) {
+    std::vector<std::string> lines;
+    std::string cur;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        const size_t sp = text.find(' ', pos);
+        const std::string word =
+            text.substr(pos, sp == std::string::npos ? std::string::npos : sp - pos);
+        pos = (sp == std::string::npos) ? text.size() : sp + 1;
+        if (word.empty()) continue;
+        int ww = 0, wh = 0;
+        TTF_GetStringSize(font, word.c_str(), static_cast<int>(word.size()), &ww, &wh);
+        if (!cur.empty()) {
+            int cw = 0, ch = 0;
+            TTF_GetStringSize(font, cur.c_str(), static_cast<int>(cur.size()), &cw, &ch);
+            if (cw + 6 + ww > maxW) {
+                lines.push_back(cur);
+                cur.clear();
+            } else {
+                cur += " ";
+            }
+        }
+        cur += word;
+    }
+    if (!cur.empty()) lines.push_back(cur);
+    return lines;
+}
+
+// Hover tooltip: dark box with wrapped text near the cursor, clamped inside
+// the window (flipped left/above when it would clip). Same palette as the
+// context menu (kField box, kBorder edge, kTextHi text).
+void DrawTooltip(SDL_Renderer* ren, TTF_Font* font, const std::string& text, int mx, int my,
+                 int winW, int winH) {
+    constexpr int kMaxW = 340, kPadX = 10, kPadY = 8, kLineGap = 2;
+    const std::vector<std::string> lines = WrapTextLines(font, text, kMaxW);
+    if (lines.empty()) return;
+    int lineH = 0, maxLineW = 0;
+    for (const auto& s : lines) {
+        int w = 0, h = 0;
+        TTF_GetStringSize(font, s.c_str(), static_cast<int>(s.size()), &w, &h);
+        maxLineW = std::max(maxLineW, w);
+        lineH = std::max(lineH, h);
+    }
+    const int boxW = maxLineW + 2 * kPadX;
+    const int boxH = lines.size() * lineH + (static_cast<int>(lines.size()) - 1) * kLineGap +
+                    2 * kPadY;
+    int x = mx + 16, y = my + 20; // below-right of the cursor
+    if (x + boxW > winW - 4) x = mx - boxW - 12; // flip to the left
+    if (y + boxH > winH - 4) y = my - boxH - 12; // flip above the cursor
+    x = std::clamp(x, 4, std::max(4, winW - boxW - 4));
+    y = std::clamp(y, 4, std::max(4, winH - boxH - 4));
+    FillRect(ren, x, y, boxW, boxH, kField);
+    DrawRect(ren, x, y, boxW, boxH, kBorder);
+    int ty = y + kPadY;
+    for (const auto& s : lines) {
+        DrawText(ren, font, s, x + kPadX, ty, kTextHi);
+        int w = 0, h = 0;
+        TTF_GetStringSize(font, s.c_str(), static_cast<int>(s.size()), &w, &h);
+        ty += h + kLineGap;
+    }
 }
 
 // Removes the single UTF-16 codepoint immediately before `caret` (handling
@@ -820,6 +891,9 @@ int AppUI::run() {
         // (state changes set dirty_) so an idle window costs ~0% GPU.
         bv::ScanOrchestrator::UiSnapshot st = orch_.snapshot();
         if (st.running) dirty_.store(true);
+        // Hover tooltips appear after a short delay even when the mouse is
+        // perfectly still: keep polling while one is pending.
+        if (tipPending_) dirty_.store(true);
         if (dirty_.load()) {
             render(st);
         }
@@ -1196,7 +1270,7 @@ void AppUI::OnMouseDown(int mx, int my) {
         onLoadSnapshot();
         dirty_.store(true);
     }
-    if (hit(mx, my, L.sessionBtn) && !running) {
+    if (hit(mx, my, L.saveProgChk) && !running) {
         onArmSession();
         dirty_.store(true);
     }
@@ -2604,24 +2678,36 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
                          kTextHi);
     }
 
-    // ---- Buttons SESSIONE (arm capture) / RIPRENDI (arm resume) ----
-    // Toggle semantics mirror CARICA SNAP.: highlighted + basename when armed.
+    // ---- Checkbox "Salva progressi" (arm session capture) ----
+    // Toggle semantics mirror the old SESSIONE button: checked + session file
+    // name when armed; grayed out (and inert) during a scan.
     const bool armedSession = !st.sessionOut.empty();
-    const bool overSession = !running && hit(static_cast<int>(mx), static_cast<int>(my),
-                                             L.sessionBtn);
-    FillRect(renderer_, static_cast<int>(L.sessionBtn.x), static_cast<int>(L.sessionBtn.y),
-             static_cast<int>(L.sessionBtn.w), static_cast<int>(L.sessionBtn.h),
-             overSession ? kAccentHover : (armedSession ? kAccent : kPanel));
-    DrawRect(renderer_, static_cast<int>(L.sessionBtn.x), static_cast<int>(L.sessionBtn.y),
-             static_cast<int>(L.sessionBtn.w), static_cast<int>(L.sessionBtn.h), kBorder);
+    const bool overSaveChk = !running && hit(static_cast<int>(mx), static_cast<int>(my),
+                                             L.saveProgChk);
     {
-        std::wstring sesLab = armedSession ? BaseName(st.sessionOut) : L"SESSIONE";
-        if (sesLab.size() > 11) sesLab = L"..." + sesLab.substr(sesLab.size() - 8);
-        DrawTextCenterIn(renderer_, fontBold_, ToUtf8(sesLab),
-                         static_cast<int>(L.sessionBtn.x), static_cast<int>(L.sessionBtn.y),
-                         static_cast<int>(L.sessionBtn.w), static_cast<int>(L.sessionBtn.h),
-                         kTextHi);
+        const int bx = static_cast<int>(L.saveProgChk.x) + 8;
+        const int by = static_cast<int>(L.saveProgChk.y) + 7; // 16px box, centred in the row
+        constexpr int kBox = 16;
+        FillRect(renderer_, bx, by, kBox, kBox, armedSession ? kAccent : kField);
+        DrawRect(renderer_, bx, by, kBox, kBox, overSaveChk ? kAccentHover : kBorder);
+        if (armedSession) {
+            SDL_SetRenderDrawColor(renderer_, kTextHi.r, kTextHi.g, kTextHi.b, kTextHi.a);
+            SDL_RenderLine(renderer_, static_cast<float>(bx + 3), static_cast<float>(by + 3),
+                           static_cast<float>(bx + kBox - 3),
+                           static_cast<float>(by + kBox - 3));
+            SDL_RenderLine(renderer_, static_cast<float>(bx + 3),
+                           static_cast<float>(by + kBox - 3),
+                           static_cast<float>(bx + kBox - 3), static_cast<float>(by + 3));
+        }
+        // Armed: show where the progress goes (session file name); otherwise
+        // the fixed label. Both fit the 100px label area of the checkbox.
+        std::wstring sesLab = armedSession ? BaseName(st.sessionOut) : L"Salva progressi";
+        if (sesLab.size() > 12) sesLab = L"..." + sesLab.substr(sesLab.size() - 9);
+        DrawTextVCenter(renderer_, fontBody_, ToUtf8(sesLab), bx + kBox + 8,
+                        static_cast<int>(L.saveProgChk.y), static_cast<int>(L.saveProgChk.h),
+                        running ? kTextLo : kTextHi);
     }
+    // ---- Button RIPRENDI (arm resume) ----
     const bool overResume = !running && hit(static_cast<int>(mx), static_cast<int>(my),
                                             L.resumeBtn);
     FillRect(renderer_, static_cast<int>(L.resumeBtn.x), static_cast<int>(L.resumeBtn.y),
@@ -2905,6 +2991,67 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
         DrawTextRight(renderer_, fontBody_, ToUtf8(footerMetrics), winW_ - kMargin, L.summaryY,
                       kTextLo);
     }
+    // ---- Hover tooltips (action-button row) ----
+    // Id-per-control hover tracking with a short show delay. While the delay
+    // is pending, tipPending_ keeps the run loop repainting so the tooltip
+    // appears even with a perfectly still mouse.
+    {
+        int hoverId = 0;
+        if (hit(static_cast<int>(mx), static_cast<int>(my), L.startBtn)) hoverId = 1;
+        else if (hit(static_cast<int>(mx), static_cast<int>(my), L.saveProgChk)) hoverId = 2;
+        else if (hit(static_cast<int>(mx), static_cast<int>(my), L.snapBtn)) hoverId = 3;
+        else if (hit(static_cast<int>(mx), static_cast<int>(my), L.exportBtn)) hoverId = 4;
+        else if (hit(static_cast<int>(mx), static_cast<int>(my), L.caricaBtn)) hoverId = 5;
+        else if (hit(static_cast<int>(mx), static_cast<int>(my), L.resumeBtn)) hoverId = 6;
+        else if (hit(static_cast<int>(mx), static_cast<int>(my), L.syncBtn)) hoverId = 7;
+
+        const Uint64 now = SDL_GetTicks();
+        if (hoverId != tipHoverId_) {
+            tipHoverId_ = hoverId;
+            tipEnterTicks_ = now;
+        }
+        constexpr Uint64 kTipDelayMs = 450;
+        const bool tipShown = tipHoverId_ != 0 && now - tipEnterTicks_ >= kTipDelayMs;
+        tipPending_ = tipHoverId_ != 0 && !tipShown;
+        if (tipShown) {
+            std::string tipText;
+            switch (tipHoverId_) {
+                case 1:
+                    tipText = stoppable
+                                  ? "Ferma la scansione o la sincronizzazione in corso."
+                                  : "Avvia una nuova scansione A vs B; durante la scansione "
+                                    "diventa INTERROMPI (ferma anche la sincronizzazione in "
+                                    "corso).";
+                    break;
+                case 2:
+                    tipText = "Arma il salvataggio dei progressi della scansione su file, "
+                              "per riprendarla dopo con RIPRENDI.";
+                    break;
+                case 3:
+                    tipText = "Salva i risultati correnti in un file snapshot (.bvss), "
+                              "ricaricabile dopo per il confronto offline.";
+                    break;
+                case 4:
+                    tipText = "Esporta la lista dei risultati in CSV (apribile in Excel).";
+                    break;
+                case 5:
+                    tipText = "Confronta A con uno snapshot salvato invece della cartella "
+                              "live (modalità offline); riclicca per scaricarlo.";
+                    break;
+                case 6:
+                    tipText = "Carica un file di sessione salvato e riprendi la scansione "
+                              "dall'ultimo checkpoint.";
+                    break;
+                case 7:
+                    tipText = "Rende B identico ad A per tutti i risultati (copia i "
+                              "mancanti, elimina gli extra, sostituisce i differenti).";
+                    break;
+            }
+            DrawTooltip(renderer_, fontBody_, tipText, static_cast<int>(mx),
+                        static_cast<int>(my), winW_, winH_);
+        }
+    }
+
     DrawContextMenu();
 
     SDL_RenderPresent(renderer_);
