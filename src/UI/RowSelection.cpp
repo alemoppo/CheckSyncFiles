@@ -12,8 +12,19 @@ bool RowSelection::IsSelected(const std::wstring& relativePath) const {
 
 void RowSelection::Toggle(const std::vector<const FileResult*>& rows, size_t idx,
                           bool shift) {
-    // Compatibility form: fold once, then run the key-based operation. AppUI
-    // calls the key overload directly with its cached filteredKeys_.
+    if (idx >= rows.size()) return;
+    if (!shift) {
+        // Plain click: only the clicked row matters, so fold just that path
+        // instead of normalising the whole vector (O(1) instead of O(N)).
+        const std::wstring key =
+            pathutil::FoldForCompare(rows[idx]->relativePath);
+        if (key.empty()) return; // root-level error rows are not selectable
+        if (selected_.erase(key) == 0) selected_.insert(key);
+        anchor_ = key;
+        return;
+    }
+    // Shift-click needs every row in the range: fold the model once and run
+    // the key-based operation (same range/anchor semantics as before).
     std::vector<std::wstring> keys;
     keys.reserve(rows.size());
     for (const FileResult* r : rows) {
