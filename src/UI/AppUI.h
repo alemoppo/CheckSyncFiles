@@ -99,8 +99,7 @@ private:
     bool AllVisibleRowsSelected() const { return allVisibleSelected_; }
     bool AnyVisibleRowSelected() const { return anyVisibleSelected_; }
     void refreshVisibleSelectionState();
-    void ToggleRowSelection(const std::vector<const FileResult*>& rows, size_t idx,
-                            bool shift);
+    void ToggleRowSelection(size_t idx, bool shift);
     void SelectAllVisibleRows(bool select);
     void ClearRowSelection();
     // Drops keys whose row no longer exists (sync/verify retired it) and an
@@ -302,6 +301,12 @@ private:
     // storage. refreshVisibleSelectionState carries a debug-only assert that
     // enforces this range.
     std::vector<const FileResult*> filteredCache_;
+    // M12b: FoldForCompare(relativePath) for each filteredCache_ row, same
+    // length and order (empty key = root-error row). Filled/cleared together
+    // with filteredCache_; lets the visible tri-state and the shift-anchor
+    // search reuse the folded keys instead of refolding every visible path on
+    // each click (measured > 30 ms per refresh at 200k rows).
+    std::vector<std::wstring> filteredKeys_;
     // M8: multi-select set + shift anchor, extracted to the pure RowSelection
     // class (unit-tested in tests/test_ui_logic); semantics unchanged.
     RowSelection rowSel_;

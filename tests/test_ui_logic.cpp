@@ -100,6 +100,36 @@ TEST("ui-rowsel: shift range follows the clicked row's new state", [] {
     CHECK(sel.IsSelected(L"c"));
 });
 
+// M12b: the pre-folded-key overloads behave exactly like the pointer forms
+// (same toggles, same shift range, same tri-state).
+TEST("ui-rowsel: key overloads match the pointer forms", [] {
+    const std::vector<FileResult> rows = {Row(L"a"), Row(L""), Row(L"b"),
+                                          Row(L"c"), Row(L"D")};
+    const std::vector<const FileResult*> ptrs = Ptrs(rows);
+    std::vector<std::wstring> keys;
+    for (const FileResult& r : rows) keys.push_back(Fold(r.relativePath));
+
+    RowSelection byRows;
+    RowSelection byKeys;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        byRows.Toggle(ptrs, i, /*shift=*/i % 2 != 0);
+        byKeys.Toggle(keys, i, /*shift=*/i % 2 != 0);
+        CHECK(byRows.selected() == byKeys.selected());
+        CHECK(byRows.anchor() == byKeys.anchor());
+    }
+
+    const VisibleSelectionState a = ComputeVisibleSelectionState(byRows, ptrs);
+    const VisibleSelectionState b =
+        ComputeVisibleSelectionStateByKeys(byKeys, keys);
+    CHECK(a.all == b.all);
+    CHECK(a.any == b.any);
+
+    // Out-of-range and empty-key rows are inert in both forms.
+    byKeys.Toggle(keys, 99, true);
+    byKeys.Toggle(keys, 1, true);
+    CHECK(byKeys.selected() == byRows.selected());
+});
+
 TEST("ui-rowsel: a dead anchor degrades to a plain click", [] {
     const std::vector<FileResult> rows1 = {Row(L"a"), Row(L"b")};
     RowSelection sel;

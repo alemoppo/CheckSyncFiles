@@ -27,6 +27,11 @@ public:
     // state; otherwise it toggles idx and makes it the anchor.
     void Toggle(const std::vector<const FileResult*>& rows, size_t idx, bool shift);
 
+    // M12b: same operation on pre-folded keys, parallel to the visible rows
+    // (an empty key is a non-selectable root-error row). AppUI passes its
+    // cached filteredKeys_ so a shift-click never refolds the whole list.
+    void Toggle(const std::vector<std::wstring>& keys, size_t idx, bool shift);
+
     // "Seleziona visibili" / "Deseleziona": applies to every selectable row
     // of `rows` (the filtered model). Selecting anchors at the first
     // selectable row; deselecting keeps a still-selected anchor or clears it.
@@ -60,5 +65,8 @@ struct VisibleSelectionState {
 };
 VisibleSelectionState ComputeVisibleSelectionState(
     const RowSelection& sel, const std::vector<const FileResult*>& visible);
+// M12b: key form, parallel to the visible rows (empty key = excluded row).
+VisibleSelectionState ComputeVisibleSelectionStateByKeys(
+    const RowSelection& sel, const std::vector<std::wstring>& foldedKeys);
 
 } // namespace bv::ui

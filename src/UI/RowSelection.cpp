@@ -12,34 +12,45 @@ bool RowSelection::IsSelected(const std::wstring& relativePath) const {
 
 void RowSelection::Toggle(const std::vector<const FileResult*>& rows, size_t idx,
                           bool shift) {
-    if (idx >= rows.size()) return;
-    // Root-level error rows have no relative path: there is nothing to plan
-    // for them, so they are never selectable (the click is inert).
-    if (rows[idx]->relativePath.empty()) return;
-    const std::wstring key = pathutil::FoldForCompare(rows[idx]->relativePath);
+    // Compatibility form: fold once, then run the key-based operation. AppUI
+    // calls the key overload directly with its cached filteredKeys_.
+    std::vector<std::wstring> keys;
+    keys.reserve(rows.size());
+    for (const FileResult* r : rows) {
+        keys.push_back(pathutil::FoldForCompare(r->relativePath));
+    }
+    Toggle(keys, idx, shift);
+}
+
+void RowSelection::Toggle(const std::vector<std::wstring>& keys, size_t idx,
+                          bool shift) {
+    if (idx >= keys.size()) return;
+    // Root-level error rows have no relative path (empty folded key): there is
+    // nothing to plan for them, so they are never selectable (click is inert).
+    if (keys[idx].empty()) return;
+    const std::wstring& key = keys[idx];
     if (shift && !anchor_.empty()) {
-        size_t anchor = rows.size();
-        for (size_t i = 0; i < rows.size(); ++i) {
-            if (pathutil::FoldForCompare(rows[i]->relativePath) == anchor_) {
+        size_t anchor = keys.size();
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (keys[i] == anchor_) {
                 anchor = i;
                 break;
             }
         }
-        if (anchor < rows.size()) {
+        if (anchor < keys.size()) {
             // Shift-extend from the anchor row to the clicked row. The range
             // follows the clicked row's new state, so shift-clicking a checked
             // row clears the whole range (and vice versa).
-            const bool select = !IsSelected(rows[idx]->relativePath);
+            const bool select = selected_.find(key) == selected_.end();
             const size_t lo = std::min(anchor, idx);
             const size_t hi = std::max(anchor, idx);
             for (size_t i = lo; i <= hi; ++i) {
                 // Skip non-selectable root error rows inside the range.
-                if (rows[i]->relativePath.empty()) continue;
-                const std::wstring k = pathutil::FoldForCompare(rows[i]->relativePath);
+                if (keys[i].empty()) continue;
                 if (select) {
-                    selected_.insert(k);
+                    selected_.insert(keys[i]);
                 } else {
-                    selected_.erase(k);
+                    selected_.erase(keys[i]);
                 }
             }
             return;
@@ -113,14 +124,24 @@ std::vector<std::wstring> RowSelection::SelectedRelPaths(
 
 VisibleSelectionState ComputeVisibleSelectionState(
     const RowSelection& sel, const std::vector<const FileResult*>& visible) {
-    // Root-level error rows (empty relativePath) are never selectable, so the
+    std::vector<std::wstring> keys;
+    keys.reserve(visible.size());
+    for (const FileResult* r : visible) {
+        keys.push_back(pathutil::FoldForCompare(r->relativePath));
+    }
+    return ComputeVisibleSelectionStateByKeys(sel, keys);
+}
+
+VisibleSelectionState ComputeVisibleSelectionStateByKeys(
+    const RowSelection& sel, const std::vector<std::wstring>& foldedKeys) {
+    // Root-level error rows (empty folded key) are never selectable, so the
     // tri-state reflects only the selectable visible rows.
     size_t selected = 0;
     size_t selectable = 0;
-    for (const FileResult* r : visible) {
-        if (r->relativePath.empty()) continue;
+    for (const std::wstring& k : foldedKeys) {
+        if (k.empty()) continue;
         ++selectable;
-        if (sel.IsSelected(r->relativePath)) ++selected;
+        if (sel.selected().find(k) != sel.selected().end()) ++selected;
     }
     VisibleSelectionState s;
     s.all = selectable > 0 && selected == selectable;

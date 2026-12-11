@@ -1401,7 +1401,7 @@ void AppUI::OnMouseDown(int mx, int my) {
             kMargin + kRowCheckHitW);
         if (idx >= 0) {
             const bool shift = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
-            ToggleRowSelection(filteredCache_, static_cast<size_t>(idx), shift);
+            ToggleRowSelection(static_cast<size_t>(idx), shift);
             dirty_.store(true);
             return;
         }
@@ -2254,20 +2254,22 @@ void AppUI::refreshVisibleSelectionState() {
         assert(r >= base && r < base + count &&
                "filteredCache_ pointer outside uiResults_.problems (stale cache)");
     }
+    assert(filteredKeys_.size() == filteredCache_.size() &&
+           "filteredKeys_ must stay parallel to filteredCache_");
 #endif
     // M8: cache only -- the pure helper (tests/test_ui_logic) recomputes the
     // tri-state from the selection + visible rows with identical semantics
     // (empty-path rows excluded, all/any flags).
     const VisibleSelectionState ts =
-        ComputeVisibleSelectionState(rowSel_, filteredCache_);
+        ComputeVisibleSelectionStateByKeys(rowSel_, filteredKeys_);
     allVisibleSelected_ = ts.all;
     anyVisibleSelected_ = ts.any;
 }
 
-void AppUI::ToggleRowSelection(const std::vector<const FileResult*>& rows, size_t idx,
-                               bool shift) {
+void AppUI::ToggleRowSelection(size_t idx, bool shift) {
     // M8: set + shift anchor live in the pure RowSelection class.
-    rowSel_.Toggle(rows, idx, shift);
+    // M12b: use the cached folded keys, never refold the visible list.
+    rowSel_.Toggle(filteredKeys_, idx, shift);
     refreshVisibleSelectionState();
 }
 
@@ -2301,6 +2303,7 @@ void AppUI::syncResultsCache(const bv::ScanOrchestrator::UiSnapshot& st) {
         // State) would dereference freed memory. Clearing first makes the
         // cache empty (safe to read) until rebuildFilteredCache refills it.
         filteredCache_.clear();
+        filteredKeys_.clear();
         allVisibleSelected_ = false;
         anyVisibleSelected_ = false;
         uiResults_ = orch_.results();
@@ -2324,6 +2327,13 @@ void AppUI::syncResultsCache(const bv::ScanOrchestrator::UiSnapshot& st) {
 
 void AppUI::rebuildFilteredCache() {
     filteredCache_ = FilteredRows();
+    // M12b: keep the folded keys parallel to the pointer cache (same
+    // invalidation points); empty relativePath folds to an empty key.
+    filteredKeys_.clear();
+    filteredKeys_.reserve(filteredCache_.size());
+    for (const FileResult* rp : filteredCache_) {
+        filteredKeys_.push_back(pathutil::FoldForCompare(rp->relativePath));
+    }
     scrollX_ = 0;
     // Widest row in pixels for the horizontal scrollbar: the longest
     // candidate by character count is measured once, so huge result sets
