@@ -2273,7 +2273,8 @@ void AppUI::ToggleRowSelection(size_t idx, bool shift) {
 
 void AppUI::SelectAllVisibleRows(bool select) {
     // M8: pure selection operation (anchor at the first selectable row).
-    rowSel_.SelectAll(filteredCache_, select);
+    // M14: use the cached folded keys, never refold the visible list.
+    rowSel_.SelectAll(filteredKeys_, select);
     refreshVisibleSelectionState();
 }
 

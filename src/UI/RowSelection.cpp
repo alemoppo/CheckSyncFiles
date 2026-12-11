@@ -62,11 +62,20 @@ void RowSelection::Toggle(const std::vector<std::wstring>& keys, size_t idx,
 }
 
 void RowSelection::SelectAll(const std::vector<const FileResult*>& rows, bool select) {
-    if (rows.empty()) return;
+    // Compatibility form: fold once, then run the key-based operation.
+    std::vector<std::wstring> keys;
+    keys.reserve(rows.size());
     for (const FileResult* r : rows) {
-        // Root-level error rows are not selectable (nothing to plan for).
-        if (r->relativePath.empty()) continue;
-        const std::wstring key = pathutil::FoldForCompare(r->relativePath);
+        keys.push_back(pathutil::FoldForCompare(r->relativePath));
+    }
+    SelectAll(keys, select);
+}
+
+void RowSelection::SelectAll(const std::vector<std::wstring>& keys, bool select) {
+    if (keys.empty()) return;
+    for (const std::wstring& key : keys) {
+        // Root-level error rows (empty folded key) are not selectable.
+        if (key.empty()) continue;
         if (select) {
             selected_.insert(key);
         } else {
@@ -75,9 +84,9 @@ void RowSelection::SelectAll(const std::vector<const FileResult*>& rows, bool se
     }
     if (select) {
         // Anchor at the first selectable row for a subsequent shift-click.
-        for (const FileResult* r : rows) {
-            if (!r->relativePath.empty()) {
-                anchor_ = pathutil::FoldForCompare(r->relativePath);
+        for (const std::wstring& key : keys) {
+            if (!key.empty()) {
+                anchor_ = key;
                 break;
             }
         }

@@ -100,34 +100,93 @@ TEST("ui-rowsel: shift range follows the clicked row's new state", [] {
     CHECK(sel.IsSelected(L"c"));
 });
 
-// M12b: the pre-folded-key overloads behave exactly like the pointer forms
-// (same toggles, same shift range, same tri-state).
-TEST("ui-rowsel: key overloads match the pointer forms", [] {
-    const std::vector<FileResult> rows = {Row(L"a"), Row(L""), Row(L"b"),
-                                          Row(L"c"), Row(L"D")};
-    const std::vector<const FileResult*> ptrs = Ptrs(rows);
-    std::vector<std::wstring> keys;
-    for (const FileResult& r : rows) keys.push_back(Fold(r.relativePath));
+// M14: explicit expectations for the key-based Toggle/SelectAll (the pointer
+// forms delegate to these, so comparing the two would be tautological).
+TEST("ui-rowsel: Toggle(keys) shift, empty row and dead anchor", [] {
+    const std::vector<std::wstring> keys = {Fold(L"a"), L"", Fold(L"b"),
+                                            Fold(L"c"), Fold(L"d")};
+    RowSelection sel;
 
-    RowSelection byRows;
-    RowSelection byKeys;
-    for (size_t i = 0; i < rows.size(); ++i) {
-        byRows.Toggle(ptrs, i, /*shift=*/i % 2 != 0);
-        byKeys.Toggle(keys, i, /*shift=*/i % 2 != 0);
-        CHECK(byRows.selected() == byKeys.selected());
-        CHECK(byRows.anchor() == byKeys.anchor());
-    }
+    sel.Toggle(keys, 2, /*shift=*/false); // plain on "b"
+    CHECK(sel.IsSelected(L"b"));
+    CHECK_EQ(sel.selected().size(), 1ull);
+    CHECK(sel.anchor() == Fold(L"b"));
 
-    const VisibleSelectionState a = ComputeVisibleSelectionState(byRows, ptrs);
-    const VisibleSelectionState b =
-        ComputeVisibleSelectionStateByKeys(byKeys, keys);
-    CHECK(a.all == b.all);
-    CHECK(a.any == b.any);
+    sel.Toggle(keys, 4, /*shift=*/true); // range b..d, clicked d is clear
+    CHECK(sel.IsSelected(L"b"));
+    CHECK(sel.IsSelected(L"c"));
+    CHECK(sel.IsSelected(L"d"));
+    CHECK_EQ(sel.selected().size(), 3ull);
+    CHECK(sel.anchor() == Fold(L"b")); // shift never moves the anchor
 
-    // Out-of-range and empty-key rows are inert in both forms.
-    byKeys.Toggle(keys, 99, true);
-    byKeys.Toggle(keys, 1, true);
-    CHECK(byKeys.selected() == byRows.selected());
+    sel.Toggle(keys, 0, /*shift=*/true); // extend upward; range a..b
+    CHECK(sel.IsSelected(L"a"));
+    CHECK(sel.IsSelected(L"b"));
+    CHECK_EQ(sel.selected().size(), 4ull); // a,b,c,d
+    CHECK(!sel.IsSelected(L""));
+
+    sel.Toggle(keys, 1, /*shift=*/true); // empty key in the range: inert
+    CHECK_EQ(sel.selected().size(), 4ull);
+
+    sel.Toggle(keys, 2, /*shift=*/true); // clicked b is selected: clear b
+    CHECK(!sel.IsSelected(L"b"));
+    CHECK(sel.IsSelected(L"a"));
+    CHECK(sel.IsSelected(L"c"));
+    CHECK(sel.IsSelected(L"d"));
+    CHECK_EQ(sel.selected().size(), 3ull);
+
+    sel.Toggle(keys, 99, /*shift=*/false); // out of range: inert
+    CHECK_EQ(sel.selected().size(), 3ull);
+
+    // Dead anchor (the old model is gone) degrades to a plain click and
+    // re-anchors; the earlier selection survives.
+    RowSelection dead;
+    const std::vector<std::wstring> oldKeys = {Fold(L"old")};
+    dead.Toggle(oldKeys, 0, false);
+    CHECK(dead.anchor() == Fold(L"old"));
+    const std::vector<std::wstring> newKeys = {Fold(L"x"), Fold(L"y")};
+    dead.Toggle(newKeys, 1, /*shift=*/true);
+    CHECK(dead.IsSelected(L"y"));
+    CHECK(dead.IsSelected(L"old"));
+    CHECK(!dead.IsSelected(L"x"));
+    CHECK(dead.anchor() == Fold(L"y"));
+});
+
+TEST("ui-rowsel: SelectAll(keys) select/deselect and anchor", [] {
+    const std::vector<std::wstring> keys = {Fold(L"a"), L"", Fold(L"b")};
+
+    RowSelection sel;
+    sel.SelectAll(keys, /*select=*/true);
+    CHECK_EQ(sel.selected().size(), 2ull); // empty key skipped
+    CHECK(sel.IsSelected(L"a"));
+    CHECK(sel.IsSelected(L"b"));
+    CHECK(sel.anchor() == Fold(L"a")); // first selectable key
+
+    VisibleSelectionState ts = ComputeVisibleSelectionStateByKeys(sel, keys);
+    CHECK(ts.all);
+    CHECK(ts.any);
+
+    // Deselecting the anchor's row clears the anchor.
+    sel.SelectAll(keys, /*select=*/false);
+    CHECK(sel.selected().empty());
+    CHECK(sel.anchor().empty());
+    ts = ComputeVisibleSelectionStateByKeys(sel, keys);
+    CHECK(!ts.all);
+    CHECK(!ts.any);
+
+    // Deselect only part: a still-selected anchor survives.
+    sel.SelectAll(keys, true); // anchor a
+    CHECK(sel.anchor() == Fold(L"a"));
+    sel.SelectAll({Fold(L"b")}, /*select=*/false);
+    CHECK(sel.IsSelected(L"a"));
+    CHECK(!sel.IsSelected(L"b"));
+    CHECK(sel.anchor() == Fold(L"a"));
+
+    // Empty model: no-op.
+    RowSelection empty;
+    const std::vector<std::wstring> noKeys;
+    empty.SelectAll(noKeys, true);
+    CHECK(empty.selected().empty());
 });
 
 TEST("ui-rowsel: a dead anchor degrades to a plain click", [] {
@@ -177,7 +236,8 @@ TEST("ui-rowsel: select-all / deselect-all and anchor rules", [] {
     CHECK(!ts.any);
 
     // Empty model: select-all is a no-op.
-    sel.SelectAll({}, true);
+    const std::vector<const FileResult*> noRows;
+    sel.SelectAll(noRows, true);
     CHECK(sel.selected().empty());
 });
 

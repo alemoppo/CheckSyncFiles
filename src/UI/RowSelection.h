@@ -37,6 +37,10 @@ public:
     // selectable row; deselecting keeps a still-selected anchor or clears it.
     void SelectAll(const std::vector<const FileResult*>& rows, bool select);
 
+    // M14: same operation on pre-folded keys (empty key = non-selectable
+    // row). AppUI passes filteredKeys_, so select-all never refolds the list.
+    void SelectAll(const std::vector<std::wstring>& keys, bool select);
+
     void Clear();
 
     // Drops keys without a live row (sync/verify retired them) and an anchor
