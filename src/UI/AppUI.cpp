@@ -1829,8 +1829,9 @@ void AppUI::onSyncAll() {
 void AppUI::onSyncSelection(bool toA) {
     const bv::ScanOrchestrator::UiSnapshot st = orch_.snapshot();
     // M6: one predicate for buttons, hit-testing and this doer; notes are the
-    // pre-M6 strings, in the same order (offline first, then busy). M9: the
-    // text lives in the pure SyncBlockNote so it is unit-tested without SDL.
+    // pre-M6 strings. M13: precedence is now Busy > Offline > NoResults, so
+    // busy never surfaces a stale note. M9: the text lives in the pure
+    // SyncBlockNote so it is unit-tested without SDL.
     const std::wstring blockNote = SyncBlockNote(GroupSyncBlock(st));
     if (!blockNote.empty()) {
         localNote_ = blockNote;
@@ -1872,15 +1873,12 @@ void AppUI::onSyncSelection(bool toA) {
 }
 
 SyncBlock AppUI::GroupSyncBlock(const bv::ScanOrchestrator::UiSnapshot& st) const {
-    // Order mirrors the pre-M6 early returns in onSyncSelection, so the note
-    // shown for a blocked action is exactly the one it used to show.
-    if (resultsOffline_) return SyncBlock::Offline;
-    if (st.running || st.verifyRunning || st.syncRunning) return SyncBlock::Busy;
-    if (!st.resultsReady || !st.sourceOk || !st.destinationOk ||
-        resultsSourceRoot_.empty() || resultsDestRoot_.empty()) {
-        return SyncBlock::NoResults;
-    }
-    return SyncBlock::None;
+    // M13: Busy first (pure classifier), so a running operation always makes
+    // the click inert instead of surfacing an Offline/NoResults note.
+    return ClassifyGroupSync(
+        resultsOffline_, st.running, st.verifyRunning, st.syncRunning,
+        st.resultsReady, st.sourceOk, st.destinationOk,
+        !resultsSourceRoot_.empty() && !resultsDestRoot_.empty());
 }
 
 void AppUI::PollSyncReport() {

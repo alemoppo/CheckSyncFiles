@@ -269,6 +269,40 @@ TEST("ui-syncblock: notes match the pre-M6 strings, None is silent", [] {
     CHECK(SyncBlockNote(SyncBlock::Busy) != SyncBlockNote(SyncBlock::NoResults));
 });
 
+// M13: Busy has precedence over everything, so a running operation always
+// makes the click inert (the OnMouseDown gate skips Busy).
+TEST("ui-syncblock: precedence Busy > Offline > NoResults > None", [] {
+    // offline + running: Busy, not Offline.
+    CHECK(ClassifyGroupSync(/*offline=*/true, /*running=*/true,
+                            /*verifyRunning=*/false, /*syncRunning=*/false,
+                            /*resultsReady=*/true, /*sourceOk=*/true,
+                            /*destOk=*/true, /*rootsPresent=*/true) ==
+          SyncBlock::Busy);
+    // Any of verify/sync still means Busy.
+    CHECK(ClassifyGroupSync(true, false, true, false, true, true, true, true) ==
+          SyncBlock::Busy);
+    CHECK(ClassifyGroupSync(true, false, false, true, true, true, true, true) ==
+          SyncBlock::Busy);
+
+    // Idle + offline: Offline even with missing results/roots.
+    CHECK(ClassifyGroupSync(true, false, false, false, false, false, false,
+                            false) == SyncBlock::Offline);
+
+    // Idle, live, but no completed comparison: NoResults.
+    CHECK(ClassifyGroupSync(false, false, false, false, /*resultsReady=*/false,
+                            true, true, true) == SyncBlock::NoResults);
+    CHECK(ClassifyGroupSync(false, false, false, false, true, false, true,
+                            true) == SyncBlock::NoResults);
+    CHECK(ClassifyGroupSync(false, false, false, false, true, true, false,
+                            true) == SyncBlock::NoResults);
+    CHECK(ClassifyGroupSync(false, false, false, false, true, true, true,
+                            /*rootsPresent=*/false) == SyncBlock::NoResults);
+
+    // Everything present and idle: None.
+    CHECK(ClassifyGroupSync(false, false, false, false, true, true, true, true) ==
+          SyncBlock::None);
+});
+
 TEST("ui-listgeo: RowIndexAt edges (gutter, partial strip, scroll clamp)", [] {
     const int top = 100;
     const int rows5 = 5; // fully visible rows

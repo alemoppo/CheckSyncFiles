@@ -11,9 +11,16 @@ namespace bv::ui {
 // reported, not hidden). Pure UI logic, unit-tested without SDL.
 enum class SyncBlock { None, Busy, Offline, NoResults };
 
+// Pure classification of the group-sync blocker, in this precedence order:
+// Busy > Offline > NoResults > None. Busy comes first so that while a scan,
+// verify or sync is running a click is inert (the OnMouseDown gate skips
+// Busy) and never surfaces a stale Offline/NoResults note.
+SyncBlock ClassifyGroupSync(bool offline, bool running, bool verifyRunning,
+                            bool syncRunning, bool resultsReady, bool sourceOk,
+                            bool destOk, bool rootsPresent);
+
 // Note shown when a group-sync action is blocked; empty for SyncBlock::None.
-// The strings and their order (Offline > Busy > NoResults via GroupSyncBlock)
-// are the pre-M6 ones.
+// The strings are the pre-M6 ones; only the precedence above changed in M13.
 std::wstring SyncBlockNote(SyncBlock block);
 
 } // namespace bv::ui
