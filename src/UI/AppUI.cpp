@@ -1002,9 +1002,12 @@ void AppUI::processEvents() {
                     const float trackRange = static_cast<float>(scrollbarTrackH - scrollbarThumbH);
                     if (trackRange > 0) {
                         const float newRatio = std::clamp(scrollbarDragRatio_ + dy * (1.0f / trackRange), 0.0f, 1.0f);
-                        const int visibleRows = scrollbarTrackH / kRowH;
-                        const int maxScroll = std::max(0, static_cast<int>(filteredCache_.size()) - visibleRows);
-                        scroll_ = std::clamp(static_cast<int>(newRatio * static_cast<float>(maxScroll)), 0, maxScroll);
+                        const int visibleRows = listgeo::VisibleRows(scrollbarTrackH);
+                        const int maxScroll = listgeo::MaxScroll(
+                            static_cast<int>(filteredCache_.size()), visibleRows);
+                        scroll_ = listgeo::ClampScroll(
+                            static_cast<int>(newRatio * static_cast<float>(maxScroll)),
+                            maxScroll);
                     }
                     dirty_ = true;
                 }
@@ -1434,9 +1437,9 @@ void AppUI::OnMouseDown(int mx, int my) {
         scrollbarTrackY = L.yList;
         scrollbarTrackH = L.listBottom - L.yList;
         const auto& rows = filteredCache_;
-        const int visibleRows = scrollbarTrackH / kRowH;
-        const int maxScroll = std::max(0, static_cast<int>(rows.size()) - visibleRows);
-        scroll_ = std::clamp(scroll_, 0, maxScroll);
+        const int visibleRows = listgeo::VisibleRows(scrollbarTrackH);
+        const int maxScroll = listgeo::MaxScroll(static_cast<int>(rows.size()), visibleRows);
+        scroll_ = listgeo::ClampScroll(scroll_, maxScroll);
         const float ratio = rows.empty() ? 1.0f
             : static_cast<float>(visibleRows) / static_cast<float>(rows.size());
         const int thumbH = std::max(20, static_cast<int>(scrollbarTrackH * ratio));
@@ -1517,21 +1520,12 @@ void AppUI::OnRightClick(int mx, int my) {
         dirty_ = true;
         return;
     }
-    const int areaH = L.listBottom - L.yList;
-    const int visible = areaH / kRowH;
-    if (visible <= 0) {
-        dirty_ = true;
-        return;
-    }
-    const int row = (my - L.yList) / kRowH;
-    // Same rule as the checkbox hit-test: only fully drawn rows respond.
-    if (row < 0 || row >= visible) {
-        dirty_ = true;
-        return;
-    }
-    const int maxScroll = std::max(0, static_cast<int>(filteredCache_.size()) - visible);
-    const int idx = std::clamp(scroll_, 0, maxScroll) + row;
-    if (idx < 0 || idx >= static_cast<int>(filteredCache_.size())) {
+    // Same rule as the checkbox hit-test (listgeo::RowIndexAt): only fully
+    // drawn rows respond, the partial bottom strip is inert.
+    const int idx = listgeo::RowIndexAt(
+        L.yList, L.listBottom, scroll_, static_cast<int>(filteredCache_.size()),
+        mx, my, kMargin, listRight);
+    if (idx < 0) {
         dirty_ = true;
         return;
     }
@@ -3326,7 +3320,7 @@ void AppUI::DrawTimings(int yList, int listBottom, const bv::ScanOrchestrator::U
 void AppUI::DrawResultsList(int yList, int listBottom, bool selectionEnabled) {
     const int listTop = yList;
     const int areaH = listBottom - listTop;
-    const int visible = areaH / kRowH;
+    const int visible = listgeo::VisibleRows(areaH);
     if (visible <= 0) return;
 
     if (filter_ == kFilterIdentical) {
@@ -3339,8 +3333,8 @@ void AppUI::DrawResultsList(int yList, int listBottom, bool selectionEnabled) {
     }
 
     const auto& rows = filteredCache_;
-    const int maxScroll = std::max(0, static_cast<int>(rows.size()) - visible);
-    scroll_ = std::clamp(scroll_, 0, maxScroll);
+    const int maxScroll = listgeo::MaxScroll(static_cast<int>(rows.size()), visible);
+    scroll_ = listgeo::ClampScroll(scroll_, maxScroll);
 
     const int cw = winW_ - 2 * kMargin - 12;
     const int ch = listBottom - listTop;

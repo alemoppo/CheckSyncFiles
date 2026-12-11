@@ -284,4 +284,34 @@ TEST("ui-listgeo: RowIndexAt edges (gutter, partial strip, scroll clamp)", [] {
                                  gx0, gx1),
              -1); // shorter than one row: no visible row
     CHECK_EQ(listgeo::RowIndexAt(top, bottom, 0, 0, gx0, top, gx0, gx1), -1);
+
+    // M11: the same row is hit at the checkbox gutter and inside the list
+    // text area (OnRightClick uses the wider [kMargin, listRight) range).
+    const int listX0 = 12, listX1 = 800;
+    CHECK_EQ(listgeo::RowIndexAt(top, bottom, 0, 100, gx0, top, listX0, listX1), 0);
+    CHECK_EQ(listgeo::RowIndexAt(top, bottom, 0, 100, 500, top, listX0, listX1), 0);
+    CHECK_EQ(listgeo::RowIndexAt(top, bottom, 0, 100, listX1 - 1, top, listX0, listX1),
+             0);
+    CHECK_EQ(listgeo::RowIndexAt(top, bottom, 0, 100, listX1, top, listX0, listX1), -1);
+});
+
+// M11: the shared viewport helpers (VisibleRows/MaxScroll/ClampScroll) keep
+// every caller on the same formula.
+TEST("ui-listgeo: VisibleRows, MaxScroll and ClampScroll", [] {
+    CHECK_EQ(listgeo::VisibleRows(0), 0);
+    CHECK_EQ(listgeo::VisibleRows(-1), 0);
+    CHECK_EQ(listgeo::VisibleRows(listgeo::kRowH - 1), 0);
+    CHECK_EQ(listgeo::VisibleRows(listgeo::kRowH), 1);
+    CHECK_EQ(listgeo::VisibleRows(5 * listgeo::kRowH + 7), 5);
+
+    CHECK_EQ(listgeo::MaxScroll(0, 5), 0);
+    CHECK_EQ(listgeo::MaxScroll(3, 5), 0);
+    CHECK_EQ(listgeo::MaxScroll(5, 5), 0);
+    CHECK_EQ(listgeo::MaxScroll(100, 5), 95);
+
+    CHECK_EQ(listgeo::ClampScroll(-5, 10), 0);
+    CHECK_EQ(listgeo::ClampScroll(0, 10), 0);
+    CHECK_EQ(listgeo::ClampScroll(4, 10), 4);
+    CHECK_EQ(listgeo::ClampScroll(10, 10), 10);
+    CHECK_EQ(listgeo::ClampScroll(11, 10), 10);
 });
