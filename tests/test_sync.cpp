@@ -1559,6 +1559,45 @@ TEST("sync-e2e: selective B->A delete removes a Missing file from A only", [] {
     CHECK(ReadAll(b + L"\\keep.txt") == "k"); // B never modified
 });
 
+// T2 (M10): the A->B sibling case mirrored in the B->A direction. A holds
+// dir\drop.txt (Missing) and dir\identical.txt; B holds only the identical
+// sibling, which never appears in ResultSet::problems. The guarded ancestor
+// DirDelete must skip because A's dir still contains that sibling, and B must
+// stay exactly as it was.
+TEST("sync-e2e: selective B->A delete keeps an unselected identical sibling", [] {
+    const std::wstring a = MakeTempDir();
+    const std::wstring b = MakeTempDir();
+    CHECK(fs::create_directories(a + L"\\dir"));
+    CHECK(fs::create_directories(b + L"\\dir"));
+    CHECK(WriteFileBytes(a + L"\\dir\\drop.txt", "x", 1));
+    CHECK(WriteFileBytes(a + L"\\dir\\identical.txt", "same", 4));
+    CHECK(WriteFileBytes(b + L"\\dir\\identical.txt", "same", 4));
+
+    ResultSet rs;
+    rs.problems.push_back(MakeRow(Status::Missing, L"dir\\drop.txt", false, 1));
+    const SyncPlan plan =
+        BuildSelectionPlan(rs, {L"dir\\drop.txt"}, a, b, /*toA=*/true);
+    // FileDelete drop.txt from A + the guarded ancestor DirDelete for dir.
+    CHECK_EQ(plan.actions.size(), 2ull);
+    CHECK(plan.actions[0].op == SyncOp::FileDelete);
+    CHECK(plan.actions[0].relativePath == L"dir\\drop.txt");
+    CHECK(plan.actions[1].op == SyncOp::DirDelete);
+    CHECK(plan.actions[1].relativePath == L"dir");
+    CHECK(!plan.sourceIsA); // B -> A
+
+    const SyncReport rep = ExecutePlan(plan, nullptr);
+    CHECK_EQ(rep.failedCount, 0ull);
+    CHECK_EQ(rep.doneCount, 1ull);
+    CHECK_EQ(rep.skippedCount, 1ull); // dir still holds identical.txt in A
+    CHECK(!fs::exists(a + L"\\dir\\drop.txt"));
+    CHECK(fs::is_directory(a + L"\\dir"));
+    CHECK(ReadAll(a + L"\\dir\\identical.txt") == "same");
+    // B is untouched: same sibling, no drop.txt ever appears there.
+    CHECK(fs::is_directory(b + L"\\dir"));
+    CHECK(ReadAll(b + L"\\dir\\identical.txt") == "same");
+    CHECK(!fs::exists(b + L"\\dir\\drop.txt"));
+});
+
 // T3: a selected Extra DIRECTORY row (not just an ancestor) goes through the
 // guarded delete: its unlisted child aborts the removal and the whole tree is
 // preserved and reported as skipped, never as a failure.
