@@ -10,6 +10,7 @@
 #include "TestHarness.h"
 #include "UI/ListGeometry.h"
 #include "UI/RowSelection.h"
+#include "UI/SyncBlockNote.h"
 
 using namespace bv;
 using namespace bv::ui;
@@ -218,6 +219,24 @@ TEST("ui-rowsel: visible tri-state excludes empty-path rows", [] {
     ts = ComputeVisibleSelectionState(sel, ptrs);
     CHECK(ts.all);
     CHECK(ts.any);
+});
+
+// M9: the blocked-action notes are pure strings, exactly the pre-M6 texts.
+TEST("ui-syncblock: notes match the pre-M6 strings, None is silent", [] {
+    CHECK(SyncBlockNote(SyncBlock::None).empty());
+
+    CHECK(SyncBlockNote(SyncBlock::Busy) ==
+          L"Attendi il termine dell'operazione in corso.");
+    CHECK(SyncBlockNote(SyncBlock::Offline) ==
+          L"Sincronizzazione non disponibile: i risultati vengono da uno snapshot "
+          L"(lato A non live).");
+    CHECK(SyncBlockNote(SyncBlock::NoResults) ==
+          L"Serve un confronto completato tra cartelle live.");
+
+    // Every blocker has its own note: no two reasons collapse into one.
+    CHECK(SyncBlockNote(SyncBlock::Busy) != SyncBlockNote(SyncBlock::Offline));
+    CHECK(SyncBlockNote(SyncBlock::Offline) != SyncBlockNote(SyncBlock::NoResults));
+    CHECK(SyncBlockNote(SyncBlock::Busy) != SyncBlockNote(SyncBlock::NoResults));
 });
 
 TEST("ui-listgeo: RowIndexAt edges (gutter, partial strip, scroll clamp)", [] {

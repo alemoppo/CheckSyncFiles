@@ -1356,8 +1356,9 @@ void AppUI::OnMouseDown(int mx, int my) {
 
     // Multi-selection bar above the list: select all visible, clear, or sync
     // the checked rows in either direction. M6: while a scan runs selection
-    // is locked (existing checks stay, nothing changes); group sync follows
-    // GroupSyncBlock, the same predicate as render and onSyncSelection.
+    // is locked (existing checks stay, nothing changes). M9: group sync stays
+    // clickable while merely unavailable (Offline/NoResults), so the click
+    // still surfaces the reason in onSyncSelection; only Busy is inert.
     {
         const bool listSelectable = !st.running && filter_ != kFilterTimings &&
                                     filter_ != kFilterIdentical &&
@@ -1372,7 +1373,7 @@ void AppUI::OnMouseDown(int mx, int my) {
             dirty_.store(true);
             return;
         }
-        if (GroupSyncBlock(st) == SyncBlock::None && !rowSel_.selected().empty()) {
+        if (GroupSyncBlock(st) != SyncBlock::Busy && !rowSel_.selected().empty()) {
             if (hit(mx, my, L.syncSelABBtn)) {
                 onSyncSelection(/*toA=*/false);
                 return;
@@ -1834,23 +1835,13 @@ void AppUI::onSyncAll() {
 void AppUI::onSyncSelection(bool toA) {
     const bv::ScanOrchestrator::UiSnapshot st = orch_.snapshot();
     // M6: one predicate for buttons, hit-testing and this doer; notes are the
-    // pre-M6 strings, in the same order (offline first, then busy).
-    switch (GroupSyncBlock(st)) {
-        case SyncBlock::Offline:
-            localNote_ = L"Sincronizzazione non disponibile: i risultati vengono da uno "
-                         L"snapshot (lato A non live).";
-            dirty_.store(true);
-            return;
-        case SyncBlock::Busy:
-            localNote_ = L"Attendi il termine dell'operazione in corso.";
-            dirty_.store(true);
-            return;
-        case SyncBlock::NoResults:
-            localNote_ = L"Serve un confronto completato tra cartelle live.";
-            dirty_.store(true);
-            return;
-        case SyncBlock::None:
-            break;
+    // pre-M6 strings, in the same order (offline first, then busy). M9: the
+    // text lives in the pure SyncBlockNote so it is unit-tested without SDL.
+    const std::wstring blockNote = SyncBlockNote(GroupSyncBlock(st));
+    if (!blockNote.empty()) {
+        localNote_ = blockNote;
+        dirty_.store(true);
+        return;
     }
     const std::vector<std::wstring> rels = SelectedRelPaths();
     if (rels.empty()) {

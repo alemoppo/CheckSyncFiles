@@ -13,6 +13,7 @@
 #include "ScanOrchestrator.h"
 #include "Sync/SyncPlan.h"
 #include "UI/RowSelection.h"
+#include "UI/SyncBlockNote.h"
 
 struct TTF_Font;
 
@@ -21,12 +22,6 @@ namespace bv::ui {
 // Window geometry computed per frame (definition in AppUI.cpp, kept private
 // to the view layer: forward-declared only so TipControlIdAt can name it).
 struct Layout;
-
-// M6: group-sync availability. None = usable; otherwise the reason (Busy:
-// a scan/verify/sync is running; Offline: results come from a snapshot;
-// NoResults: no completed live comparison). onSyncSelection shows the
-// matching note; the buttons render disabled unless None.
-enum class SyncBlock { None, Busy, Offline, NoResults };
 
 // SDL3 GUI for BackupVerifier (Phase 2). This class is ONLY the view layer: it
 // renders the orchestrator state and forwards input events to it. All scan
