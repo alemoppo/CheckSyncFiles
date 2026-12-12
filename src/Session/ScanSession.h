@@ -6,7 +6,7 @@
 // be interrupted and resumed later. It deliberately contains no runtime state
 // (no threads, pools, handles, MatchTable, profilers, DirTiming): those are
 // rebuilt from scratch by the future resume engine and must never enter the
-// persisted format. See SessionStore.h for the BVSS v1 on-disk layout.
+// persisted format. See SessionStore.h for the BVSS v2 on-disk layout.
 //
 // JOURNAL FINALITY DISCIPLINE (read before journaling anything):
 // The journal holds results that are determined and reusable, never
@@ -31,13 +31,14 @@
 
 #include "Comparison/ScanMode.h" // before ComparisonResult.h (which needs PartialPattern)
 #include "Comparison/ComparisonResult.h"
+#include "Filesystem/FileVersion.h"
 
 namespace bv {
 namespace session {
 
 // On-disk schema version of the BVSS session format. Bumped only by an
 // explicit format change; SessionStore refuses to load newer versions.
-inline constexpr uint32_t kSchemaVersion = 1;
+inline constexpr uint32_t kSchemaVersion = 2;
 
 enum class SessionState : uint8_t {
     InProgress = 0,  // scan running; checkpoints may be in flight
@@ -87,6 +88,7 @@ struct JournalEntry {
     // Side A (source) observation the verdict was computed from.
     uint64_t sizeA = 0;
     uint64_t mtimeA = 0; // Windows FILETIME, as in FileEntry
+    FileVersion versionA, versionB;
     bool hasHashA = false;
     std::array<uint8_t, 32> hashA{};
     // Side B (destination) observation the verdict was computed from.
@@ -104,6 +106,7 @@ struct JournalEntry {
     bool operator==(const JournalEntry& o) const {
         return relativePath == o.relativePath && sizeA == o.sizeA &&
                mtimeA == o.mtimeA && sizeB == o.sizeB && mtimeB == o.mtimeB &&
+               versionA == o.versionA && versionB == o.versionB &&
                hasHashA == o.hasHashA && hasHashB == o.hasHashB &&
                (!hasHashA || hashA == o.hashA) && (!hasHashB || hashB == o.hashB) &&
                verdict == o.verdict && verifiedPercent == o.verifiedPercent &&

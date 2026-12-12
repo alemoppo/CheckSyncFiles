@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "Comparison/ComparisonResult.h"
+#include "Filesystem/FileVersion.h"
 #include "Comparison/ScanMode.h"
 #include "Filesystem/FileEntry.h"
 
@@ -39,6 +40,7 @@ struct ClassifiedRow {
     FileEntry entryA; // valid iff hasA (size+mtime of the observed version)
     FileEntry entryB; // valid iff hasB
     Status verdict = Status::Identical;
+    FileVersion versionA, versionB;
     bool hasHashA = false;
     bool hasHashB = false;
     std::array<uint8_t, 32> hashA{};

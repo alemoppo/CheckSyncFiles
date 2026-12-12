@@ -402,9 +402,10 @@ TEST("session: bad magic and future schema are rejected explicitly", [] {
     CHECK(o.error == SessionError::MagicMismatch);
     // Future schema.
     std::string future = ctx;
-    const size_t sp = future.find("\"schema\":1");
+    const std::string schema = "\"schema\":" + std::to_string(kSchemaVersion);
+    const size_t sp = future.find(schema);
     CHECK(sp != std::string::npos);
-    future.replace(sp, 10, "\"schema\":999"); // `"schema":1` is 10 chars
+    future.replace(sp, schema.size(), "\"schema\":999");
     CHECK(WriteRawBytes(ContextPath(base), future.data(), future.size()));
     LoadOutcome o2 = LoadSession(base, loaded);
     CHECK(!o2.ok);

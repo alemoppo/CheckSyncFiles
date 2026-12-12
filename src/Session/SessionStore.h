@@ -1,6 +1,6 @@
 #pragma once
 
-// BVSS v1 persistent session store (Phase 0).
+// BVSS v2 persistent session store (Phase 0).
 //
 // A session lives in a sidecar PAIR next to the scan inputs:
 //
@@ -16,8 +16,8 @@
 // with the previous good copy kept as .prev. A crash therefore never destroys
 // the last valid checkpoint: at worst the tail record is dropped.
 //
-// BVSS v1 context (JSON, UTF-8):
-//   { "magic":"BVSS", "schema":1, "sessionId":"…", "createdAt":uint,
+// BVSS v2 context (JSON, UTF-8):
+//   { "magic":"BVSS", "schema":2, "sessionId":"…", "createdAt":uint,
 //     "sourceA":"…", "sourceB":"…",
 //     "settings":{ "mode":"presence|size|content", "caseSensitive":bool,
 //                  "backend":"auto|win32|mft",
@@ -32,13 +32,16 @@
 //     "journal":{ "file":"<name>.bvj", "records":uint, "bytes":uint,
 //                 "crc32":uint } }
 //
-// BVSS v1 journal record (all integers little-endian):
+// BVSS v2 journal record (all integers little-endian):
 //   u32 magic 0x4A535642 ("BVSJ"), u32 payloadLen, u32 crc32(payload),
 //   payload: u32 pathLen + UTF-8 path,
 //            u8 verdict, u8 flags(bit0 hasHashA, bit1 hasHashB, bit2 isDir),
 //            u8 pattern, s32 verifiedPercent,
 //            u64 sizeA, u64 mtimeA, [32 hashA if flag],
 //            u64 sizeB, u64 mtimeB, [32 hashB if flag]
+//            [versionA if bit3], [versionB if bit4]
+//   version: u32 volume, u64 fileId, u64 changeTime.
+//   Legacy v1 records carry neither version and are still readable.
 //
 // Loader policy: unknown JSON fields are ignored (additive growth); unknown
 // schema > kSchemaVersion is rejected (VersionMismatch); a truncated or

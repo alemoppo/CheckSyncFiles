@@ -1,7 +1,6 @@
 #include "Session/ResumePlan.h"
 
 #include <unordered_map>
-#include <unordered_set>
 
 #include "Filesystem/PathUtil.h"
 #include "Session/SessionLogic.h"
@@ -151,30 +150,34 @@ bool PlanResume(const ResumeInput& in, ResumePlan& out, std::string& detail) {
         detail = "invalid resume input";
         return false;
     }
+    if (!in.currentA->complete() || !in.currentB->complete()) {
+        detail = "incomplete index";
+        return false;
+    }
     const bool caseSensitive = in.currentA->isCaseSensitive();
     const auto fold = [&](const std::wstring& rel) {
         return caseSensitive ? rel : pathutil::FoldForCompare(rel);
     };
     ResumePlan plan(caseSensitive);
-    // Folded keys already decided (reused, routed to the remainder, or
-    // dropped). Used afterwards to pick up current paths the journal never
-    // saw (new files must be verified, not silently skipped).
-    std::unordered_set<std::wstring> consumed;
     // The journal is append-only, so the LAST record of a path wins: index it
     // first and skip earlier duplicates, otherwise a path would be reused and
     // counted twice (in reusedStats, reusedEntries and the remainder sets).
     // Defense in depth -- the store never writes duplicates, but a
     // hand-edited or merged journal might hold them.
     std::unordered_map<std::wstring, size_t> lastIndex;
+    lastIndex.reserve(in.session->journal.size());
     for (size_t i = 0; i < in.session->journal.size(); ++i)
         lastIndex[fold(in.session->journal[i].relativePath)] = i;
     for (size_t i = 0; i < in.session->journal.size(); ++i) {
+        if (in.cancel && in.cancel->load(std::memory_order_relaxed)) {
+            detail = "cancelled";
+            return false;
+        }
         const JournalEntry& e = in.session->journal[i];
         if (lastIndex[fold(e.relativePath)] != i) continue; // superseded duplicate
         FileEntry curA, curB;
         const bool foundA = in.currentA->find(e.relativePath, curA);
         const bool foundB = in.currentB->find(e.relativePath, curB);
-        consumed.insert(fold(e.relativePath));
 
         // Error verdicts describe an environment, not a version: always
         // re-verify from current state, never reuse.
@@ -247,6 +250,8 @@ bool PlanResume(const ResumeInput& in, ResumePlan& out, std::string& detail) {
         } else if (expectA && expectB) {
             stale = NeedsReverify(e, curA.size, curA.lastWriteTime, curB.size,
                                   curB.lastWriteTime);
+            if (!stale && curA.size == curB.size && in.session->settings.mode == ScanMode::Content)
+                stale = !in.validateContent || !in.validateContent(e, curA, curB);
         } else if (expectA) {
             stale = FingerprintStale(e.sizeA, e.mtimeA, curA.size, curA.lastWriteTime);
         } else {
@@ -269,14 +274,14 @@ bool PlanResume(const ResumeInput& in, ResumePlan& out, std::string& detail) {
     // finalized): route them to the remainder sets. Without this, new files
     // would be silently skipped by the filtered re-verification pass.
     for (const auto& kv : in.currentA->entries()) {
-        if (consumed.find(fold(kv.second.relativePath)) == consumed.end()) {
+        if (lastIndex.find(kv.first) == lastIndex.end()) {
             FileEntry copy = kv.second;
             plan.remainderA.addEntry(std::move(copy));
             ++plan.stale;
         }
     }
     for (const auto& kv : in.currentB->entries()) {
-        if (consumed.find(fold(kv.second.relativePath)) == consumed.end()) {
+        if (lastIndex.find(kv.first) == lastIndex.end()) {
             FileEntry copy = kv.second;
             plan.remainderB.addEntry(std::move(copy));
             ++plan.stale;
@@ -297,6 +302,8 @@ JournalEntry ToJournalEntry(const ClassifiedRow& row) {
         e.sizeB = row.entryB.size;
         e.mtimeB = row.entryB.lastWriteTime;
     }
+    e.versionA = row.versionA;
+    e.versionB = row.versionB;
     e.hasHashA = row.hasHashA;
     e.hasHashB = row.hasHashB;
     e.hashA = row.hashA;

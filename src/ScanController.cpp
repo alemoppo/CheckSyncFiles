@@ -172,9 +172,12 @@ void HashSourceIndex(FileIndex& index, const std::wstring& root, ThreadPool& poo
                      const std::function<void(uint64_t done, uint64_t total)>& onProgress,
                      std::function<void()> onBatchSubmitted,
                      profiling::HashProfiler* prof, profiling::DirHashTop* dirHash) {
-    std::vector<std::wstring> files;
+    // The entry map is immutable during capture. setHash updates a separate map.
+    std::vector<const FileEntry*> files;
+    files.reserve(index.size());
     for (const auto& kv : index.entries()) {
-        if (!kv.second.isDirectory) files.push_back(kv.second.relativePath);
+        if (!kv.second.isDirectory && kv.second.reparseKind == ReparseKind::None)
+            files.push_back(&kv.second);
     }
 
     const size_t total = files.size();
@@ -197,49 +200,20 @@ void HashSourceIndex(FileIndex& index, const std::wstring& root, ThreadPool& poo
                     slot.skipped = true;
                     return;
                 }
-                const std::wstring& rel = files[relIndex];
-                const std::wstring abs = pathutil::MakeAbsolute(root, rel);
-                uint64_t sz = 0;
-                uint64_t mt = 0;
-                if (!hashing::StatFile(abs, sz, mt)) {
-                    slot.skipped = true;
-                    return;
-                }
-                // Snapshot capture always reads fully: the full key (100/Edges)
-                // is shared with any run whose plan collapses to a full read.
-                if (cache && cache->Lookup(abs, sz, mt, slot.digest, 100,
-                                           PartialPattern::Edges)) {
-                    cacheHits.fetch_add(1, std::memory_order_relaxed);
-                    return;
-                }
-                profiling::FileTimings ft;
-                const bool pf = prof && prof->enabled();
-                // Collect FileTimings whenever the hash profiler OR the
-                // slowest-directories sink needs them.
-                const bool wantFt = pf || dirHash != nullptr;
-                if (pf) prof->FileBegin(session, profiling::Side::Source, abs, sz);
-                const bool ok =
-                    hashing::Sha256File(abs, slot.digest, wantFt ? &ft : nullptr, cancel) ==
-                    hashing::HashStatus::Ok;
-                if (pf) prof->FileEnd(session, profiling::Side::Source, abs, sz, ft, ok);
-                // Snapshot-capture hashing is always tree A. A cache hit
-                // returned above without reading, so only real work lands here.
-                if (dirHash) {
-                    dirHash->add(profiling::Side::Source, profiling::DirParent(abs),
-                                 profiling::QpcToSeconds(ft.totalTicks));
-                }
-                if (ok) {
-                    if (cache)
-                        cache->Store(abs, sz, mt, slot.digest, 100, PartialPattern::Edges);
-                } else {
-                    slot.skipped = true;
-                }
+                const FileEntry& entry = *files[relIndex];
+                const auto abs = pathutil::MakeAbsolute(root, entry.relativePath);
+                bool changed = false;
+                hashing::HashStatus status = hashing::HashStatus::ReadError;
+                hashing::HashOneSide(abs, entry.size, entry.lastWriteTime, changed, status,
+                                     slot.digest, true, cache, cacheHits, &session,
+                                     profiling::Side::Source, cancel, dirHash);
+                slot.skipped = changed || status != hashing::HashStatus::Ok;
             });
         }
         if (onBatchSubmitted) onBatchSubmitted();
         pool.waitAll();
         for (size_t i = 0; i < n; ++i) {
-            if (!slots[i].skipped) index.setHash(files[done + i], slots[i].digest);
+            if (!slots[i].skipped) index.setHash(files[done + i]->relativePath, slots[i].digest);
         }
         done += n;
         if (onProgress) onProgress(done, total);
@@ -321,7 +295,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
     report.verify.patternRandom = verifyWasRandom;
     report.verify.percentEffective = runLevel.percent;
 
-    // Optional persistent SHA-256 cache (path + size + last-write time).
+    // Optional persistent SHA-256 cache, validated against live file versions.
     std::unique_ptr<hashing::HashCache> cache;
     if (!options.hashCacheFile.empty()) {
         std::wstring cacheErr;
@@ -824,6 +798,24 @@ ScanReport ScanController::run(const ScanOptions& options) {
         input.currentB = &destIndex;
         input.rootA = resumeSourceRoot;
         input.rootB = options.destination;
+        input.cancel = options.cancel;
+        input.validateContent = [&](const session::JournalEntry& saved,
+                                    const FileEntry& a, const FileEntry& b) {
+            if (!saved.hasHashA || !saved.hasHashB) return false;
+            if (sourceFromIndex) {
+                // In offline mode the original A path must never be opened.
+                hashing::Digest digest{};
+                if (!sourceIndex.getHash(a.relativePath, digest) || digest != saved.hashA)
+                    return false;
+            } else if (!hashing::SameFileVersion(
+                           pathutil::MakeAbsolute(options.source, a.relativePath),
+                           a.size, a.lastWriteTime, saved.versionA)) {
+                return false;
+            }
+            return hashing::SameFileVersion(
+                pathutil::MakeAbsolute(options.destination, b.relativePath),
+                b.size, b.lastWriteTime, saved.versionB);
+        };
         session::ResumePlan plan(caseSensitive_);
         std::string planDetail;
         if (!session::PlanResume(input, plan, planDetail)) {

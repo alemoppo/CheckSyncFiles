@@ -70,6 +70,7 @@ void HashOneCandidateInto(const ContentCandidate& c, bool offlineSource, FileInd
         b.lastWriteTime = c.dstMtime;
         return {a, b};
     };
+    FileVersion versionA, versionB;
     const auto emit = [&](Status verdict, const FileEntry& a, const FileEntry& b, bool hasSrc,
                           bool hasDst, const hashing::Digest& sd, const hashing::Digest& dd,
                           int pct, PartialPattern pat) {
@@ -81,6 +82,8 @@ void HashOneCandidateInto(const ContentCandidate& c, bool offlineSource, FileInd
         row.entryA = a;
         row.entryB = b;
         row.verdict = verdict;
+        row.versionA = versionA;
+        row.versionB = versionB;
         row.hasHashA = hasSrc;
         row.hasHashB = hasDst;
         row.hashA = sd;
@@ -145,7 +148,7 @@ void HashOneCandidateInto(const ContentCandidate& c, bool offlineSource, FileInd
         hashing::HashOneSide(pathutil::MakeAbsolute(sourceRoot, c.relativePath), c.sizeSource,
                              c.srcMtime, changed, srcStatus, srcDigest, true, cache, cacheHits,
                              session, profiling::Side::Source, cancel, dirHash, &plan,
-                             eff.percent, eff.pattern);
+                             eff.percent, eff.pattern, rowSink ? &versionA : nullptr);
         hasSrc = (srcStatus == hashing::HashStatus::Ok);
         if (srcStatus == hashing::HashStatus::Cancelled ||
             (cancel && cancel->load(std::memory_order_relaxed))) {
@@ -162,7 +165,7 @@ void HashOneCandidateInto(const ContentCandidate& c, bool offlineSource, FileInd
     hashing::HashOneSide(pathutil::MakeAbsolute(destRoot, c.relativePath), c.sizeDest, c.dstMtime,
                          dstChanged, dstStatus, dstDigest, true, cache, cacheHits, session,
                          profiling::Side::Dest, cancel, dirHash, &plan,
-                         eff.percent, eff.pattern);
+                         eff.percent, eff.pattern, rowSink ? &versionB : nullptr);
     hasDst = (dstStatus == hashing::HashStatus::Ok);
     if (dstStatus == hashing::HashStatus::Cancelled ||
         (cancel && cancel->load(std::memory_order_relaxed))) {

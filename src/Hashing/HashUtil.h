@@ -22,8 +22,7 @@ using Digest = std::array<uint8_t, 32>;
 // file is actually read:
 //   - current stat != expected          -> `changed` (written while we waited)
 //   - file mutated between pre- and post-hash stats -> `changed`
-// A cache hit under the *current* (size, mtime) key is always sound: the cached
-// digest was computed for exactly the current file state.
+// Only reuse a digest when size, mtime, volume, file ID and change time match.
 //
 // Shared by the serial comparator and the concurrent comparer. Thread-safe:
 // safe to call concurrently from any number of pool workers.
@@ -49,7 +48,8 @@ void HashOneSide(const std::wstring& absPath, uint64_t expectedSize, uint64_t ex
                  // key always uses these effective values. Defaults = full read.
                  const partial::PartialReadPlan* plan = nullptr,
                  int effPercent = 100,
-                 PartialPattern effPattern = PartialPattern::Edges);
+                 PartialPattern effPattern = PartialPattern::Edges,
+                 FileVersion* observed = nullptr);
 
 } // namespace hashing
 } // namespace bv

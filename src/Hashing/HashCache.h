@@ -7,15 +7,13 @@
 #include <unordered_map>
 
 #include "Comparison/ScanMode.h"
+#include "Filesystem/FileVersion.h"
 
 namespace bv {
 namespace hashing {
 
-// Persistent SHA-256 cache keyed by (absolute path, size, last-write time):
-// when a file is unchanged the digest is reused and the file is not re-read.
-// This is a safety/performance knob only: it is enabled via an explicit flag
-// and never changes a verdict, it only shortens a re-verification of a tree
-// that has not changed.
+// Persistent SHA-256 cache. HashOneSide supplies a verified file version.
+// Synthetic keys without a version are disjoint from all production lookups.
 //
 // Threading contract: Lookup() and Store() may be called concurrently from any
 // number of hash worker threads (the map is mutex-protected). Save() must not
@@ -33,23 +31,26 @@ public:
     // requested. A digest read fully under any requested combination shares
     // one key, so cross-run lookups hit regardless of the originating level.
     bool Lookup(const std::wstring& absPath, uint64_t size, uint64_t mtime,
-                std::array<uint8_t, 32>& digest, int effPercent, PartialPattern effPattern) const;
+                std::array<uint8_t, 32>& digest, int effPercent, PartialPattern effPattern,
+                const FileVersion& version = {}) const;
     void Store(const std::wstring& absPath, uint64_t size, uint64_t mtime,
                const std::array<uint8_t, 32>& digest, int effPercent,
-               PartialPattern effPattern);
+               PartialPattern effPattern,
+                const FileVersion& version = {});
 
     // Writes the whole cache back. Returns false and fills `error` on I/O error.
     bool Save(std::wstring& error) const;
 
     size_t size() const;
 
-    // Combined key (path \x01 size \x01 mtime \x01 percent \x01 pattern). The
+    // Text key (path, size, mtime, percent, pattern) + fixed binary version. The
     // separator is a control character, which NTFS forbids inside file names,
     // so it cannot collide. The pattern is ALWAYS normalized to Edges when
     // the effective percent is 100 (here, not only at callers): a full read
     // must produce one key whatever pattern was requested alongside it.
     static std::string MakeKey(const std::wstring& absPath, uint64_t size, uint64_t mtime,
-                               int effPercent, PartialPattern effPattern);
+                               int effPercent, PartialPattern effPattern,
+                               const FileVersion& version = {});
 
 private:
     std::string filePath_; // UTF-8

@@ -11,6 +11,7 @@
 #include "Filesystem/PathUtil.h"
 #include "Session/SessionJson.h"
 #include "Session/SessionLogic.h"
+#include "Util/Crc32.h"
 
 namespace bv {
 namespace session {
@@ -36,30 +37,10 @@ std::wstring PrevPath(const std::wstring& base) { return base + kContextSuffix +
 // CRC32
 // ---------------------------------------------------------------------------
 
-namespace {
-uint32_t kCrcTable[256];
-bool kCrcTableReady = false;
-void EnsureCrcTable() {
-    if (kCrcTableReady) return;
-    for (uint32_t i = 0; i < 256; ++i) {
-        uint32_t c = i;
-        for (int k = 0; k < 8; ++k) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-        kCrcTable[i] = c;
-    }
-    kCrcTableReady = true;
-}
-} // namespace
-
-uint32_t Crc32Init() {
-    EnsureCrcTable();
-    return 0xFFFFFFFFu;
-}
+uint32_t Crc32Init() { return 0xFFFFFFFFu; }
 
 uint32_t Crc32Update(uint32_t crc, const void* data, size_t n) {
-    EnsureCrcTable();
-    const uint8_t* p = static_cast<const uint8_t*>(data);
-    for (size_t i = 0; i < n; ++i) crc = kCrcTable[(crc ^ p[i]) & 0xFF] ^ (crc >> 8);
-    return crc;
+    return crc32::Update(crc, data, n);
 }
 
 uint32_t Crc32Final(uint32_t crc) { return crc ^ 0xFFFFFFFFu; }
@@ -162,6 +143,8 @@ void EncodePayload(const JournalEntry& e, std::string& payload) {
     if (e.hasHashA) flags |= 0x01;
     if (e.hasHashB) flags |= 0x02;
     if (e.isDirectory) flags |= 0x04;
+    if (e.versionA.usable()) flags |= 0x08;
+    if (e.versionB.usable()) flags |= 0x10;
     payload.push_back(static_cast<char>(flags));
     payload.push_back(static_cast<char>(static_cast<uint8_t>(e.verifiedPattern)));
     PutU32(payload, static_cast<uint32_t>(static_cast<int32_t>(e.verifiedPercent)));
@@ -171,6 +154,13 @@ void EncodePayload(const JournalEntry& e, std::string& payload) {
     PutU64(payload, e.sizeB);
     PutU64(payload, e.mtimeB);
     if (e.hasHashB) payload.append(reinterpret_cast<const char*>(e.hashB.data()), 32);
+    const auto putVersion = [&](const FileVersion& v) {
+        PutU32(payload, v.volume);
+        PutU64(payload, v.fileId);
+        PutU64(payload, v.changeTime);
+    };
+    if (flags & 0x08) putVersion(e.versionA);
+    if (flags & 0x10) putVersion(e.versionB);
 }
 
 bool DecodePayload(const char* data, size_t n, JournalEntry& out) {
@@ -190,11 +180,16 @@ bool DecodePayload(const char* data, size_t n, JournalEntry& out) {
     out.hasHashA = (flags & 0x01) != 0;
     out.hasHashB = (flags & 0x02) != 0;
     out.isDirectory = (flags & 0x04) != 0;
-    if (flags & ~0x07) return false; // unknown flags: reject (forward-compat hook)
+    if (flags & ~0x1F) return false; // unknown flags: reject (forward-compat hook)
     if (!r.u64(out.sizeA) || !r.u64(out.mtimeA)) return false;
     if (out.hasHashA && !r.take(out.hashA.data(), 32)) return false;
     if (!r.u64(out.sizeB) || !r.u64(out.mtimeB)) return false;
     if (out.hasHashB && !r.take(out.hashB.data(), 32)) return false;
+    const auto readVersion = [&](FileVersion& v) {
+        return r.u32(v.volume) && r.u64(v.fileId) && r.u64(v.changeTime) && v.usable();
+    };
+    if ((flags & 0x08) && !readVersion(out.versionA)) return false;
+    if ((flags & 0x10) && !readVersion(out.versionB)) return false;
     if (r.left != 0) return false; // trailing bytes: reject
     if (!out.hasHashA) out.hashA.fill(0);
     if (!out.hasHashB) out.hashB.fill(0);

@@ -200,13 +200,39 @@ HashStatus Sha256File(const std::wstring& path, std::array<uint8_t, 32>& digest,
                    : Sha256FileImpl<false>(path, digest, nullptr, cancel);
 }
 
-bool StatHandle(HANDLE h, uint64_t& size, uint64_t& lastWriteTime) {
+bool StatHandle(HANDLE h, uint64_t& size, uint64_t& lastWriteTime, FileVersion* version) {
     BY_HANDLE_FILE_INFORMATION info{};
     if (!GetFileInformationByHandle(h, &info)) return false;
+    if (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
+        return false;
+    if (version) {
+        *version = {};
+        FILE_BASIC_INFO basic{};
+        if (GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof basic)) {
+            version->volume = info.dwVolumeSerialNumber;
+            version->fileId = (static_cast<uint64_t>(info.nFileIndexHigh) << 32) |
+                              info.nFileIndexLow;
+            version->changeTime = static_cast<uint64_t>(basic.ChangeTime.QuadPart);
+        }
+    }
     size = (static_cast<uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
     lastWriteTime = (static_cast<uint64_t>(info.ftLastWriteTime.dwHighDateTime) << 32) |
                     info.ftLastWriteTime.dwLowDateTime;
     return true;
+}
+
+bool SameFileVersion(const std::wstring& path, uint64_t size, uint64_t mtime,
+                     const FileVersion& expected) {
+    if (!expected.usable()) return false;
+    HANDLE h = CreateFileW(pathutil::AddLongPathPrefix(path).c_str(), GENERIC_READ,
+                           FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    FileVersion current;
+    uint64_t bytes = 0, time = 0;
+    const bool ok = StatHandle(h, bytes, time, &current);
+    CloseHandle(h);
+    return ok && size == bytes && mtime == time && current == expected;
 }
 
 bool Sha256Bytes(const void* data, size_t size, std::array<uint8_t, 32>& digest) {

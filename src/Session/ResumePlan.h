@@ -23,6 +23,7 @@
 // missing inside an errored subtree (absence unprovable there). No partial
 // resume in Phase 1.
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -61,6 +62,11 @@ struct ResumeInput {
     // FileIndex::BuildResult::errors); anything at-or-under them is stale.
     std::vector<std::wstring> errorDirsA;
     std::vector<std::wstring> errorDirsB;
+    // The controller verifies live identities or the current snapshot digest.
+    // Without a validator a Content verdict must be recomputed.
+    std::function<bool(const JournalEntry&, const FileEntry&, const FileEntry&)>
+        validateContent = {};
+    const std::atomic_bool* cancel = nullptr;
 };
 
 // Builds the plan. Returns false (with `detail`) when a resume cannot be

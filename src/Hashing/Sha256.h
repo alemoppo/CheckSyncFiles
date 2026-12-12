@@ -9,6 +9,7 @@
 #include <windows.h>
 
 #include "Hashing/PartialRead.h"
+#include "Filesystem/FileVersion.h"
 
 namespace bv {
 namespace profiling {
@@ -78,7 +79,12 @@ HashStatus Sha256FileFromHandle(HANDLE h, std::array<uint8_t, 32>& digest,
 // ALREADY-OPEN handle, reusing exactly the conversion StatFile() performs on
 // BY_HANDLE_FILE_INFORMATION. Returns false when GetFileInformationByHandle
 // fails (practically unreachable on a successfully-opened handle).
-bool StatHandle(HANDLE h, uint64_t& size, uint64_t& lastWriteTime);
+bool StatHandle(HANDLE h, uint64_t& size, uint64_t& lastWriteTime,
+                FileVersion* version = nullptr);
+
+// Reopen a live file for resume without reading its contents.
+bool SameFileVersion(const std::wstring& path, uint64_t size, uint64_t mtime,
+                     const FileVersion& expected);
 
 // T2 seam for the change-during-scan check: true when the (size, mtime)
 // captured AFTER hashing differs from the pair captured BEFORE (T1). Kept as a
