@@ -259,7 +259,8 @@ bool CopyFileStaged(const std::wstring& srcRoot, const std::wstring& srcAbs,
 }
 
 bool CreateDirAll(const std::wstring& root, const std::wstring& dirAbs,
-                  std::wstring& error) {
+                  std::wstring& error, uint32_t* winError) {
+    if (winError) *winError = 0;
     const std::wstring chainWhy = CheckParentChain(root, dirAbs);
     if (!chainWhy.empty()) {
         error = L"cartella non raggiungibile in sicurezza: " + chainWhy;
@@ -278,6 +279,7 @@ bool CreateDirAll(const std::wstring& root, const std::wstring& dirAbs,
         if (!CreateDirectoryW(Prefixed(cur).c_str(), nullptr)) {
             const DWORD code = GetLastError();
             if (code != ERROR_ALREADY_EXISTS) {
+                if (winError) *winError = code;
                 error = L"creazione cartella fallita (codice " + std::to_wstring(code) +
                         L"): " + cur;
                 return false;

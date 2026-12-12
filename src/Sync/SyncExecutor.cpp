@@ -50,21 +50,25 @@ SyncActionResult Skip(SyncOp op, const std::wstring& rel, const std::wstring& ms
 }
 
 bool EnsureParentDirs(const SyncPlan& plan, const std::wstring& dstAbs,
-                      std::wstring& error) {
+                      std::wstring& error, uint32_t* winError = nullptr) {
     const size_t slash = dstAbs.find_last_of(L'\\');
     if (slash == std::wstring::npos) {
         error = L"percorso senza cartella: " + dstAbs;
         return false;
     }
-    return CreateDirAll(plan.destRoot, dstAbs.substr(0, slash), error);
+    return CreateDirAll(plan.destRoot, dstAbs.substr(0, slash), error, winError);
 }
 
 SyncActionResult RunCopy(const SyncPlan& plan, const SyncAction& a,
                          const std::wstring& srcAbs, const std::wstring& dstAbs,
                          const std::atomic_bool* cancel) {
     std::wstring err;
-    if (!EnsureParentDirs(plan, dstAbs, err)) return Fail(a.op, a.relativePath, err);
     uint32_t winError = 0;
+    if (!EnsureParentDirs(plan, dstAbs, err, &winError)) {
+        SyncActionResult r = Fail(a.op, a.relativePath, err);
+        r.winError = winError;
+        return r;
+    }
     if (!CopyFileStaged(plan.sourceRoot, srcAbs, plan.destRoot, dstAbs, a, cancel, err,
                         &winError)) {
         SyncActionResult r = Fail(a.op, a.relativePath, err);
@@ -230,12 +234,19 @@ SyncReport ExecutePlan(const SyncPlan& plan, const std::atomic_bool* cancel,
             }
             case SyncOp::DirCreate: {
                 std::wstring err;
+                uint32_t winError = 0;
                 const bool clearOk = !a.destination.present ||
                     DeletePlannedLeaf(plan.destRoot, dstAbs, a.destination, err);
-                if (clearOk && CreateDirAll(plan.destRoot, dstAbs, err)) {
+                if (clearOk && CreateDirAll(plan.destRoot, dstAbs, err, &winError)) {
                     finishItem(Done(a.op, a.relativePath));
                 } else {
-                    finishItem(Fail(a.op, a.relativePath, err));
+                    SyncActionResult r = Fail(a.op, a.relativePath, err);
+                    r.winError = winError;
+                    finishItem(std::move(r));
+                    if (IsDiskFullCode(winError)) {
+                        abortRemaining(i + 1, true, true, L"interrotta: disco pieno");
+                        return report;
+                    }
                 }
                 break;
             }

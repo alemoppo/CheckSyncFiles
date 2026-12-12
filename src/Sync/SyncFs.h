@@ -28,7 +28,7 @@ bool CopyFileStaged(const std::wstring& srcRoot, const std::wstring& srcAbs,
 // reparse point in the way = error). Every created level is verified
 // link-free, so a junction can never divert the creation outside `root`.
 bool CreateDirAll(const std::wstring& root, const std::wstring& dirAbs,
-                  std::wstring& error);
+                  std::wstring& error, uint32_t* winError = nullptr);
 
 // Open the file/link itself and delete only the verified object.
 bool DeletePlannedLeaf(const std::wstring& root, const std::wstring& abs,

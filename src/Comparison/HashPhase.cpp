@@ -351,7 +351,10 @@ void RunHashPhase(const std::vector<ContentCandidate>& candidates, ThreadPool& p
 
     ResultSet s = sink.take();
     out.stats += s.stats;
-    for (FileResult& p : s.problems) out.problems.push_back(std::move(p));
+    for (FileResult& p : s.problems) {
+        if (!out.enumerationComplete) p.incompleteScan = true;
+        out.problems.push_back(std::move(p));
+    }
 }
 
 } // namespace bv

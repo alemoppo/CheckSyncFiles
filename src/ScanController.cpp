@@ -844,6 +844,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
                 SortResultProblems(report.results, caseSensitive_);
                 report.destinationOk = true;
             } else {
+                const auto reusableForGap = sessionReusedEntries;
                 ThreadPool hashPool(mode == ScanMode::Content ? resolveHashThreads() : 0);
                 if (mode == ScanMode::Content)
                     report.hashThreadsUsed = hashPool.threadCount();
@@ -957,8 +958,30 @@ ScanReport ScanController::run(const ScanOptions& options) {
                         report.results.problems.push_back(std::move(p));
                     report.results.stats += plan.reusedStats;
                 } else {
-                    report.usedSession = false;
+                    const auto underGap = [&](const std::wstring& path) {
+                        const auto folded = pathutil::FoldForCompare(path);
+                        for (const auto& gap : cr.gapDirs) {
+                            const auto g = pathutil::FoldForCompare(gap);
+                            if (folded == g || (folded.size() > g.size() &&
+                                folded.compare(0, g.size(), g) == 0 && folded[g.size()] == L'\\'))
+                                return true;
+                        }
+                        return false;
+                    };
+                    Stats retained;
                     report.sessionReused = 0;
+                    for (const auto& entry : reusableForGap) {
+                        if (underGap(entry.relativePath)) continue;
+                        FileEntry a, b;
+                        const bool hasA = sourceIndex.find(entry.relativePath, a);
+                        const bool hasB = destIndex.find(entry.relativePath, b);
+                        session::AccumulateJournalStats(retained, entry, hasA, a.isDirectory,
+                                                        a.size, hasB, b.isDirectory, b.size);
+                        ++report.sessionReused;
+                    }
+                    report.results.stats += retained;
+                    for (auto& p : plan.reusedProblems)
+                        if (!underGap(p.relativePath)) report.results.problems.push_back(std::move(p));
                     report.notes.push_back(L"resume non disponibile: cartelle non leggibili");
                     report.results.markIncomplete();
                 }
