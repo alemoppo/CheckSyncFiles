@@ -9,9 +9,9 @@ namespace bv {
 namespace sync {
 
 std::wstring ResolveWithinRoot(const std::wstring& root, const std::wstring& rel) {
-    if (rel.empty()) return {};
+    if (rel.empty() || rel.find(L'\0') != std::wstring::npos ||
+        rel.find(L':') != std::wstring::npos) return {};
     // Absolute or UNC-looking rel: reject outright.
-    if (rel.size() >= 2 && rel[1] == L':') return {};
     if (rel[0] == L'\\' || rel[0] == L'/') return {};
     const wchar_t last = rel[rel.size() - 1];
     if (last == L'\\' || last == L'/') return {}; // no trailing separator
@@ -44,9 +44,14 @@ std::wstring ResolveWithinRoot(const std::wstring& root, const std::wstring& rel
     return abs;
 }
 
-std::wstring CheckParentChain(const std::wstring& root, const std::wstring& abs) {
+std::wstring CheckParentChain(const std::wstring& root, const std::wstring& abs,
+                              bool allowFileParent) {
     const std::wstring nRoot = pathutil::NormalizeRoot(root);
     if (nRoot.empty()) return L"percorso fuori radice";
+    const DWORD rootAttrs = GetFileAttributesW(pathutil::AddLongPathPrefix(nRoot).c_str());
+    if (rootAttrs == INVALID_FILE_ATTRIBUTES || !(rootAttrs & FILE_ATTRIBUTE_DIRECTORY) ||
+        (rootAttrs & FILE_ATTRIBUTE_REPARSE_POINT))
+        return L"radice non accessibile o reparse point: " + nRoot;
     if (pathutil::FoldForCompare(abs) == pathutil::FoldForCompare(nRoot)) {
         return {}; // the root itself: no intermediate components to check
     }
@@ -72,6 +77,9 @@ std::wstring CheckParentChain(const std::wstring& root, const std::wstring& abs)
                 return L"componente intermedio illeggibile: " + cur;
             }
             if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                // A plain file can legitimately block the source counterpart
+                // of an Extra descendant in a file-over-directory replacement.
+                if (allowFileParent && !(attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return {};
                 return L"componente intermedio non cartella: " + cur;
             }
             if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {

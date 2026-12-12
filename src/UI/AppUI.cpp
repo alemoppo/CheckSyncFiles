@@ -1555,7 +1555,7 @@ void AppUI::OnRightClick(int mx, int my) {
     // Labels mirror the manual-operation matrix; unsupported links and error
     // rows offer nothing. Copy/replace labels always follow the SOURCE side
     // kind of that direction (a single reparseKind cannot describe both).
-    if (!resultsOffline_ && idleOps) {
+    if (!resultsOffline_ && idleOps && uiResults_.enumerationComplete) {
         const auto kindFor = [&](bool toA) {
             return toA ? p.reparseKind : p.srcReparseKind;
         };
@@ -1736,6 +1736,10 @@ void AppUI::PollSingleVerify() {
 }
 
 void AppUI::RequestSyncAction(const CtxMenuItem& item) {
+    if (!uiResults_.enumerationComplete) {
+        localNote_ = L"Scansione incompleta: ripetere il confronto.";
+        return;
+    }
     const FileResult* found = nullptr;
     for (const FileResult& r : uiResults_.problems) {
         if (r.relativePath == item.relPath) {
@@ -1757,15 +1761,14 @@ void AppUI::RequestSyncAction(const CtxMenuItem& item) {
         dirty_.store(true);
         return;
     }
-    // Recursive directory deletes always confirm (the blast radius is a
-    // whole subtree, unlike a single file).
+    // Single-row deletes can only remove an empty directory.
     if (item.syncOp == bv::sync::ManualOp::DeleteAtDst &&
         plan.actions[0].op == bv::sync::SyncOp::DirDelete) {
         std::wstring rel = item.relPath;
         if (rel.size() > 60) rel = L"..." + rel.substr(rel.size() - 57);
         const std::wstring q =
-            L"Eliminare ricorsivamente la cartella in B:\n" + rel +
-            L"\n\nIl contenuto viene eliminato senza backup. Procedere?";
+            L"Eliminare la cartella in B:\n" + rel +
+            L"\n\nLa cartella verrà eliminata solo se vuota. Procedere?";
         if (MessageBoxW(nullptr, q.c_str(), L"Elimina cartella",
                         MB_OKCANCEL | MB_ICONWARNING) != IDOK) {
             dirty_.store(true);

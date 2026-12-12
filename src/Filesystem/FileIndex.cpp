@@ -12,6 +12,7 @@ FileIndex::BuildResult FileIndex::build(const std::wstring& root, IFileEnumerato
                                         const IFileEnumerator::ProgressCallback& onProgress,
                                         const std::atomic_bool* cancel) {
     BuildResult result;
+    complete_ = false;
     map_.clear();
     hashes_.clear();
     stats_ = {};
@@ -30,7 +31,8 @@ FileIndex::BuildResult FileIndex::build(const std::wstring& root, IFileEnumerato
         onProgress,
         cancel);
 
-    result.ok = ok;
+    result.ok = ok && result.errors.empty() && !(cancel && cancel->load());
+    complete_ = result.ok;
     result.stats = stats_;
     return result;
 }

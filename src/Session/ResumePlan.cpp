@@ -89,6 +89,10 @@ FileResult ReusedFileResult(const JournalEntry& e, const std::wstring& rootA,
     FileResult r;
     r.relativePath = e.relativePath;
     r.isDirectory = e.isDirectory;
+    r.srcIsDirectory = e.isDirectory && e.verdict != Status::Extra;
+    r.dstIsDirectory = e.isDirectory && e.verdict != Status::Missing;
+    r.mtimeSource = e.mtimeA;
+    r.mtimeDest = e.mtimeB;
     switch (e.verdict) {
         case Status::Missing:
             r.status = Status::Missing;
@@ -231,7 +235,11 @@ bool PlanResume(const ResumeInput& in, ResumePlan& out, std::string& detail) {
         // filesystems, while real child changes have their own rows that go
         // stale independently.
         bool stale = false;
-        if ((expectA && curA.isDirectory != e.isDirectory) ||
+        // The journal does not store reparse tags or targets. Reclassify
+        // live links instead of handing the planner a plain file/dir row.
+        if ((expectA && curA.reparseKind != ReparseKind::None) ||
+            (expectB && curB.reparseKind != ReparseKind::None) ||
+            (expectA && curA.isDirectory != e.isDirectory) ||
             (expectB && curB.isDirectory != e.isDirectory)) {
             stale = true;
         } else if (e.isDirectory) {

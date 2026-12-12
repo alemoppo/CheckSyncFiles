@@ -49,58 +49,6 @@ SyncActionResult Skip(SyncOp op, const std::wstring& rel, const std::wstring& ms
     return r;
 }
 
-// Adapts a file write to the LIVE destination: links are unlinked first, an
-// empty dir is removed, anything else unexpected fails the action (never
-// force-delete live content the plan did not describe).
-bool PrepareFileDest(const std::wstring& dstAbs, std::wstring& error) {
-    // Every failure path sets a precise code: the caller tells disk-full and
-    // cancel apart only by GetLastError, so stale codes must never leak.
-    switch (StatLiveKind(dstAbs)) {
-        case LiveKind::Absent:
-            error.clear();
-            SetLastError(ERROR_SUCCESS);
-            return true;
-        case LiveKind::File:
-            // A read-only destination cannot be overwritten: clear the flag
-            // (the copy restores the source attributes afterwards).
-            SetFileAttributesW(pathutil::AddLongPathPrefix(dstAbs).c_str(),
-                               FILE_ATTRIBUTE_NORMAL);
-            error.clear();
-            SetLastError(ERROR_SUCCESS);
-            return true;
-        case LiveKind::LinkFile:
-        case LiveKind::LinkDir: {
-            const bool isDir = StatLiveKind(dstAbs) == LiveKind::LinkDir;
-            const bool ok = DeleteLink(dstAbs, isDir, error);
-            if (!ok && GetLastError() == ERROR_SUCCESS) SetLastError(ERROR_ACCESS_DENIED);
-            return ok;
-        }
-        case LiveKind::Dir: {
-            // Only an EMPTY dir may give way to a file (the planner clears
-            // known non-empty dirs first); a non-empty one fails loudly
-            // instead of being wiped.
-            if (RemoveDirectoryW(pathutil::AddLongPathPrefix(dstAbs).c_str())) {
-                error.clear();
-                SetLastError(ERROR_SUCCESS);
-                return true;
-            }
-            const DWORD code = GetLastError();
-            error = L"la destinazione e una cartella non vuota: " + dstAbs;
-            SetLastError(code);
-            return false;
-        }
-        case LiveKind::UnsupportedReparse:
-            error = L"destinazione e un reparse point non supportato (preservato): " +
-                    dstAbs;
-            SetLastError(ERROR_ACCESS_DENIED);
-            return false;
-        default:
-            error = L"destinazione illeggibile: " + dstAbs;
-            SetLastError(ERROR_ACCESS_DENIED);
-            return false;
-    }
-}
-
 bool EnsureParentDirs(const SyncPlan& plan, const std::wstring& dstAbs,
                       std::wstring& error) {
     const size_t slash = dstAbs.find_last_of(L'\\');
@@ -116,8 +64,7 @@ SyncActionResult RunCopy(const SyncPlan& plan, const SyncAction& a,
                          const std::atomic_bool* cancel) {
     std::wstring err;
     if (!EnsureParentDirs(plan, dstAbs, err)) return Fail(a.op, a.relativePath, err);
-    if (!PrepareFileDest(dstAbs, err)) return Fail(a.op, a.relativePath, err);
-    if (!CopyFileDirect(plan.sourceRoot, srcAbs, plan.destRoot, dstAbs, cancel, err)) {
+    if (!CopyFileStaged(plan.sourceRoot, srcAbs, plan.destRoot, dstAbs, a, cancel, err)) {
         const DWORD code = GetLastError();
         if (IsCancelCode(code, cancel)) {
             SyncActionResult r = Fail(a.op, a.relativePath, err);
@@ -131,15 +78,14 @@ SyncActionResult RunCopy(const SyncPlan& plan, const SyncAction& a,
 
 SyncActionResult RunLink(const SyncPlan& plan, const SyncAction& a,
                          const std::wstring& srcAbs, const std::wstring& dstAbs,
-                         bool replace) {
-    // Fresh live target (post-scan changes converge to the live tree).
-    ReparseKind liveKind = ReparseKind::None;
-    std::wstring target = ReadLinkTarget(srcAbs, &liveKind);
-    if (target.empty()) {
+                         const std::atomic_bool* cancel) {
+    // ReadLinkTarget alone cannot distinguish file and directory symlinks.
+    std::wstring target = ReadLinkTarget(srcAbs);
+    if (target.empty() || !MatchesEntry(srcAbs, a.source)) {
         return Fail(a.op, a.relativePath, L"target del link sorgente illeggibile: " + srcAbs);
     }
     // Junctions need absolute targets; a relative one cannot be materialized.
-    if (a.linkKind == ReparseKind::Junction && !(target.size() >= 2 && target[1] == L':')) {
+    if (a.source.kind == ReparseKind::Junction && !(target.size() >= 2 && target[1] == L':')) {
         return Fail(a.op, a.relativePath,
                     L"junction con target relativo non creabile: " + srcAbs);
     }
@@ -155,29 +101,14 @@ SyncActionResult RunLink(const SyncPlan& plan, const SyncAction& a,
     // the destination stays absent with a clear error: re-running the sync
     // recreates it (the row becomes Missing). No temp-link dance: Windows
     // offers no reliable atomic link swap across symlink/junction/dir kinds.
-    if (replace || StatLiveKind(dstAbs) != LiveKind::Absent) {
-        const LiveKind dk = StatLiveKind(dstAbs);
-        if (dk == LiveKind::LinkFile || dk == LiveKind::LinkDir) {
-            if (!DeleteLink(dstAbs, dk == LiveKind::LinkDir, err))
-                return Fail(a.op, a.relativePath, err);
-        } else if (dk == LiveKind::File) {
-            if (!DeleteFileOne(plan.destRoot, dstAbs, err))
-                return Fail(a.op, a.relativePath, err);
-        } else if (dk == LiveKind::Dir) {
-            if (!RemoveDirectoryW(pathutil::AddLongPathPrefix(dstAbs).c_str())) {
-                return Fail(a.op, a.relativePath,
-                            L"la destinazione e una cartella non vuota: " + dstAbs);
-            }
-        } else {
-            return Fail(a.op, a.relativePath,
-                        L"destinazione non supportata (preservata): " + dstAbs);
-        }
-    }
+    if (!MatchesEntry(dstAbs, a.destination) || WasCancelled(cancel))
+        return Fail(a.op, a.relativePath, L"destinazione cambiata o operazione annullata");
+    if (a.destination.present && !DeletePlannedLeaf(plan.destRoot, dstAbs, a.destination, err))
+        return Fail(a.op, a.relativePath, err);
     target = RebaseLinkTargetForWrite(target, plan.sourceRoot, plan.destRoot);
-    if (!CreateLink(dstAbs, target, a.linkKind, err)) {
+    if (!CreateLink(dstAbs, target, a.source.kind, err)) {
         return Fail(a.op, a.relativePath,
-                    L"link rimosso ma ricreazione fallita (rieseguire la "
-                    L"sincronizzazione): " +
+                    L"creazione link fallita (ripetere il confronto): " +
                         err);
     }
     return Done(a.op, a.relativePath);
@@ -242,18 +173,42 @@ SyncReport ExecutePlan(const SyncPlan& plan, const std::atomic_bool* cancel,
         progress(a.relativePath);
         const std::wstring srcAbs = ResolveWithinRoot(plan.sourceRoot, a.relativePath);
         const std::wstring dstAbs = ResolveWithinRoot(plan.destRoot, a.relativePath);
-        if ((a.op != SyncOp::FileDelete && a.op != SyncOp::DirDelete &&
-             a.op != SyncOp::LinkDelete && srcAbs.empty()) ||
-            dstAbs.empty()) {
+        if (srcAbs.empty() || dstAbs.empty()) {
             finishItem(Fail(a.op, a.relativePath, L"percorso fuori radice"));
             continue;
+        }
+        const auto srcWhy = CheckParentChain(plan.sourceRoot, srcAbs, !a.source.present);
+        const auto dstWhy = CheckParentChain(plan.destRoot, dstAbs);
+        if (!srcWhy.empty() || !dstWhy.empty()) {
+            finishItem(Fail(a.op, a.relativePath, srcWhy.empty() ? dstWhy : srcWhy));
+            continue;
+        }
+        // Identical directories have no row. An implicit ancestor cleanup
+        // must never remove such a directory, even when it is now empty.
+        if (a.op == SyncOp::DirDelete && !a.source.present &&
+            StatLiveKind(srcAbs) == LiveKind::Dir) {
+            finishItem(Skip(a.op, a.relativePath, L"cartella presente nella sorgente"));
+            continue;
+        }
+        if (!MatchesEntry(srcAbs, a.source) || !MatchesEntry(dstAbs, a.destination)) {
+            finishItem(Fail(a.op, a.relativePath,
+                            L"percorso modificato o illeggibile, ripetere il confronto"));
+            continue;
+        }
+        if (WasCancelled(cancel)) {
+            abortRemaining(i, true, false, L"interrotta dall'utente");
+            return report;
         }
         switch (a.op) {
             case SyncOp::FileCopy:
             case SyncOp::FileReplace: {
                 SyncActionResult r = RunCopy(plan, a, srcAbs, dstAbs, cancel);
                 const DWORD code = GetLastError();
-                if (!r.ok && !r.cancelled && IsDiskFullCode(code)) {
+                if (r.cancelled) {
+                    abortRemaining(i, true, false, L"interrotta dall'utente");
+                    return report;
+                }
+                if (!r.ok && IsDiskFullCode(code)) {
                     finishItem(std::move(r));
                     abortRemaining(i + 1, /*cancelled=*/true, /*diskFull=*/true,
                                    L"interrotta: disco pieno");
@@ -262,39 +217,20 @@ SyncReport ExecutePlan(const SyncPlan& plan, const std::atomic_bool* cancel,
                 finishItem(std::move(r));
                 break;
             }
+            case SyncOp::LinkDelete:
             case SyncOp::FileDelete: {
                 std::wstring err;
-                if (DeleteFileOne(plan.destRoot, dstAbs, err)) {
-                    finishItem(Done(a.op, a.relativePath, err)); // err holds no-op notes
+                if (DeletePlannedLeaf(plan.destRoot, dstAbs, a.destination, err)) {
+                    finishItem(Done(a.op, a.relativePath));
                 } else {
                     finishItem(Fail(a.op, a.relativePath, err));
                 }
                 break;
             }
             case SyncOp::DirCreate: {
-                // Adapts to a conflicting live destination: a file or a
-                // supported link gives way (the plan row describes this
-                // path); anything else fails loudly.
                 std::wstring err;
-                bool clearOk = true;
-                switch (StatLiveKind(dstAbs)) {
-                    case LiveKind::Absent:
-                    case LiveKind::Dir:
-                        break;
-                    case LiveKind::File:
-                        clearOk = DeleteFileOne(plan.destRoot, dstAbs, err);
-                        break;
-                    case LiveKind::LinkFile:
-                    case LiveKind::LinkDir: {
-                        const LiveKind dk = StatLiveKind(dstAbs);
-                        clearOk = DeleteLink(dstAbs, dk == LiveKind::LinkDir, err);
-                        break;
-                    }
-                    default:
-                        clearOk = false;
-                        err = L"destinazione non supportata (preservata): " + dstAbs;
-                        break;
-                }
+                const bool clearOk = !a.destination.present ||
+                    DeletePlannedLeaf(plan.destRoot, dstAbs, a.destination, err);
                 if (clearOk && CreateDirAll(plan.destRoot, dstAbs, err)) {
                     finishItem(Done(a.op, a.relativePath));
                 } else {
@@ -303,8 +239,7 @@ SyncReport ExecutePlan(const SyncPlan& plan, const std::atomic_bool* cancel,
                 break;
             }
             case SyncOp::DirDelete: {
-                DeleteDirOutcome o = DeleteDirGuarded(plan.destRoot, dstAbs,
-                                                       plan.extraFoldedRels, cancel);
+                DeleteDirOutcome o = DeleteDirGuarded(plan.destRoot, dstAbs, cancel);
                 if (o.cancelled) {
                     SyncActionResult r = Fail(a.op, a.relativePath, o.message);
                     r.cancelled = true;
@@ -325,35 +260,8 @@ SyncReport ExecutePlan(const SyncPlan& plan, const std::atomic_bool* cancel,
             case SyncOp::LinkCreate:
             case SyncOp::LinkReplace: {
                 SyncActionResult r =
-                    RunLink(plan, a, srcAbs, dstAbs, a.op == SyncOp::LinkReplace);
+                    RunLink(plan, a, srcAbs, dstAbs, cancel);
                 finishItem(std::move(r));
-                break;
-            }
-            case SyncOp::LinkDelete: {
-                std::wstring err;
-                if (const std::wstring chainWhy = CheckParentChain(plan.destRoot, dstAbs);
-                    !chainWhy.empty()) {
-                    finishItem(Fail(a.op, a.relativePath,
-                                    L"link non raggiungibile in sicurezza: " + chainWhy));
-                    break;
-                }
-                const LiveKind dk = StatLiveKind(dstAbs);
-                if (dk == LiveKind::Absent) {
-                    finishItem(Done(a.op, a.relativePath, L"gia assente"));
-                } else if (dk == LiveKind::LinkFile || dk == LiveKind::LinkDir) {
-                    if (DeleteLink(dstAbs, dk == LiveKind::LinkDir, err)) {
-                        finishItem(Done(a.op, a.relativePath));
-                    } else {
-                        finishItem(Fail(a.op, a.relativePath, err));
-                    }
-                } else if (dk == LiveKind::UnsupportedReparse) {
-                    finishItem(Fail(a.op, a.relativePath,
-                                    L"reparse point non supportato (preservato): " +
-                                        dstAbs));
-                } else {
-                    finishItem(Fail(a.op, a.relativePath,
-                                    L"non e piu un link, preservato: " + dstAbs));
-                }
                 break;
             }
         }

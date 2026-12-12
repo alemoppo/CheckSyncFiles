@@ -171,6 +171,7 @@ ConcurrentComparer::Result ConcurrentComparer::runImpl(
     }
 
     r.results = sink.take();
+    if (!clean) r.results.markIncomplete();
     r.results.stats += post.stats;
     for (FileResult& p : post.problems) r.results.problems.push_back(std::move(p));
     sortProblems(r.results);
@@ -409,7 +410,7 @@ ConcurrentComparer::EnumAttempt ConcurrentComparer::runOneStep(
     // and must be reported Cancelled, never as a clean Success.
     if (cancel_ && cancel_->load(std::memory_order_relaxed)) {
         out.result = EnumAttemptResult::Cancelled;
-    } else if (ok) {
+    } else if (ok && stagedErrors.empty()) {
         out.result = EnumAttemptResult::Finished;
     } else {
         out.result = emitted ? EnumAttemptResult::FailedWithEntries
@@ -433,6 +434,10 @@ void ConcurrentComparer::noteAbandonedErrors(const std::vector<ScanError>& error
 
 ConcurrentComparer::WorkerStatus ConcurrentComparer::runIndexWorker(
     MatchTable& table, ConcurrentSink& sink, std::vector<ContentCandidate>& candidates) {
+    if (!fromIndex_->complete()) {
+        table.setSideDone(0);
+        return WorkerStatus::Failed;
+    }
     const bool canceled = cancel_ && cancel_->load(std::memory_order_relaxed);
     if (!canceled) {
         for (const auto& kv : fromIndex_->entries()) {
@@ -499,6 +504,7 @@ void ConcurrentComparer::finalizeMissingExtra(MatchTable& table, ResultSet& out)
             r.fullPath = pathutil::MakeAbsolute(sourceRoot_, e.relativePath);
             r.relativePath = e.relativePath;
             r.sizeSource = e.size;
+            r.mtimeSource = e.lastWriteTime;
             r.isDirectory = false;
             r.reparseKind = e.reparseKind;
             r.srcIsDirectory = e.isDirectory;
@@ -518,6 +524,7 @@ void ConcurrentComparer::finalizeMissingExtra(MatchTable& table, ResultSet& out)
         r.relativePath = e.relativePath;
         r.isDirectory = true;
         r.reparseKind = e.reparseKind;
+        r.mtimeSource = e.lastWriteTime;
         r.srcIsDirectory = true;
         r.srcReparseKind = e.reparseKind; // destination absent
         out.problems.push_back(std::move(r));
@@ -548,6 +555,7 @@ void ConcurrentComparer::finalizeMissingExtra(MatchTable& table, ResultSet& out)
         r.fullPath = pathutil::MakeAbsolute(destRoot_, e.relativePath);
         r.relativePath = e.relativePath;
         r.sizeDest = e.size;
+        r.mtimeDest = e.lastWriteTime;
         r.isDirectory = e.isDirectory;
         r.reparseKind = e.reparseKind;
         r.dstIsDirectory = e.isDirectory; // source absent

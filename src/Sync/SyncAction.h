@@ -1,6 +1,8 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -10,27 +12,40 @@ namespace bv {
 namespace sync {
 
 // One executable filesystem step. `sourceRoot`/`destRoot` live on the plan
-// (global A->B or swapped for manual B->A); the action only carries the
-// relative path, so plans stay comparable, sortable and testable.
+// (global A->B or swapped for manual B->A). Paths are root-relative.
 // NOTE: File/Delete/Copy/Replace prefixes (not bare CopyFile/DeleteFile):
 // windows.h function-like macros rewrite those tokens even after "::".
 enum class SyncOp {
-    FileCopy,    // new file src -> dst (dest must not exist; races adapt)
-    FileReplace, // file src -> dst, direct in-place overwrite (no temp file)
-    FileDelete,  // delete a file at dst (absent = success, no-op)
-    DirCreate,   // create an empty dir at dst (exists = success, no-op)
-    DirDelete,   // recursive delete of a dir at dst (guarded, see below)
+    FileCopy,    // new file src -> dst (dest must not exist)
+    FileReplace, // file src -> dst, staged in the destination directory
+    FileDelete,  // delete the verified file at dst
+    DirCreate,   // create a directory at dst
+    DirDelete,   // only remove an empty directory
     LinkCreate,  // create a link at dst from the live src target (rebased)
     LinkReplace, // LinkDelete + LinkCreate at dst
     LinkDelete,  // delete a link at dst itself, never its target
 };
 
+// Preconditions captured at comparison time, never sampled at confirmation.
+struct SyncEntry {
+    bool present = false;
+    bool isDir = false;
+    ReparseKind kind = ReparseKind::None;
+    uint64_t bytes = 0;
+    uint64_t mtime = 0;
+    using Digest = std::array<uint8_t, 32>;
+    std::shared_ptr<const Digest> digest; // only for full content mismatches
+
+    SyncEntry() = default; // expected absent
+    SyncEntry(bool dir, ReparseKind tag, uint64_t size, uint64_t time)
+        : present(true), isDir(dir), kind(tag), bytes(size), mtime(time) {}
+};
+
 struct SyncAction {
     SyncOp op = SyncOp::FileCopy;
     std::wstring relativePath;
-    bool isDirectory = false;
-    ReparseKind linkKind = ReparseKind::None; // for link ops
-    uint64_t bytes = 0;                       // estimated inbound bytes (copies)
+    SyncEntry source;
+    SyncEntry destination;
 };
 
 // Short Italian label for summary/confirm/progress UI ("Copia file: a\b").

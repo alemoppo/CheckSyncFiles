@@ -33,11 +33,11 @@ void Tally(SyncPlan& plan, const SyncAction& a) {
     switch (a.op) {
         case SyncOp::FileCopy:
             ++plan.summary.copyFiles;
-            plan.summary.bytesToCopy += a.bytes;
+            plan.summary.bytesToCopy += a.source.bytes;
             break;
         case SyncOp::FileReplace:
             ++plan.summary.replaceFiles;
-            plan.summary.bytesToCopy += a.bytes;
+            plan.summary.bytesToCopy += a.source.bytes;
             break;
         case SyncOp::FileDelete: ++plan.summary.deleteFiles; break;
         case SyncOp::DirCreate: ++plan.summary.createDirs; break;
@@ -58,28 +58,25 @@ void PushSkipRel(SyncPlan& plan, const std::wstring& rel, const std::string& rea
     plan.skipped.push_back(pathutil::ToUtf8(rel) + ": " + reason);
 }
 
-// One side of a replacement, with explicit type (never inferred from the
-// other side): the source side drives copy/replace selection, the
-// destination side drives the clearing deletes.
-struct OneSide {
-    bool isDir = false;
-    ReparseKind kind = ReparseKind::None;
-    uint64_t bytes = 0; // source side only: estimated inbound bytes
-};
+SyncEntry ExpectedSide(const FileResult& row, bool sideA) {
+    SyncEntry entry = sideA
+        ? SyncEntry(row.srcIsDirectory, row.srcReparseKind, row.sizeSource, row.mtimeSource)
+        : SyncEntry(row.dstIsDirectory, row.reparseKind, row.sizeDest, row.mtimeDest);
+    if (row.status == Status::ContentMismatch && entry.kind == ReparseKind::None &&
+        (sideA ? row.hasHashSource : row.hasHashDest)) {
+        entry.digest = std::make_shared<SyncEntry::Digest>(sideA ? row.hashSource : row.hashDest);
+    }
+    return entry;
+}
 
-SyncAction MakeAction(SyncOp op, const std::wstring& rel, const OneSide& src) {
-    SyncAction a;
-    a.op = op;
-    a.relativePath = rel;
-    a.isDirectory = src.isDir;
-    a.linkKind = src.kind;
-    a.bytes = src.bytes;
-    return a;
+SyncAction MakeAction(SyncOp op, const std::wstring& rel, const SyncEntry& src,
+                      const SyncEntry& dst = {}) {
+    return {op, rel, src, dst};
 }
 
 // Missing-like: the source side exists, the destination side is absent.
 void AppendMissingLike(SyncPlan& plan, Groups& g, const std::wstring& rel,
-                       const OneSide& src, bool allowDir) {
+                       const SyncEntry& src, bool allowDir) {
     if (!IsSupportedLink(src.kind) && src.kind != ReparseKind::None) {
         PushSkipRel(plan, rel, "sorgente link non supportato");
         return;
@@ -106,25 +103,24 @@ void AppendMissingLike(SyncPlan& plan, Groups& g, const std::wstring& rel,
 
 // Extra-like: the destination side exists, the source side is absent.
 void AppendExtraLike(SyncPlan& plan, Groups& g, const std::wstring& rel,
-                     const OneSide& dst, std::vector<std::wstring>& dirAncestors,
+                     const SyncEntry& dst, std::vector<std::wstring>& dirAncestors,
                      bool scheduleAncestors) {
     if (!IsSupportedLink(dst.kind) && dst.kind != ReparseKind::None) {
         PushSkipRel(plan, rel, "destinazione link non supportato");
         return;
     }
-    plan.extraFoldedRels.push_back(pathutil::FoldForCompare(rel));
     const bool dstLink = dst.kind != ReparseKind::None;
     SyncAction a;
     if (dstLink) {
-        a = MakeAction(SyncOp::LinkDelete, rel, dst);
+        a = MakeAction(SyncOp::LinkDelete, rel, {}, dst);
         Tally(plan, a);
         g.deletes.push_back(std::move(a));
     } else if (dst.isDir) {
-        a = MakeAction(SyncOp::DirDelete, rel, dst);
+        a = MakeAction(SyncOp::DirDelete, rel, {}, dst);
         Tally(plan, a);
         g.deleteDirs.push_back(std::move(a));
     } else {
-        a = MakeAction(SyncOp::FileDelete, rel, dst);
+        a = MakeAction(SyncOp::FileDelete, rel, {}, dst);
         Tally(plan, a);
         g.deletes.push_back(std::move(a));
     }
@@ -143,7 +139,7 @@ void AppendExtraLike(SyncPlan& plan, Groups& g, const std::wstring& rel,
 // the delete groups so they run before the write. Returns false (skip
 // pushed) when either side is unplannable.
 bool AppendMismatchReplace(SyncPlan& plan, Groups& g, const std::wstring& rel,
-                           const OneSide& src, const OneSide& dst) {
+                           const SyncEntry& src, const SyncEntry& dst) {
     if (!IsSupportedLink(src.kind) && src.kind != ReparseKind::None) {
         PushSkipRel(plan, rel, "sorgente link non supportato");
         return false;
@@ -158,22 +154,19 @@ bool AppendMismatchReplace(SyncPlan& plan, Groups& g, const std::wstring& rel,
         // A conflicting real directory must be cleared first (the executor
         // only gives way to links for empty dirs).
         if (!dstLink && dst.isDir) {
-            SyncAction d = MakeAction(SyncOp::DirDelete, rel, dst);
+            SyncAction d = MakeAction(SyncOp::DirDelete, rel, src, dst);
             Tally(plan, d);
             g.deleteDirs.push_back(std::move(d));
         }
-        SyncAction a = MakeAction(SyncOp::LinkReplace, rel, src);
+        SyncAction a = MakeAction(SyncOp::LinkReplace, rel, src,
+                                  !dstLink && dst.isDir ? SyncEntry{} : dst);
         Tally(plan, a);
         g.linkWrites.push_back(std::move(a));
         return true;
     }
     if (src.isDir) {
-        // Destination must become a directory. No clearing delete is needed:
-        // the executor adapts DirCreate to a conflicting live file/link
-        // (deleted inline), while a conflicting dir is kept for row
-        // convergence. A separate delete would race the adaptation (deleting
-        // a directory as a file errors out).
-        SyncAction a = MakeAction(SyncOp::DirCreate, rel, src);
+        // DirCreate can clear only the specific file/link observed at scan time.
+        SyncAction a = MakeAction(SyncOp::DirCreate, rel, src, dst);
         Tally(plan, a);
         g.createDirs.push_back(std::move(a));
         return true;
@@ -181,12 +174,13 @@ bool AppendMismatchReplace(SyncPlan& plan, Groups& g, const std::wstring& rel,
     // Source plain file.
     if (!dstLink && dst.isDir) {
         // Possibly non-empty: guarded delete first, then the copy.
-        SyncAction d = MakeAction(SyncOp::DirDelete, rel, dst);
+        SyncAction d = MakeAction(SyncOp::DirDelete, rel, src, dst);
         Tally(plan, d);
         g.deleteDirs.push_back(std::move(d));
     }
     // A conflicting destination link is unlinked inline by the executor.
-    SyncAction a = MakeAction(SyncOp::FileReplace, rel, src);
+    SyncAction a = MakeAction(SyncOp::FileReplace, rel, src,
+                              !dstLink && dst.isDir ? SyncEntry{} : dst);
     Tally(plan, a);
     g.fileWrites.push_back(std::move(a));
     return true;
@@ -216,8 +210,7 @@ void FinishPlan(SyncPlan& plan, Groups& g, std::vector<std::wstring>& dirAncesto
 
     // Ancestor dirs of extra rows: guarded DirDelete, deepest first,
     // deduplicated, minus source-claimed paths. Ancestors join the deletable
-    // set (sibling deletes may have emptied them; the recursion still
-    // verifies every entry, so shared content keeps aborting safely).
+    // set only after child actions. Nonempty directories always survive.
     std::sort(dirAncestors.begin(), dirAncestors.end());
     dirAncestors.erase(std::unique(dirAncestors.begin(), dirAncestors.end()),
                        dirAncestors.end());
@@ -239,10 +232,9 @@ void FinishPlan(SyncPlan& plan, Groups& g, std::vector<std::wstring>& dirAncesto
         SyncAction a;
         a.op = SyncOp::DirDelete;
         a.relativePath = dir;
-        a.isDirectory = true;
+        a.destination = SyncEntry(true, ReparseKind::None, 0, 0);
         g.deleteDirs.push_back(a);
         Tally(plan, a);
-        plan.extraFoldedRels.push_back(pathutil::FoldForCompare(dir));
     }
 
     std::sort(g.createDirs.begin(), g.createDirs.end(),
@@ -271,6 +263,10 @@ SyncPlan BuildSyncPlan(const ResultSet& results, const std::wstring& sourceRoot,
     plan.sourceRoot = sourceRoot;
     plan.destRoot = destRoot;
     plan.sourceIsA = sourceIsA;
+    if (!results.enumerationComplete) {
+        plan.skipped.push_back("scansione incompleta: ripetere il confronto");
+        return plan;
+    }
     Groups g;
     std::vector<std::wstring> dirAncestors;
     std::vector<std::wstring> claimedRels; // folded, sorted by FinishPlan
@@ -286,12 +282,12 @@ SyncPlan BuildSyncPlan(const ResultSet& results, const std::wstring& sourceRoot,
         }
         switch (r.status) {
             case Status::Missing: {
-                const OneSide src{r.srcIsDirectory, r.srcReparseKind, r.sizeSource};
+                const SyncEntry src = ExpectedSide(r, true);
                 AppendMissingLike(plan, g, r.relativePath, src, /*allowDir=*/true);
                 break;
             }
             case Status::Extra: {
-                const OneSide dst{r.dstIsDirectory, r.reparseKind, 0};
+                const SyncEntry dst = ExpectedSide(r, false);
                 AppendExtraLike(plan, g, r.relativePath, dst, dirAncestors,
                                 /*scheduleAncestors=*/true);
                 break;
@@ -299,8 +295,8 @@ SyncPlan BuildSyncPlan(const ResultSet& results, const std::wstring& sourceRoot,
             case Status::SizeMismatch:
             case Status::ContentMismatch:
             case Status::ContentMismatchPartial: {
-                const OneSide src{r.srcIsDirectory, r.srcReparseKind, r.sizeSource};
-                const OneSide dst{r.dstIsDirectory, r.reparseKind, 0};
+                const SyncEntry src = ExpectedSide(r, true);
+                const SyncEntry dst = ExpectedSide(r, false);
                 AppendMismatchReplace(plan, g, r.relativePath, src, dst);
                 break;
             }
@@ -324,6 +320,11 @@ SyncPlan BuildSelectionPlan(const ResultSet& results,
     plan.sourceRoot = toA ? rootB : rootA;
     plan.destRoot = toA ? rootA : rootB;
     plan.sourceIsA = !toA;
+
+    if (!results.enumerationComplete) {
+        plan.skipped.push_back("scansione incompleta: ripetere il confronto");
+        return plan;
+    }
 
     std::unordered_set<std::wstring> selected;
     selected.reserve(selectedRels.size());
@@ -352,10 +353,10 @@ SyncPlan BuildSelectionPlan(const ResultSet& results,
             PushSkip(plan, r, "percorso fuori radice");
             continue;
         }
-        const OneSide sideA{r.srcIsDirectory, r.srcReparseKind, r.sizeSource};
-        const OneSide sideB{r.dstIsDirectory, r.reparseKind, r.sizeDest};
-        const OneSide& src = toA ? sideB : sideA;
-        const OneSide& dst = toA ? sideA : sideB;
+        const SyncEntry sideA = ExpectedSide(r, true);
+        const SyncEntry sideB = ExpectedSide(r, false);
+        const SyncEntry& src = toA ? sideB : sideA;
+        const SyncEntry& dst = toA ? sideA : sideB;
         switch (r.status) {
             case Status::Missing:
                 // Only in A: copy to B (A -> B) or delete from A (B -> A).
@@ -399,6 +400,16 @@ SyncPlan BuildSingleActionPlan(const FileResult& row, ManualOp op,
     plan.sourceRoot = toA ? rootB : rootA;
     plan.destRoot = toA ? rootA : rootB;
     plan.sourceIsA = !toA;
+    const bool replace = row.status == Status::SizeMismatch ||
+                         row.status == Status::ContentMismatch ||
+                         row.status == Status::ContentMismatchPartial;
+    const bool compatible = op == ManualOp::ReplaceToDst ? replace
+        : op == ManualOp::DeleteAtDst ? row.status == (toA ? Status::Missing : Status::Extra)
+                                      : row.status == (toA ? Status::Extra : Status::Missing);
+    if (row.incompleteScan || !compatible) {
+        PushSkip(plan, row, "scansione incompleta o azione incompatibile");
+        return plan;
+    }
     if (ResolveWithinRoot(plan.destRoot, row.relativePath).empty() ||
         ResolveWithinRoot(plan.sourceRoot, row.relativePath).empty()) {
         PushSkip(plan, row, "percorso fuori radice");
@@ -407,11 +418,10 @@ SyncPlan BuildSingleActionPlan(const FileResult& row, ManualOp op,
     Groups g;
     std::vector<std::wstring> noAncestors;
     // Source/destination sides from the row, oriented by the manual direction.
-    const OneSide sideA{row.srcIsDirectory, row.srcReparseKind,
-                        row.sizeSource};
-    const OneSide sideB{row.dstIsDirectory, row.reparseKind, row.sizeDest};
-    const OneSide& src = toA ? sideB : sideA;
-    const OneSide& dst = toA ? sideA : sideB;
+    const SyncEntry sideA = ExpectedSide(row, true);
+    const SyncEntry sideB = ExpectedSide(row, false);
+    const SyncEntry& src = toA ? sideB : sideA;
+    const SyncEntry& dst = toA ? sideA : sideB;
     switch (op) {
         case ManualOp::CopyToDst:
             // Offered on Missing (src present) and Extra (B->A) rows: the
@@ -429,7 +439,6 @@ SyncPlan BuildSingleActionPlan(const FileResult& row, ManualOp op,
             AppendMissingLike(plan, g, row.relativePath, src, /*allowDir=*/true);
             break;
     }
-    plan.extraFoldedRels.push_back(pathutil::FoldForCompare(row.relativePath));
     // Direct insert (same group order as BuildSyncPlan): the Append* helpers
     // above already called Tally for every action, so PushAction here would
     // count plan.summary twice.

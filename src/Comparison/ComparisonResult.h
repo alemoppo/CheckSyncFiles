@@ -34,6 +34,8 @@ struct FileResult {
     std::wstring fullPath;      // percorso assoluto (sourceRoot o destRoot + relativePath)
     uint64_t sizeSource = 0;
     uint64_t sizeDest = 0;
+    uint64_t mtimeSource = 0; // FILETIME captured by the scan, zero if unavailable
+    uint64_t mtimeDest = 0;
     std::wstring errorMessage; // for ReadError / AccessDenied / ChangedDuringScan
     bool isDirectory = false;
     ReparseKind reparseKind = ReparseKind::None; // DESTINATION-side link nature
@@ -44,6 +46,7 @@ struct FileResult {
     bool srcIsDirectory = false;
     ReparseKind srcReparseKind = ReparseKind::None;
     bool dstIsDirectory = false; // destination-side type (matched + Extra rows)
+    bool incompleteScan = false; // keep the guard when a manual action takes just one row
 
     // Digests captured during content verification (Content mode). Both are set
     // for ContentMismatch; on a read error only the verifying side may have one.
@@ -132,6 +135,14 @@ struct VerifyInfo {
 struct ResultSet {
     Stats stats;
     std::vector<FileResult> problems;
+    // Matched discrepancies may remain visible after a failed listing.
+    // They must not authorize any sync from this comparison.
+    bool enumerationComplete = true;
+
+    void markIncomplete() {
+        enumerationComplete = false;
+        for (auto& row : problems) row.incompleteScan = true;
+    }
 };
 
 } // namespace bv

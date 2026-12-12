@@ -1,14 +1,13 @@
 #include "Sync/SyncFs.h"
 
-#include <cstdio>
-#include <unordered_set>
-#include <vector>
-
 #include "Filesystem/PathUtil.h"
 #include "Sync/SyncPath.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <bcrypt.h>
+
+#include "Hashing/Sha256.h"
 
 namespace bv {
 namespace sync {
@@ -17,6 +16,16 @@ namespace {
 std::wstring Prefixed(const std::wstring& abs) {
     return pathutil::AddLongPathPrefix(abs);
 }
+
+struct ScopedHandle {
+    HANDLE handle;
+    ~ScopedHandle() {
+        if (handle == INVALID_HANDLE_VALUE) return;
+        const DWORD code = GetLastError();
+        CloseHandle(handle);
+        SetLastError(code);
+    }
+};
 
 bool WasCancelled(const std::atomic_bool* cancel) {
     return cancel && cancel->load(std::memory_order_relaxed);
@@ -30,43 +39,80 @@ DWORD CopyProgressBridge(LARGE_INTEGER /*total*/, LARGE_INTEGER /*done*/, LARGE_
     return WasCancelled(cancel) ? PROGRESS_CANCEL : PROGRESS_CONTINUE;
 }
 
-bool PreserveTimesAndAttrs(const std::wstring& srcAbs, const std::wstring& dstAbs,
-                           std::wstring& error) {
-    const std::wstring src = Prefixed(srcAbs);
-    HANDLE hs = CreateFileW(src.c_str(), GENERIC_READ,
-                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (hs == INVALID_HANDLE_VALUE) {
-        error = L"lettura metadati sorgente fallita: " + srcAbs;
+bool SetAttributes(HANDLE h, DWORD attrs) {
+    FILE_BASIC_INFO basic{};
+    basic.FileAttributes = attrs ? attrs : FILE_ATTRIBUTE_NORMAL;
+    return SetFileInformationByHandle(h, FileBasicInfo, &basic, sizeof basic) != FALSE;
+}
+
+// Windows may refuse replacement even with a delete-sharing handle open.
+// Remember the identity before clearing read-only, then close before rename.
+bool PublishReplacement(const std::wstring& tmp, const std::wstring& dst,
+                        const std::wstring& abs, const SyncEntry& expected,
+                        std::wstring& error) {
+    const DWORD attrs = GetFileAttributesW(dst.c_str());
+    const bool readOnly = attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY);
+    const DWORD access = FILE_READ_ATTRIBUTES | (readOnly ? FILE_WRITE_ATTRIBUTES : 0);
+    HANDLE h = CreateFileW(dst.c_str(), access, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    ScopedHandle guard{h};
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (h == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(h, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+        !MatchesEntry(abs, expected)) {
+        error = L"destinazione modificata o in uso: " + abs;
+        SetLastError(ERROR_INVALID_DATA);
         return false;
     }
-    FILETIME ct{}, at{}, wt{};
-    const bool tok = GetFileTime(hs, &ct, &at, &wt);
-    CloseHandle(hs);
-    if (!tok) {
-        error = L"lettura date sorgente fallita: " + srcAbs;
+    if (readOnly && (info.nNumberOfLinks > 1 ||
+                     !SetAttributes(h, info.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY))) {
+        error = L"destinazione di sola lettura preservata: " + abs;
+        SetLastError(ERROR_ACCESS_DENIED);
         return false;
     }
-    const DWORD attrs = GetFileAttributesW(src.c_str());
-    const std::wstring dst = Prefixed(dstAbs);
-    // Writable for the timestamp/attribute write, then restore (even read-only
-    // sources are mirrored: B becomes A).
-    SetFileAttributesW(dst.c_str(), FILE_ATTRIBUTE_NORMAL);
-    HANDLE hd = CreateFileW(dst.c_str(), FILE_WRITE_ATTRIBUTES,
-                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (hd == INVALID_HANDLE_VALUE) {
-        error = L"apertura destinazione per i metadati fallita: " + dstAbs;
+    CloseHandle(h);
+    guard.handle = INVALID_HANDLE_VALUE;
+    if (MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        return true;
+    const DWORD code = GetLastError();
+    error = L"sostituzione fallita (codice " + std::to_wstring(code) + L"): " + abs;
+    if (readOnly) {
+        guard.handle = CreateFileW(dst.c_str(), access, FILE_SHARE_READ, nullptr,
+                                   OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        BY_HANDLE_FILE_INFORMATION current{};
+        if (guard.handle == INVALID_HANDLE_VALUE ||
+            !GetFileInformationByHandle(guard.handle, &current) ||
+            current.dwVolumeSerialNumber != info.dwVolumeSerialNumber ||
+            current.nFileIndexHigh != info.nFileIndexHigh ||
+            current.nFileIndexLow != info.nFileIndexLow ||
+            !SetAttributes(guard.handle, info.dwFileAttributes))
+            error += L" (ripristino attributi fallito)";
+    }
+    SetLastError(code);
+    return false;
+}
+
+bool PreserveTimesAndAttrs(HANDLE source, const std::wstring& tmp, std::wstring& error) {
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(source, &info)) {
+        error = L"lettura metadati sorgente fallita";
         return false;
     }
-    const bool wok = SetFileTime(hd, &ct, &at, &wt);
-    CloseHandle(hd);
-    if (!wok) {
-        error = L"scrittura date destinazione fallita: " + dstAbs;
+    HANDLE h = CreateFileW(tmp.c_str(), FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    ScopedHandle guard{h};
+    BY_HANDLE_FILE_INFORMATION staged{};
+    if (h == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(h, &staged) ||
+        (staged.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+        staged.nNumberOfLinks > 1 || staged.nFileSizeHigh != info.nFileSizeHigh ||
+        staged.nFileSizeLow != info.nFileSizeLow ||
+        !SetFileTime(h, &info.ftCreationTime, &info.ftLastAccessTime, &info.ftLastWriteTime) ||
+        !SetAttributes(h, info.dwFileAttributes & (FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_HIDDEN |
+                         FILE_ATTRIBUTE_NOT_CONTENT_INDEXED | FILE_ATTRIBUTE_READONLY |
+                         FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_TEMPORARY))) {
+        error = L"verifica o scrittura metadati temporaneo fallita: " + tmp;
         return false;
-    }
-    if (attrs != INVALID_FILE_ATTRIBUTES) {
-        SetFileAttributesW(dst.c_str(), attrs & ~FILE_ATTRIBUTE_REPARSE_POINT);
     }
     return true;
 }
@@ -98,48 +144,113 @@ LiveKind StatLiveKind(const std::wstring& abs) {
     return LiveKind::UnsupportedReparse;
 }
 
-bool CopyFileDirect(const std::wstring& srcRoot, const std::wstring& srcAbs,
-                    const std::wstring& dstRoot, const std::wstring& dstAbs,
-                    const std::atomic_bool* cancel, std::wstring& error) {
-    if (WasCancelled(cancel)) {
-        error = L"operazione annullata prima della copia.";
-        return false;
-    }
-    std::wstring chainWhy = CheckParentChain(srcRoot, srcAbs);
-    if (!chainWhy.empty()) {
-        error = L"sorgente non raggiungibile in sicurezza: " + chainWhy;
-        return false;
-    }
-    chainWhy = CheckParentChain(dstRoot, dstAbs);
-    if (!chainWhy.empty()) {
-        error = L"destinazione non raggiungibile in sicurezza: " + chainWhy;
-        return false;
-    }
-    // Never copy THROUGH a link: links travel via CreateLink only.
-    if (StatLiveKind(srcAbs) != LiveKind::File) {
-        error = L"sorgente non piu un file regolare (rinominata/link?): " + srcAbs;
-        return false;
-    }
-    // Direct overwrite by design (see header): a failed copy may truncate
-    // the destination; the next comparison re-detects it for a retry.
-    const BOOL copied =
-        CopyFileExW(Prefixed(srcAbs).c_str(), Prefixed(dstAbs).c_str(),
-                    CopyProgressBridge, const_cast<std::atomic_bool*>(cancel), nullptr,
-                    0);
-    if (!copied) {
+bool MatchesEntry(const std::wstring& abs, const SyncEntry& expected) {
+    const auto win = Prefixed(abs);
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (!GetFileAttributesExW(win.c_str(), GetFileExInfoStandard, &data)) {
         const DWORD code = GetLastError();
-        if (code == ERROR_REQUEST_ABORTED && WasCancelled(cancel)) {
-            error = L"copia annullata: " + srcAbs;
-        } else if (code == ERROR_DISK_FULL || code == ERROR_HANDLE_DISK_FULL) {
-            error = L"spazio insufficiente durante la copia: " + dstAbs;
-        } else {
-            error = L"copia fallita (codice " + std::to_wstring(code) + L"): " + srcAbs;
-        }
-        SetLastError(code); // let the executor tell disk-full/cancel apart
+        return !expected.present && (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND);
+    }
+    const bool dir = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    const bool link = (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    if (!expected.present || dir != expected.isDir ||
+        link != (expected.kind != ReparseKind::None)) return false;
+    if (link && GetReparseKind(abs, dir) != expected.kind) return false;
+    if (dir && !link) return true;
+    const auto& ft = data.ftLastWriteTime;
+    const uint64_t time = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+    if (expected.mtime && expected.mtime != time) return false;
+    const uint64_t size = (static_cast<uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+    return link || size == expected.bytes;
+}
+
+namespace {
+
+bool MatchesDigest(const std::wstring& file, const SyncEntry& entry,
+                   const std::atomic_bool* cancel) {
+    if (!entry.digest) return true;
+    SyncEntry::Digest actual{};
+    return hashing::Sha256File(file, actual, nullptr, cancel) == hashing::HashStatus::Ok &&
+           actual == *entry.digest;
+}
+
+} // namespace
+
+bool CopyFileStaged(const std::wstring& srcRoot, const std::wstring& srcAbs,
+                    const std::wstring& dstRoot, const std::wstring& dstAbs,
+                    const SyncAction& action, const std::atomic_bool* cancel,
+                    std::wstring& error) {
+    const auto unchanged = [&] {
+        return CheckParentChain(srcRoot, srcAbs).empty() &&
+               CheckParentChain(dstRoot, dstAbs).empty() &&
+               MatchesEntry(srcAbs, action.source) && MatchesEntry(dstAbs, action.destination);
+    };
+    if (!action.source.present || action.source.kind != ReparseKind::None ||
+        action.source.isDir || !unchanged() || WasCancelled(cancel)) {
+        error = L"copia interrotta o percorsi modificati: " + dstAbs;
+        SetLastError(WasCancelled(cancel) ? ERROR_REQUEST_ABORTED : ERROR_INVALID_DATA);
         return false;
     }
-    if (!PreserveTimesAndAttrs(srcAbs, dstAbs, error)) {
+    // Hold off writers and renames while copying a regular source.
+    const std::wstring src = Prefixed(srcAbs);
+    HANDLE reader = CreateFileW(src.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (reader == INVALID_HANDLE_VALUE) {
+        const DWORD code = GetLastError();
+        error = L"apertura sorgente fallita: " + srcAbs;
+        SetLastError(code);
         return false;
+    }
+    ScopedHandle guard{reader};
+    uint64_t nonce = 0;
+    if (BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&nonce), sizeof nonce,
+                        BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+        error = L"creazione nome temporaneo fallita";
+        SetLastError(ERROR_GEN_FAILURE);
+        return false;
+    }
+    const auto temp = dstAbs.substr(0, dstAbs.find_last_of(L'\\') + 1) +
+                      L".bvtmp_" + std::to_wstring(nonce);
+    const auto tmp = Prefixed(temp);
+    const auto dst = Prefixed(dstAbs);
+    if (!CopyFileExW(src.c_str(), tmp.c_str(), CopyProgressBridge,
+                     const_cast<std::atomic_bool*>(cancel), nullptr, COPY_FILE_FAIL_IF_EXISTS)) {
+        const DWORD code = GetLastError();
+        error = L"copia temporanea fallita (codice " + std::to_wstring(code) + L"): " + srcAbs;
+        // A collision is not ours to clean up. PROGRESS_CANCEL removes the partial copy.
+        SetLastError(code);
+        return false;
+    }
+    const auto discard = [&](DWORD code) {
+        if (CheckParentChain(dstRoot, temp).empty() && StatLiveKind(temp) == LiveKind::File) {
+            SetFileAttributesW(tmp.c_str(), FILE_ATTRIBUTE_NORMAL);
+            if (!DeleteFileW(tmp.c_str())) error += L"; temporaneo residuo: " + temp;
+        }
+        SetLastError(code);
+        return false;
+    };
+    if (!PreserveTimesAndAttrs(reader, tmp, error)) return discard(GetLastError());
+    // The full digest (when available) also catches edits with restored mtimes.
+    if (!unchanged() || !MatchesDigest(temp, action.source, cancel) ||
+        !MatchesDigest(dstAbs, action.destination, cancel) || !unchanged() ||
+        WasCancelled(cancel)) {
+        error = L"copia annullata o file modificato, ripetere il confronto: " + dstAbs;
+        return discard(WasCancelled(cancel) ? ERROR_REQUEST_ABORTED : ERROR_INVALID_DATA);
+    }
+
+    if (action.destination.present && action.destination.kind == ReparseKind::None) {
+        if (!PublishReplacement(tmp, dst, dstAbs, action.destination, error))
+            return discard(GetLastError());
+    } else {
+        if (action.destination.present &&
+            !DeletePlannedLeaf(dstRoot, dstAbs, action.destination, error))
+            return discard(ERROR_ACCESS_DENIED);
+        // No REPLACE_EXISTING: a new arrival must survive the rename race.
+        if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_WRITE_THROUGH)) {
+            const DWORD code = GetLastError();
+            error = L"rinomina fallita (codice " + std::to_wstring(code) + L"): " + dstAbs;
+            return discard(code);
+        }
     }
     error.clear();
     SetLastError(ERROR_SUCCESS);
@@ -195,31 +306,55 @@ bool CreateDirAll(const std::wstring& root, const std::wstring& dirAbs,
     return true;
 }
 
-bool DeleteFileOne(const std::wstring& root, const std::wstring& abs,
-                   std::wstring& error) {
-    const std::wstring chainWhy = CheckParentChain(root, abs);
-    if (!chainWhy.empty()) {
-        error = L"file non raggiungibile in sicurezza: " + chainWhy;
+bool DeletePlannedLeaf(const std::wstring& root, const std::wstring& abs,
+                       const SyncEntry& expected, std::wstring& error) {
+    const auto why = CheckParentChain(root, abs);
+    if (!why.empty()) {
+        error = why;
         return false;
     }
-    const std::wstring win = Prefixed(abs);
-    SetFileAttributesW(win.c_str(), FILE_ATTRIBUTE_NORMAL);
-    if (DeleteFileW(win.c_str())) {
-        error.clear();
-        return true;
+    const auto win = Prefixed(abs);
+    const DWORD attrs = GetFileAttributesW(win.c_str());
+    const bool readOnly = attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY);
+    const DWORD access = DELETE | FILE_READ_ATTRIBUTES | (readOnly ? FILE_WRITE_ATTRIBUTES : 0);
+    HANDLE h = CreateFileW(win.c_str(), access, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        const DWORD code = GetLastError();
+        error = L"apertura per eliminazione fallita (codice " + std::to_wstring(code) +
+                L"): " + abs;
+        return false;
     }
-    const DWORD code = GetLastError();
-    if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) {
-        error.clear(); // already gone: converge, don't fail
-        return true;
+    ScopedHandle guard{h};
+    // Deny writes and renames while checking. The disposition operates on
+    // this same handle, never on a second lookup of the name.
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!expected.present || (expected.isDir && expected.kind == ReparseKind::None) ||
+        !GetFileInformationByHandle(h, &info) || !MatchesEntry(abs, expected)) {
+        error = L"elemento modificato, eliminazione rifiutata: " + abs;
+        return false;
     }
-    error = L"eliminazione file fallita (codice " + std::to_wstring(code) + L"): " + abs;
-    SetLastError(code);
-    return false;
+    if (readOnly) {
+        // Attributes are shared by all names of a hard-linked file.
+        if (info.nNumberOfLinks > 1 ||
+            !SetAttributes(h, info.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY)) {
+            error = L"elemento di sola lettura preservato: " + abs;
+            return false;
+        }
+    }
+    FILE_DISPOSITION_INFO disposition{TRUE};
+    if (!SetFileInformationByHandle(h, FileDispositionInfo, &disposition, sizeof disposition)) {
+        const DWORD code = GetLastError();
+        error = L"eliminazione fallita (codice " + std::to_wstring(code) + L"): " + abs;
+        if (readOnly && !SetAttributes(h, info.dwFileAttributes))
+            error += L" (ripristino attributi fallito)";
+        return false;
+    }
+    error.clear();
+    return true;
 }
 
 DeleteDirOutcome DeleteDirGuarded(const std::wstring& root, const std::wstring& dirAbs,
-                                  const std::vector<std::wstring>& allowedFoldedRels,
                                   const std::atomic_bool* cancel) {
     DeleteDirOutcome out;
     const auto abortCancel = [&]() {
@@ -260,125 +395,20 @@ DeleteDirOutcome DeleteDirGuarded(const std::wstring& root, const std::wstring& 
             return out;
         }
     }
-    std::unordered_set<std::wstring> allowed(allowedFoldedRels.begin(),
-                                             allowedFoldedRels.end());
-    const auto isAllowed = [&](const std::wstring& rel) {
-        return allowed.find(pathutil::FoldForCompare(rel)) != allowed.end();
-    };
-    // Iterative depth-first teardown; links unlinked, never traversed. Each
-    // frame visit re-lists its directory, so concurrent changes converge
-    // instead of looping on stale handles.
-    struct Frame {
-        std::wstring abs;
-        std::wstring rel; // root-relative, canonical
-        bool dirty = false; // something was removed inside during this run
-    };
-    std::vector<Frame> stack;
-    stack.push_back({dirAbs, baseRel, false});
-    const auto abortSkip = [&](const std::wstring& entryAbs, const std::wstring& why) {
-        out.skipped = true;
-        out.message = why + L": " + entryAbs;
-    };
-    while (!stack.empty()) {
-        if (WasCancelled(cancel)) {
-            abortCancel();
+    if (WasCancelled(cancel)) {
+        abortCancel();
+        return out;
+    }
+    // RemoveDirectoryW tests emptiness in the actual operation. Even if an
+    // old filename reappears it cannot be deleted by an ancestor action.
+    if (!RemoveDirectoryW(win.c_str())) {
+        const DWORD code = GetLastError();
+        if (code != ERROR_FILE_NOT_FOUND && code != ERROR_PATH_NOT_FOUND) {
+            out.skipped = (code == ERROR_DIR_NOT_EMPTY);
+            out.message = L"cartella preservata (codice " + std::to_wstring(code) +
+                          L"): " + dirAbs;
             return out;
         }
-        Frame& top = stack.back();
-        std::vector<std::pair<std::wstring, DWORD>> children;
-        {
-            WIN32_FIND_DATAW fd{};
-            HANDLE h = FindFirstFileW((Prefixed(top.abs) + L"\\*").c_str(), &fd);
-            if (h == INVALID_HANDLE_VALUE) {
-                const DWORD code = GetLastError();
-                if (code != ERROR_FILE_NOT_FOUND && code != ERROR_PATH_NOT_FOUND) {
-                    abortSkip(top.abs, L"lettura cartella fallita");
-                    return out;
-                }
-            } else {
-                do {
-                    if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0)
-                        continue;
-                    children.emplace_back(fd.cFileName, fd.dwFileAttributes);
-                } while (FindNextFileW(h, &fd));
-                FindClose(h);
-            }
-        }
-        bool descended = false;
-        for (const auto& [name, attrs] : children) {
-            if (WasCancelled(cancel)) {
-                abortCancel();
-                return out;
-            }
-            const std::wstring childAbs = top.abs + L"\\" + name;
-            const std::wstring childRel = top.rel.empty() ? name : top.rel + L"\\" + name;
-            const bool isDir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
-            const bool isReparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-            if (isReparse) {
-                // Unlink, never follow. Allowed only if the link itself is
-                // listed AND it is a supported link: an unknown/unsupported
-                // reparse point is never unlinked blindly, even when listed.
-                if (!isAllowed(childRel)) {
-                    abortSkip(childAbs, L"link non atteso, cartella preservata");
-                    return out;
-                }
-                const ReparseKind childKind = GetReparseKind(childAbs, isDir);
-                if (childKind != ReparseKind::SymlinkFile &&
-                    childKind != ReparseKind::SymlinkDir &&
-                    childKind != ReparseKind::Junction) {
-                    abortSkip(childAbs,
-                              L"reparse point non supportato, cartella preservata");
-                    return out;
-                }
-                std::wstring err;
-                if (!DeleteLink(childAbs, isDir, err)) {
-                    abortSkip(childAbs, L"eliminazione link fallita");
-                    return out;
-                }
-                top.dirty = true;
-                continue;
-            }
-            if (!isDir) {
-                if (!isAllowed(childRel)) {
-                    abortSkip(childAbs, L"file non atteso, cartella preservata");
-                    return out;
-                }
-                std::wstring err;
-                if (!DeleteFileOne(root, childAbs, err)) {
-                    out.message = err;
-                    return out; // hard error, not a skip
-                }
-                top.dirty = true;
-                continue;
-            }
-            // Subdirectory: descend and let the same rules decide. An
-            // unexpected entry anywhere below aborts the whole tree.
-            stack.push_back({childAbs, childRel, false});
-            descended = true;
-            break; // process the child frame before siblings
-        }
-        if (descended) continue;
-        // No (more) children: remove this level only if it was listed itself
-        // or we emptied it now. An untouched unlisted dir is shared content
-        // (it exists on the source side too): keep it, skip the tree.
-        if (!isAllowed(top.rel) && !top.dirty) {
-            abortSkip(top.abs, L"cartella condivisa con la sorgente, preservata");
-            return out;
-        }
-        if (WasCancelled(cancel)) {
-            abortCancel();
-            return out;
-        }
-        SetFileAttributesW(Prefixed(top.abs).c_str(), FILE_ATTRIBUTE_NORMAL);
-        if (!RemoveDirectoryW(Prefixed(top.abs).c_str())) {
-            const DWORD code = GetLastError();
-            if (code != ERROR_FILE_NOT_FOUND && code != ERROR_PATH_NOT_FOUND) {
-                abortSkip(top.abs, L"rimozione cartella fallita");
-                return out;
-            }
-        }
-        stack.pop_back();
-        if (!stack.empty()) stack.back().dirty = true;
     }
     out.ok = true;
     return out;

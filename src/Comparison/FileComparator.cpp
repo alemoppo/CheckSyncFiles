@@ -20,6 +20,10 @@ bool FileComparator::run(const std::wstring& destRoot,
                          const std::atomic_bool* cancel) {
     std::vector<std::wstring> extraFolded; // every extra path (files + dirs), folded
 
+    if (!source_.complete()) {
+        out.markIncomplete();
+        return false;
+    }
     destRoot_ = destRoot;
     const bool destOk = destEnumerator.enumerate(
         destRoot,
@@ -43,6 +47,7 @@ bool FileComparator::run(const std::wstring& destRoot,
                 r.fullPath = pathutil::MakeAbsolute(destRoot_, e.relativePath);
                 r.relativePath = std::move(e.relativePath);
                 r.sizeDest = e.size;
+                r.mtimeDest = e.lastWriteTime;
                 r.isDirectory = e.isDirectory;
                 r.reparseKind = e.reparseKind;
                 r.dstIsDirectory = e.isDirectory; // source absent
@@ -57,6 +62,7 @@ bool FileComparator::run(const std::wstring& destRoot,
             return true;
         },
          [&](const ScanError& err) {
+            out.enumerationComplete = false;
             FileResult r;
             r.isDirectory = true; // errors occur on directories we cannot read
             r.fullPath = pathutil::MakeAbsolute(destRoot_, err.path);
@@ -71,11 +77,14 @@ bool FileComparator::run(const std::wstring& destRoot,
             }
             out.problems.push_back(std::move(r));
         },
-        onProgress);
+        onProgress, cancel);
 
-    if (!destOk) {
-        // Root error: already recorded through the error callback; reporting
-        // the whole source as "missing" would be misleading.
+    if (!destOk || !out.enumerationComplete || (cancel && cancel->load())) {
+        out.markIncomplete();
+        // Extra rows are provisional until both listings are complete.
+        out.problems.erase(std::remove_if(out.problems.begin(), out.problems.end(),
+            [](const FileResult& r) { return r.status == Status::Extra; }), out.problems.end());
+        out.stats.extraFiles = out.stats.extraDirs = 0;
         return false;
     }
 
@@ -140,7 +149,9 @@ void FileComparator::classifyMatched(FileEntry& src, FileEntry& dst, ResultSet& 
         r.fullPath = pathutil::MakeAbsolute(destRoot_, dst.relativePath);
         r.relativePath = std::move(dst.relativePath);
         r.sizeSource = src.size;
+        r.mtimeSource = src.lastWriteTime;
         r.sizeDest = dst.size;
+        r.mtimeDest = dst.lastWriteTime;
         r.isDirectory = srcDir;
         r.srcIsDirectory = srcDir;
         r.srcReparseKind = ReparseKind::None; // links never reach here
@@ -163,7 +174,9 @@ void FileComparator::classifyMatched(FileEntry& src, FileEntry& dst, ResultSet& 
                 r.fullPath = pathutil::MakeAbsolute(destRoot_, dst.relativePath);
                 r.relativePath = std::move(dst.relativePath);
                 r.sizeSource = src.size;
+                r.mtimeSource = src.lastWriteTime;
                 r.sizeDest = dst.size;
+                r.mtimeDest = dst.lastWriteTime;
                 r.isDirectory = src.isDirectory; // file-file here, always false
                 r.srcIsDirectory = false; // file-file here (dirs/links above)
                 r.srcReparseKind = ReparseKind::None;
@@ -189,7 +202,9 @@ void FileComparator::classifyMatched(FileEntry& src, FileEntry& dst, ResultSet& 
                 r.fullPath = pathutil::MakeAbsolute(destRoot_, dst.relativePath);
                 r.relativePath = dst.relativePath;
                 r.sizeSource = src.size;
+                r.mtimeSource = src.lastWriteTime;
                 r.sizeDest = dst.size;
+                r.mtimeDest = dst.lastWriteTime;
                 r.isDirectory = src.isDirectory; // file-file here, always false
                 r.srcIsDirectory = false; // file-file here (dirs/links above)
                 r.srcReparseKind = ReparseKind::None;
@@ -239,6 +254,7 @@ void FileComparator::recordMissing(ResultSet& out) {
             r.fullPath = pathutil::MakeAbsolute(sourceRoot_, e.relativePath);
             r.relativePath = e.relativePath;
             r.sizeSource = e.size;
+            r.mtimeSource = e.lastWriteTime;
             r.isDirectory = false;
             r.reparseKind = e.reparseKind;
             r.srcIsDirectory = e.isDirectory;
@@ -257,6 +273,7 @@ void FileComparator::recordMissing(ResultSet& out) {
         r.relativePath = it.entry->relativePath;
         r.isDirectory = true;
         r.reparseKind = it.entry->reparseKind;
+        r.mtimeSource = it.entry->lastWriteTime;
         r.srcIsDirectory = true;
         r.srcReparseKind = it.entry->reparseKind; // destination absent
         out.problems.push_back(std::move(r));

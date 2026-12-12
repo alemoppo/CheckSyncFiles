@@ -21,7 +21,7 @@ namespace bv {
 //     scan loop forever. Treating every reparse point as a leaf guarantees
 //     termination on any tree, adversarial or not.
 //   - per-directory failures are reported through the error callback and do
-//     not stop the scan
+//     not stop sibling scans, but make the final result false
 class Win32Enumerator : public IFileEnumerator {
 public:
     bool enumerate(const std::wstring& root,

@@ -103,7 +103,9 @@ void HashOneCandidateInto(const ContentCandidate& c, bool offlineSource, FileInd
         r.fullPath = pathutil::MakeAbsolute(root, c.relativePath);
         r.relativePath = c.relativePath;
         r.sizeSource = c.sizeSource;
+        r.mtimeSource = c.srcMtime;
         r.sizeDest = c.sizeDest;
+        r.mtimeDest = c.dstMtime;
         r.isDirectory = false;
         r.srcIsDirectory = false; // hash candidates are always file-file
         r.srcReparseKind = ReparseKind::None;
@@ -182,7 +184,9 @@ void HashOneCandidateInto(const ContentCandidate& c, bool offlineSource, FileInd
                                             c.relativePath);
         r.relativePath = c.relativePath;
         r.sizeSource = c.sizeSource;
+        r.mtimeSource = c.srcMtime;
         r.sizeDest = c.sizeDest;
+        r.mtimeDest = c.dstMtime;
         r.isDirectory = false;
         r.srcIsDirectory = false; // hash candidates are always file-file
         r.srcReparseKind = ReparseKind::None;
@@ -230,7 +234,9 @@ void HashOneCandidateInto(const ContentCandidate& c, bool offlineSource, FileInd
                                                 c.relativePath);
             r.relativePath = c.relativePath;
             r.sizeSource = c.sizeSource;
+            r.mtimeSource = c.srcMtime;
             r.sizeDest = c.sizeDest;
+            r.mtimeDest = c.dstMtime;
             r.isDirectory = false;
             r.srcIsDirectory = false; // hash candidates are always file-file
             r.srcReparseKind = ReparseKind::None;

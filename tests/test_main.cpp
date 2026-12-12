@@ -2380,9 +2380,9 @@ TEST("mft: fallback Win32 error path is relative to the scan root (prefixed once
         [&](const ScanError& e) { errs.push_back(e); },
         [](uint64_t, uint64_t, uint64_t, const std::wstring&) {}, nullptr);
 
-    // The walk completed cleanly for the rest of the tree (the denied dir is a
-    // non-fatal error, never a device loss / unreadable root).
-    CHECK(st == MftEnumerator::SubtreeStatus::Ok);
+    // The other entries are still emitted, but this subtree is incomplete.
+    CHECK(st == MftEnumerator::SubtreeStatus::Unreadable);
+    CHECK_EQ(ef, 2ull);
     CHECK(!errs.empty());
     // At least one non-lostDevice error must point at the denied dir, reported
     // scan-root-relative as "fb\\sub\\denied" -- the prefix applied exactly once.
@@ -4797,6 +4797,39 @@ TEST("concurrent comparer: terminal failure keeps its error in the sink", [] {
         }
     }
     CHECK_MSG(found, "the terminal failure's error must be visible in the results");
+});
+
+TEST("safety: a late listing error overrides a backend success flag", [] {
+    struct Partial : IFileEnumerator {
+        bool enumerate(const std::wstring&, const EntryCallback& entry,
+                       const ErrorCallback& error, const ProgressCallback&,
+                       const std::atomic_bool*) override {
+            FileEntry first;
+            first.relativePath = L"seen";
+            entry(std::move(first));
+            error({L"", L"Error while reading directory", ERROR_READ_FAULT});
+            return true; // simulate the old Win32 behaviour after a partial listing
+        }
+    };
+    const auto src = MakeTempDir(), dst = MakeTempDir();
+    CHECK(WriteFileBytes(dst + L"\\keep", "x", 1));
+    bv::ThreadPool pool(0);
+    ConcurrentComparer cmp(false, ScanMode::Size, false, src, dst,
+                           ConcurrentComparer::SourceKind::Live, nullptr);
+    const auto r = cmp.runWithFactories([] { return std::make_unique<Partial>(); },
+                                        MakeWin32Factory, pool);
+    CHECK(r.sourceStatus == ConcurrentComparer::WorkerStatus::Failed);
+    CHECK(!r.results.enumerationComplete);
+    CHECK_EQ(r.results.stats.readErrors, 1ull);
+    CHECK_EQ(r.results.stats.extraFiles + r.results.stats.missingFiles, 0ull);
+
+    Partial backend;
+    bv::FileIndex index;
+    CHECK(!index.build(src, backend).ok);
+    std::wstring err;
+    const auto file = dst + L"\\keep";
+    CHECK(!bv::indexio::WriteSnapshot(file, index, src, err));
+    CHECK(ReadFileBytes(file) == "x");
 });
 
 TEST("concurrent comparer: emitted-then-failed attempt keeps its error in the sink", [] {

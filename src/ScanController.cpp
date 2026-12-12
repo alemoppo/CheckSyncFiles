@@ -53,6 +53,7 @@ ScanReport ConfigError(ScanMode mode, const std::wstring& message) {
     r.backendUsed = EnumeratorBackend::Win32;
     r.modeUsed = mode;
     r.sourceOk = false;
+    r.results.enumerationComplete = false;
     FileResult fr;
     fr.status = Status::ReadError;
     fr.isDirectory = true;
@@ -115,10 +116,6 @@ bool SameSessionBase(const std::wstring& a, const std::wstring& b) {
 }
 
 // Full single-side enumeration with MFT -> Win32 fallback (resume path).
-// Unlike the snapshot-capture block above (kept byte-identical for zero
-// regression risk), enumeration errors are NOT converted to result rows here:
-// the remainder pass re-traverses the same directories through the comparer
-// and rediscovers them itself, so converting here would duplicate every error.
 struct SideBuild {
     FileIndex::BuildResult build;
     bool ok = false;
@@ -271,6 +268,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
     const bool haveSessionOut = !options.sessionOut.empty();
 
     if (haveCompare && haveSnapshot) {
+        report.results.enumerationComplete = false;
         report.sourceOk = false;
         FileResult r;
         r.status = Status::ReadError;
@@ -403,8 +401,8 @@ ScanReport ScanController::run(const ScanOptions& options) {
     const bool sourceFromIndex = haveCompare || haveSnapshot;
     FileIndex sourceIndex(caseSensitive_);
     // Phase 1 resume state: the loaded session, the fresh full destination
-    // index, per-side enumeration error dirs (force stale), rows reused by the
-    // plan (re-saved on --session-out), and the captured-row sink.
+    // index, rows reused by the plan (re-saved on --session-out), and
+    // the captured-row sink.
     session::ScanSession resumeSession;
     uint64_t resumePrevMillis = 0; // wall time accumulated by previous runs
     // Identity preservation (Section 4): when the run re-saves onto the same
@@ -418,8 +416,6 @@ ScanReport ScanController::run(const ScanOptions& options) {
     // and read only from section 2 on. Empty unless a snapshot was loaded.
     std::wstring loadedRoot;
     FileIndex destIndex(caseSensitive_);
-    std::vector<std::wstring> resumeErrA;
-    std::vector<std::wstring> resumeErrB;
     std::vector<session::JournalEntry> sessionReusedEntries;
     BufferedRowSink rowSink;
     // Phase 2 checkpoint state (only when checkpointOn below). The pump thread
@@ -554,6 +550,26 @@ ScanReport ScanController::run(const ScanOptions& options) {
     //    output. A plain live-live comparison skips this phase entirely: the
     //    source is enumerated concurrently with the destination below.
     // ---------------------------------------------------------------------
+    const auto recordListingErrors = [&](const std::wstring& root,
+                                         const std::vector<ScanError>& errors) {
+        for (const ScanError& err : errors) {
+            FileResult r;
+            r.status = (err.winError == 5) ? Status::AccessDenied : Status::ReadError;
+            r.fullPath = pathutil::MakeAbsolute(root, err.path);
+            r.relativePath = err.path;
+            r.errorMessage = err.message;
+            r.isDirectory = true;
+            if (err.lostDevice) {
+                r.errorMessage = L"dispositivo scollegato durante l'operazione (riverificare)";
+            }
+            if (r.status == Status::AccessDenied) {
+                ++report.results.stats.accessDenied;
+            } else {
+                ++report.results.stats.readErrors;
+            }
+            report.results.problems.push_back(std::move(r));
+        }
+    };
     const double t1 = NowSeconds();
     if (haveCompare) {
         std::wstring err;
@@ -627,24 +643,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
         report.results.stats.bytesSource = build.stats.bytes;
         report.secondsEnumerateSource = NowSeconds() - t1;
 
-        // Source enumeration errors become result entries.
-        for (const ScanError& err : build.errors) {
-            FileResult r;
-            r.status = (err.winError == 5) ? Status::AccessDenied : Status::ReadError;
-            r.fullPath = pathutil::MakeAbsolute(options.source, err.path);
-            r.relativePath = err.path;
-            r.errorMessage = err.message;
-            r.isDirectory = true;
-            if (err.lostDevice) {
-                r.errorMessage = L"dispositivo scollegato durante l'operazione (riverificare)";
-            }
-            report.results.problems.push_back(std::move(r));
-            if (r.status == Status::AccessDenied) {
-                ++report.results.stats.accessDenied;
-            } else {
-                ++report.results.stats.readErrors;
-            }
-        }
+        recordListingErrors(options.source, build.errors);
 
         if (options.cancel && options.cancel->load()) {
             report.sourceOk = false;
@@ -774,8 +773,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
                     report.results.stats.destDirs = buildB.build.stats.dirs;
                     report.results.stats.bytesDest = buildB.build.stats.bytes;
                     report.secondsDestinationPass = NowSeconds() - t2;
-                    for (const ScanError& err : buildB.build.errors)
-                        resumeErrB.push_back(err.path);
+                    recordListingErrors(options.destination, buildB.build.errors);
                     if (options.cancel && options.cancel->load()) {
                         report.sourceOk = false;
                         report.destinationOk = false;
@@ -795,12 +793,8 @@ ScanReport ScanController::run(const ScanOptions& options) {
                     report.results.stats.sourceDirs = buildA.build.stats.dirs;
                     report.results.stats.bytesSource = buildA.build.stats.bytes;
                     report.secondsEnumerateSource = NowSeconds() - t1;
-                    for (const ScanError& err : buildA.build.errors)
-                        resumeErrA.push_back(err.path);
+                    recordListingErrors(options.source, buildA.build.errors);
                     if (options.cancel && options.cancel->load()) report.sourceOk = false;
-                    // Enumeration errors above are NOT converted to result rows:
-                    // the remainder pass re-traverses the same directories and
-                    // rediscovers them (converting here would duplicate them).
                     if (report.sourceOk) buildDest();
                 }
             }
@@ -819,7 +813,8 @@ ScanReport ScanController::run(const ScanOptions& options) {
     //    A resume instead re-verifies only the remainder sets through filtered
     //    enumerations and merges the reused journal rows afterwards.
     // ---------------------------------------------------------------------
-    if (haveResume && report.sourceOk && !(options.cancel && options.cancel->load())) {
+    if (haveResume && report.sourceOk && report.destinationOk &&
+        !(options.cancel && options.cancel->load())) {
         // Offline resume (--compare): the source device is absent; display
         // roots come from the snapshot, like the offline pass above.
         const std::wstring& resumeSourceRoot = haveCompare ? loadedRoot : options.source;
@@ -829,8 +824,6 @@ ScanReport ScanController::run(const ScanOptions& options) {
         input.currentB = &destIndex;
         input.rootA = resumeSourceRoot;
         input.rootB = options.destination;
-        input.errorDirsA = resumeErrA;
-        input.errorDirsB = resumeErrB;
         session::ResumePlan plan(caseSensitive_);
         std::string planDetail;
         if (!session::PlanResume(input, plan, planDetail)) {
@@ -1238,6 +1231,8 @@ ScanReport ScanController::run(const ScanOptions& options) {
         report.sessionTotalMillis =
             resumePrevMillis + static_cast<uint64_t>(report.secondsTotal * 1000.0);
 
+    if (!report.sourceOk || !report.destinationOk || (options.cancel && options.cancel->load()))
+        report.results.markIncomplete();
     if (hashProf) hashProf->Finalize(report.hashProfile);
 
     return report;

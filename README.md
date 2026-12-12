@@ -381,7 +381,7 @@ action completed, none failed, not interrupted).
 The right-click menu also offers per-row sync actions (live results only, never
 with a snapshot): "Copia A -> B" / "Copia B -> A", "Sostituisci con A -> B" /
 "Sostituisci con B -> A" (files and links), "Elimina da B", "Crea cartella in
-B", "Crea link in B", "Elimina cartella/link da B" (recursive deletes ask for
+B", "Crea link in B", "Elimina cartella/link da B" (directory deletes ask for
 confirmation). The SINCRONIZZA button makes B equal to A: it builds a plan
 (create dirs -> delete files/links -> delete dirs deepest first -> copy/replace
 files -> create/replace links), shows a summary with counts, estimated
@@ -394,23 +394,33 @@ Successful actions retire their row through the same updater as "Riscansiona".
 
 Group sync ("Sincronizza A -> B" / "Sincronizza B -> A" in the selection bar)
 applies exactly the same per-row matrix to the checked rows only. Ancestor
-directory cleanup still considers every row of the result set, so a directory
-shared with an unselected row is never scheduled for deletion; if a selected
-Extra row lives next to unselected Extra content, the guarded recursive delete
-removes only the selected entries and preserves the rest.
+directory cleanup considers every row of the result set. Each file and link
+requires its own action. Cleanup only removes empty directories, deepest
+first, and preserves directories still present on the source side.
+
+A listing error on either side makes the comparison incomplete. Matched
+rows can still be displayed, but synchronization is disabled. A failed
+source listing cannot be saved as a snapshot. Restore access and repeat
+the comparison before synchronizing.
 
 Links are tree elements, never followed: file/dir symlinks and junctions are
 compared by (kind, target) — absolute targets inside their own root compare
 equal when mirrored and are rebased on write — created, replaced and deleted as
 units. Other/unknown reparse tags are reported as read errors and never synced.
-File/dir type changes are handled by both sides (e.g. file over a directory:
-the directory is cleared first, then the file is written). Copies overwrite the
-destination directly by design (no temp file: an interrupted copy may truncate
-it, and the next comparison re-detects it for a retry), timestamps/attributes
-are preserved, every path is validated to stay inside its root including all
-intermediate components (a junction in the way refuses the operation instead of
-writing outside), and guarded recursive deletes only remove listed extra
-content (shared directories abort safely).
+The executor checks both paths against the scan before each action, including
+expected absence, type, file size and available last-write times. It rejects
+reparse points at a root or along the path below it. Copies use a unique
+`.bvtmp_` sibling and require space for the whole new file. The old regular
+file stays in place until the copy passes validation and the rename succeeds.
+Full content mismatches also trigger SHA-256 checks on the staged copy and
+the old destination before replacement.
+
+Keep both trees idle during synchronization. Entries without full hashes
+(including Extra files) can change undetected if size and timestamp are
+preserved. Path checks cannot exclude every concurrent rename. Type changes
+and link replacements may remove an old entry before creating its replacement.
+There is no transaction across actions. After an interruption or failure,
+check for leftover temporary files and repeat the scan.
 
 ### With Visual Studio / MSVC and CMake (Windows 11)
 

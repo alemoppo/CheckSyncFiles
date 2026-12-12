@@ -247,8 +247,8 @@ bool CreateLink(const std::wstring& linkPath, const std::wstring& target, Repars
     }
     if (kind == ReparseKind::Junction) {
         // No Win32 CreateJunction API: empty dir + FSCTL_SET_REPARSE_POINT.
-        if (!CreateDirectoryW(link.c_str(), nullptr) &&
-            GetLastError() != ERROR_ALREADY_EXISTS) {
+        // Never retag (or remove on failure) a directory created by someone else.
+        if (!CreateDirectoryW(link.c_str(), nullptr)) {
             error = L"creazione cartella per junction fallita: " + linkPath;
             return false;
         }

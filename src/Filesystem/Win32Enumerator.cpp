@@ -35,17 +35,6 @@ bool Win32Enumerator::enumerate(const std::wstring& root,
         return false;
     }
 
-    const std::wstring rootWin = pathutil::AddLongPathPrefix(normRoot);
-    const DWORD rootAttrs = GetFileAttributesW(rootWin.c_str());
-    if (rootAttrs == INVALID_FILE_ATTRIBUTES) {
-        onError({L"", L"Root path is not accessible", GetLastError()});
-        return false;
-    }
-    if (!(rootAttrs & FILE_ATTRIBUTE_DIRECTORY)) {
-        onError({L"", L"Root path is not a directory", ERROR_DIRECTORY});
-        return false;
-    }
-
     struct Frame {
         std::wstring abs; // absolute (unprefixed) directory path
         std::wstring rel; // relative path of this directory ("" == root)
@@ -57,10 +46,25 @@ bool Win32Enumerator::enumerate(const std::wstring& root,
     uint64_t totalFiles = 0;
     uint64_t totalDirs = 0;
     uint64_t totalBytes = 0;
+    bool complete = true;
 
     while (!stack.empty()) {
         Frame f = stack.back();
         stack.pop_back();
+
+        // A directory can be replaced while queued. Do not follow a junction
+        // that appeared since its parent's listing, even in an MFT fallback.
+        const auto directory = pathutil::AddLongPathPrefix(f.abs);
+        const DWORD attrs = GetFileAttributesW(directory.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY) ||
+            (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            const DWORD code = attrs == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_DIRECTORY;
+            const bool lost = IsDeviceDisconnectError(code);
+            onError({f.rel, L"Directory inaccessible, replaced or a reparse point", code, lost});
+            if (lost || f.rel.empty()) return false;
+            complete = false;
+            continue;
+        }
 
         // Slowest-directories timing: only the FindFirst/FindNext syscalls are
         // measured, never the entry callbacks (downstream consumers may block
@@ -75,11 +79,12 @@ bool Win32Enumerator::enumerate(const std::wstring& root,
         WIN32_FIND_DATAW fd;
         uint64_t t = clk();
         HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
+        const DWORD err = h == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
         listTicks += clk() - t;
         if (h == INVALID_HANDLE_VALUE) {
-            const DWORD err = GetLastError();
             // ERROR_FILE_NOT_FOUND means an empty directory: not an error.
             if (err != ERROR_FILE_NOT_FOUND) {
+                complete = false;
                 // The storage is gone: report and abort immediately; walking
                 // further would only produce a flood of identical errors.
                 if (IsDeviceDisconnectError(err)) {
@@ -174,7 +179,7 @@ bool Win32Enumerator::enumerate(const std::wstring& root,
 
         const DWORD loopErr = GetLastError();
         FindClose(h);
-        if (abort) return true; // early stop requested by the consumer
+        if (abort) return complete; // preserve any earlier listing failure
         if (timeDirs) {
             // Scan-root-relative directory key (the walk root itself is "").
             const std::wstring rel =
@@ -184,7 +189,8 @@ bool Win32Enumerator::enumerate(const std::wstring& root,
             dirSink_->list.add(rel, profiling::QpcToSeconds(listTicks));
         }
 
-        if (loopErr != ERROR_NO_MORE_FILES && loopErr != 0) {
+        if (loopErr != ERROR_NO_MORE_FILES) {
+            complete = false;
             if (IsDeviceDisconnectError(loopErr)) {
                 ScanError lost;
                 lost.path = f.rel;
@@ -201,7 +207,7 @@ bool Win32Enumerator::enumerate(const std::wstring& root,
         }
     }
 
-    return true;
+    return complete;
 }
 
 } // namespace bv

@@ -28,6 +28,8 @@ LinkDecision TryClassifyLinks(const FileEntry& src, const FileEntry& dst,
     d.row.srcIsDirectory = src.isDirectory;
     d.row.srcReparseKind = src.reparseKind;
     d.row.dstIsDirectory = dst.isDirectory;
+    d.row.mtimeSource = src.lastWriteTime;
+    d.row.mtimeDest = dst.lastWriteTime;
 
     // Any unknown/unsupported involvement is unreadable by definition: report,
     // never guess (in particular never a SizeMismatch that the planner would
@@ -143,7 +145,9 @@ bool ClassifyMatched(const FileEntry& src, const FileEntry& dst, ScanMode mode,
         r.fullPath = pathutil::MakeAbsolute(destRoot, dst.relativePath);
         r.relativePath = dst.relativePath;
         r.sizeSource = src.size;
+        r.mtimeSource = src.lastWriteTime;
         r.sizeDest = dst.size;
+        r.mtimeDest = dst.lastWriteTime;
         r.isDirectory = srcDir;
         r.srcIsDirectory = srcDir;
         r.srcReparseKind = ReparseKind::None; // links never reach here
@@ -160,7 +164,9 @@ bool ClassifyMatched(const FileEntry& src, const FileEntry& dst, ScanMode mode,
         r.fullPath = pathutil::MakeAbsolute(destRoot, d.relativePath);
         r.relativePath = d.relativePath;
         r.sizeSource = s.size;
+        r.mtimeSource = s.lastWriteTime;
         r.sizeDest = d.size;
+        r.mtimeDest = d.lastWriteTime;
         r.isDirectory = s.isDirectory; // source side (see above)
         r.srcIsDirectory = s.isDirectory;
         r.srcReparseKind = ReparseKind::None; // links never reach here
