@@ -143,6 +143,7 @@ struct ScanReport {
     ResultSet results;
     bool sourceOk = true;
     bool destinationOk = true;
+    size_t listingGaps = 0;
     double secondsTotal = 0.0;
     double secondsEnumerateSource = 0.0;
     double secondsDestinationPass = 0.0; // destination enumeration + comparison

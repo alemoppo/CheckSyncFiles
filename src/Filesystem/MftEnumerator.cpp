@@ -1050,6 +1050,7 @@ MftEnumerator::SubtreeStatus MftEnumerator::EnumerateWin32Subtree(
             ScanError prefixed = e;
             prefixed.path = pathutil::JoinRel(relPrefix, e.path);
             if (prefixed.path.empty()) prefixed.path = relPrefix;
+            prefixed.subtreeOnly = false; // MFT coverage outside fallback is not proven
             onError(prefixed);
         }
     };

@@ -11,6 +11,17 @@ namespace {
 
 constexpr uint32_t kWinErrorAccessDenied = 5; // ERROR_ACCESS_DENIED
 
+bool UnderGap(const std::wstring& rel, const std::vector<std::wstring>& gaps) {
+    const auto key = pathutil::FoldForCompare(rel);
+    for (const auto& gap : gaps) {
+        const auto folded = pathutil::FoldForCompare(gap);
+        if (key == folded || (key.size() > folded.size() &&
+            key.compare(0, folded.size(), folded) == 0 && key[folded.size()] == L'\\'))
+            return true;
+    }
+    return false;
+}
+
 } // namespace
 
 bool FileComparator::run(const std::wstring& destRoot,
@@ -19,6 +30,8 @@ bool FileComparator::run(const std::wstring& destRoot,
                          const IFileEnumerator::ProgressCallback& onProgress,
                          const std::atomic_bool* cancel) {
     std::vector<std::wstring> extraFolded; // every extra path (files + dirs), folded
+    std::vector<std::wstring> gaps;
+    bool unknownExtent = false;
 
     if (!source_.complete()) {
         out.markIncomplete();
@@ -63,6 +76,8 @@ bool FileComparator::run(const std::wstring& destRoot,
         },
          [&](const ScanError& err) {
             out.enumerationComplete = false;
+            if (err.subtreeOnly && !err.lostDevice) gaps.push_back(err.path);
+            else unknownExtent = true;
             FileResult r;
             r.isDirectory = true; // errors occur on directories we cannot read
             r.fullPath = pathutil::MakeAbsolute(destRoot_, err.path);
@@ -79,7 +94,7 @@ bool FileComparator::run(const std::wstring& destRoot,
         },
         onProgress, cancel);
 
-    if (!destOk || !out.enumerationComplete || (cancel && cancel->load())) {
+    if (unknownExtent || (cancel && cancel->load()) || (!destOk && gaps.empty())) {
         out.markIncomplete();
         // Extra rows are provisional until both listings are complete.
         out.problems.erase(std::remove_if(out.problems.begin(), out.problems.end(),
@@ -88,6 +103,16 @@ bool FileComparator::run(const std::wstring& destRoot,
         return false;
     }
 
+    if (!gaps.empty()) {
+        out.problems.erase(std::remove_if(out.problems.begin(), out.problems.end(),
+            [&](const FileResult& r) {
+                if (r.status != Status::Extra || !UnderGap(r.relativePath, gaps)) return false;
+                if (r.isDirectory) --out.stats.extraDirs;
+                else --out.stats.extraFiles;
+                ++out.stats.suppressedUnderGaps;
+                return true;
+            }), out.problems.end());
+    }
     // Only report an extra directory if it has no extra descendant: if the
     // whole subtree is extra, its children are reported individually and a
     // "directory missing" line would just be noise. Empty extra dirs matter.
@@ -108,7 +133,8 @@ bool FileComparator::run(const std::wstring& destRoot,
         out.problems = std::move(filtered);
     }
 
-    recordMissing(out);
+    recordMissing(out, gaps);
+    if (!gaps.empty()) out.markIncomplete();
     return true;
 }
 
@@ -225,7 +251,7 @@ void FileComparator::runHashing(
                  onProgress, cache, cacheHits_, nullptr, nullptr, verify);
 }
 
-void FileComparator::recordMissing(ResultSet& out) {
+void FileComparator::recordMissing(ResultSet& out, const std::vector<std::wstring>& gaps) {
     struct Item {
         std::wstring key;
         const FileEntry* entry;
@@ -234,6 +260,10 @@ void FileComparator::recordMissing(ResultSet& out) {
     std::vector<Item> items;
     items.reserve(source_.size());
     for (const auto& kv : source_.entries()) {
+        if (UnderGap(kv.second.relativePath, gaps)) {
+            ++out.stats.suppressedUnderGaps;
+            continue;
+        }
         items.push_back({kv.first, &kv.second});
     }
     std::sort(items.begin(), items.end(),

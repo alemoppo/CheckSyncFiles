@@ -90,6 +90,10 @@ TEST("safety: partial Win32 listings cannot authorize a full or selected sync", 
     // A matched discrepancy survives even when unmatched rows are suppressed.
     CHECK(WriteFileBytes(a + L"\\known", "new", 3));
     CHECK(WriteFileBytes(b + L"\\known", "before", 6));
+    CHECK(fs::create_directory(a + L"\\ok"));
+    CHECK(fs::create_directory(b + L"\\ok"));
+    CHECK(WriteFileBytes(a + L"\\ok\\only_a", "a", 1));
+    CHECK(WriteFileBytes(b + L"\\ok\\only_b", "b", 1));
     ScanOptions opts;
     opts.source = a;
     opts.destination = b;
@@ -109,11 +113,32 @@ TEST("safety: partial Win32 listings cannot authorize a full or selected sync", 
         }
         for (bool resume : {false, true}) {
             auto scan = opts;
-            if (!resume) scan.resumeFrom.clear();
+            if (!resume) {
+                scan.resumeFrom.clear();
+                scan.sessionOut = work + L"\\gap-session";
+            }
             const auto r = controller.run(scan);
-            CHECK(denyA ? !r.sourceOk : !r.destinationOk);
+            if (!resume) {
+                CHECK(r.sourceOk && r.destinationOk);
+                CHECK(!r.results.enumerationComplete);
+                CHECK(r.listingGaps > 0);
+                CHECK_EQ(r.results.stats.missingFiles, 1ull);
+                CHECK_EQ(r.results.stats.extraFiles, 1ull);
+                CHECK(r.results.stats.suppressedUnderGaps >= 1);
+                CHECK(!r.sessionSaved);
+                bool sawA = false, sawB = false;
+                for (const auto& row : r.results.problems) {
+                    if (row.relativePath == L"ok\\only_a") sawA = row.status == Status::Missing;
+                    if (row.relativePath == L"ok\\only_b") sawB = row.status == Status::Extra;
+                    CHECK((row.status != Status::Missing && row.status != Status::Extra) ||
+                          row.relativePath.find(L"private\\") != 0);
+                    CHECK(row.incompleteScan);
+                }
+                CHECK(sawA && sawB);
+            } else {
+                CHECK(denyA ? !r.sourceOk : !r.destinationOk);
+            }
             CHECK(r.results.stats.accessDenied > 0);
-            CHECK_EQ(r.results.stats.extraFiles + r.results.stats.missingFiles, 0ull);
             CHECK(BuildSyncPlan(r.results, a, b).actions.empty());
             for (const auto& row : r.results.problems) {
                 if (row.relativePath == L"known")

@@ -527,6 +527,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
     const auto recordListingErrors = [&](const std::wstring& root,
                                          const std::vector<ScanError>& errors) {
         for (const ScanError& err : errors) {
+            if (err.subtreeOnly) ++report.listingGaps;
             FileResult r;
             r.status = (err.winError == 5) ? Status::AccessDenied : Status::ReadError;
             r.fullPath = pathutil::MakeAbsolute(root, err.path);
@@ -618,6 +619,9 @@ ScanReport ScanController::run(const ScanOptions& options) {
         report.secondsEnumerateSource = NowSeconds() - t1;
 
         recordListingErrors(options.source, build.errors);
+        if (haveSnapshot && report.listingGaps)
+            report.notes.push_back(L"snapshot non salvato: " +
+                std::to_wstring(report.listingGaps) + L" cartelle non leggibili");
 
         if (options.cancel && options.cancel->load()) {
             report.sourceOk = false;
@@ -787,6 +791,8 @@ ScanReport ScanController::run(const ScanOptions& options) {
     //    A resume instead re-verifies only the remainder sets through filtered
     //    enumerations and merges the reused journal rows afterwards.
     // ---------------------------------------------------------------------
+    if (haveResume && report.listingGaps)
+        report.notes.push_back(L"resume non disponibile: cartelle non leggibili");
     if (haveResume && report.sourceOk && report.destinationOk &&
         !(options.cancel && options.cancel->load())) {
         // Offline resume (--compare): the source device is absent; display
@@ -1042,6 +1048,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
         }
         report.destinationOk = cr.destinationStatus == ConcurrentComparer::WorkerStatus::Success;
         report.results = std::move(cr.results);
+        report.listingGaps += cr.gapDirs.size();
         report.secondsHashing += compareHashSeconds;
         report.hashCacheHits += comparer.cacheHits();
         report.hashingErrors += hashPool.taskErrors();
@@ -1107,6 +1114,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
     };
 
     if (haveSessionOut && report.sourceOk && report.destinationOk &&
+        report.results.enumerationComplete &&
         !(options.cancel && options.cancel->load())) {
         if (checkpointUsed) {
             // Incremental final: the pump already flushed the prefix; append

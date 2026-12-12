@@ -60,7 +60,8 @@ bool Win32Enumerator::enumerate(const std::wstring& root,
             (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
             const DWORD code = attrs == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_DIRECTORY;
             const bool lost = IsDeviceDisconnectError(code);
-            onError({f.rel, L"Directory inaccessible, replaced or a reparse point", code, lost});
+            onError({f.rel, L"Directory inaccessible, replaced or a reparse point", code,
+                     lost, !lost && !f.rel.empty()});
             if (lost || f.rel.empty()) return false;
             complete = false;
             continue;
@@ -96,7 +97,8 @@ bool Win32Enumerator::enumerate(const std::wstring& root,
                     onError(lost);
                     return false;
                 }
-                onError({f.rel, L"Unable to enumerate directory", err});
+                onError({f.rel, L"Unable to enumerate directory", err, false,
+                         !f.rel.empty()});
             }
             if (onProgress) {
                 onProgress(totalFiles, totalDirs, totalBytes, f.rel);
@@ -200,7 +202,8 @@ bool Win32Enumerator::enumerate(const std::wstring& root,
                 onError(lost);
                 return false;
             }
-            onError({f.rel, L"Error while reading directory", loopErr});
+            onError({f.rel, L"Error while reading directory", loopErr, false,
+                     !f.rel.empty()});
         }
         if (onProgress) {
             onProgress(totalFiles, totalDirs, totalBytes, f.rel);

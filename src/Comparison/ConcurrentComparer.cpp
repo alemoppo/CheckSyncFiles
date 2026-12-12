@@ -121,17 +121,18 @@ ConcurrentComparer::Result ConcurrentComparer::runImpl(
     // notes need no locking.
     std::vector<std::wstring> notesA;
     std::vector<std::wstring> notesB;
+    std::vector<std::wstring> gapsA, gapsB;
 
     std::thread workerA([&] {
         if (sourceKind_ == SourceKind::FromIndex) {
             sourceStatus = runIndexWorker(table, sink, candidatesA);
         } else {
             sourceStatus = runEnumWorker(0, sourceSteps, table, sink, candidatesA, stateA,
-                                         notesA);
+                                         notesA, gapsA);
         }
     });
     std::thread workerB([&] {
-        destStatus = runEnumWorker(1, destSteps, table, sink, candidatesB, stateB, notesB);
+        destStatus = runEnumWorker(1, destSteps, table, sink, candidatesB, stateB, notesB, gapsB);
     });
     workerA.join();
     workerB.join();
@@ -142,6 +143,8 @@ ConcurrentComparer::Result ConcurrentComparer::runImpl(
     r.notes.reserve(notesA.size() + notesB.size());
     for (auto& n : notesA) r.notes.push_back(std::move(n));
     for (auto& n : notesB) r.notes.push_back(std::move(n));
+    r.gapDirs = std::move(gapsA);
+    r.gapDirs.insert(r.gapDirs.end(), gapsB.begin(), gapsB.end());
 
     const bool clean = sourceStatus == WorkerStatus::Success && destStatus == WorkerStatus::Success;
     ResultSet post; // results produced after both workers have stopped (missing/extra)
@@ -155,7 +158,7 @@ ConcurrentComparer::Result ConcurrentComparer::runImpl(
             FlushHashCandidates(candidatesA, 0, sink);
             FlushHashCandidates(candidatesB, 1, sink);
         }
-        finalizeMissingExtra(table, post);
+        finalizeMissingExtra(table, post, r.gapDirs);
     }
 
     // No submitted hash task may still be running when the sink is taken.
@@ -171,9 +174,9 @@ ConcurrentComparer::Result ConcurrentComparer::runImpl(
     }
 
     r.results = sink.take();
-    if (!clean) r.results.markIncomplete();
     r.results.stats += post.stats;
     for (FileResult& p : post.problems) r.results.problems.push_back(std::move(p));
+    if (!clean || !r.gapDirs.empty()) r.results.markIncomplete();
     sortProblems(r.results);
     activeTable_.store(nullptr, std::memory_order_release);
     return r;
@@ -296,7 +299,7 @@ void ConcurrentComparer::onError(const ScanError& err, ConcurrentSink& sink,
 ConcurrentComparer::WorkerStatus ConcurrentComparer::runEnumWorker(
     int side, const std::vector<EnumeratorStep>& steps, MatchTable& table,
     ConcurrentSink& sink, std::vector<ContentCandidate>& candidates, WorkerState& state,
-    std::vector<std::wstring>& notes) {
+    std::vector<std::wstring>& notes, std::vector<std::wstring>& gapDirs) {
     const std::wstring& root = (side == 0) ? sourceRoot_ : destRoot_;
     const std::wstring sideName = (side == 0) ? L"sorgente" : L"destinazione";
 
@@ -322,6 +325,7 @@ ConcurrentComparer::WorkerStatus ConcurrentComparer::runEnumWorker(
         switch (attempt.result) {
             case EnumAttemptResult::Finished:
                 flushErrors(attempt.errors, sink, root);
+                gapDirs.insert(gapDirs.end(), attempt.gapDirs.begin(), attempt.gapDirs.end());
                 table.setSideDone(side);
                 return WorkerStatus::Success;
             case EnumAttemptResult::Cancelled:
@@ -412,6 +416,11 @@ ConcurrentComparer::EnumAttempt ConcurrentComparer::runOneStep(
         out.result = EnumAttemptResult::Cancelled;
     } else if (ok && stagedErrors.empty()) {
         out.result = EnumAttemptResult::Finished;
+    } else if (!stagedErrors.empty() &&
+               std::all_of(stagedErrors.begin(), stagedErrors.end(),
+                           [](const ScanError& e) { return e.subtreeOnly && !e.lostDevice; })) {
+        out.result = EnumAttemptResult::Finished;
+        for (const auto& e : stagedErrors) out.gapDirs.push_back(e.path);
     } else {
         out.result = emitted ? EnumAttemptResult::FailedWithEntries
                              : EnumAttemptResult::FailedEmpty;
@@ -452,14 +461,30 @@ ConcurrentComparer::WorkerStatus ConcurrentComparer::runIndexWorker(
                                                               : WorkerStatus::Success;
 }
 
-void ConcurrentComparer::finalizeMissingExtra(MatchTable& table, ResultSet& out) {
+void ConcurrentComparer::finalizeMissingExtra(MatchTable& table, ResultSet& out,
+                                               const std::vector<std::wstring>& gapDirs) {
     auto remaining = table.remaining();
+    std::vector<std::wstring> foldedGaps;
+    foldedGaps.reserve(gapDirs.size());
+    for (const auto& gap : gapDirs) foldedGaps.push_back(pathutil::FoldForCompare(gap));
+    const auto underGap = [&](const std::wstring& rel) {
+        const auto key = pathutil::FoldForCompare(rel);
+        for (const auto& gap : foldedGaps) {
+            if (key == gap || (key.size() > gap.size() &&
+                key.compare(0, gap.size(), gap) == 0 && key[gap.size()] == L'\\')) return true;
+        }
+        return false;
+    };
 
     std::vector<std::pair<std::wstring, FileEntry>> sourceItems;
     std::vector<std::pair<std::wstring, FileEntry>> destItems;
     sourceItems.reserve(remaining.size());
     destItems.reserve(remaining.size());
     for (auto& kv : remaining) {
+        if (underGap(kv.second.relativePath)) {
+            ++out.stats.suppressedUnderGaps;
+            continue;
+        }
         std::wstring key = CanonicalKey(kv.second.relativePath, caseSensitive_);
         if (kv.first == 0) {
             sourceItems.emplace_back(std::move(key), std::move(kv.second));

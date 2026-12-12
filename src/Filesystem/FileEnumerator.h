@@ -19,6 +19,7 @@ struct ScanError {
     // scanning. The enumerator stops afterwards: continuing would only produce
     // more noise. The caller should surface this and let the user re-attach.
     bool lostDevice = false;
+    bool subtreeOnly = false; // only this non-root directory's listing is unknown
 };
 
 // Interface implemented by all enumeration back-ends:

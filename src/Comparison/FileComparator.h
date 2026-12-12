@@ -76,7 +76,7 @@ public:
 
 private:
     void classifyMatched(FileEntry& src, FileEntry& dst, ResultSet& out);
-    void recordMissing(ResultSet& out);
+    void recordMissing(ResultSet& out, const std::vector<std::wstring>& gaps);
 
     FileIndex& source_;
     ScanMode mode_;
