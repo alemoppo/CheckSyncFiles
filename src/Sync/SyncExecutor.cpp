@@ -64,14 +64,16 @@ SyncActionResult RunCopy(const SyncPlan& plan, const SyncAction& a,
                          const std::atomic_bool* cancel) {
     std::wstring err;
     if (!EnsureParentDirs(plan, dstAbs, err)) return Fail(a.op, a.relativePath, err);
-    if (!CopyFileStaged(plan.sourceRoot, srcAbs, plan.destRoot, dstAbs, a, cancel, err)) {
-        const DWORD code = GetLastError();
-        if (IsCancelCode(code, cancel)) {
-            SyncActionResult r = Fail(a.op, a.relativePath, err);
+    uint32_t winError = 0;
+    if (!CopyFileStaged(plan.sourceRoot, srcAbs, plan.destRoot, dstAbs, a, cancel, err,
+                        &winError)) {
+        SyncActionResult r = Fail(a.op, a.relativePath, err);
+        r.winError = winError;
+        if (IsCancelCode(winError, cancel)) {
             r.cancelled = true;
             return r;
         }
-        return Fail(a.op, a.relativePath, err);
+        return r;
     }
     return Done(a.op, a.relativePath);
 }
@@ -203,12 +205,11 @@ SyncReport ExecutePlan(const SyncPlan& plan, const std::atomic_bool* cancel,
             case SyncOp::FileCopy:
             case SyncOp::FileReplace: {
                 SyncActionResult r = RunCopy(plan, a, srcAbs, dstAbs, cancel);
-                const DWORD code = GetLastError();
                 if (r.cancelled) {
                     abortRemaining(i, true, false, L"interrotta dall'utente");
                     return report;
                 }
-                if (!r.ok && IsDiskFullCode(code)) {
+                if (!r.ok && IsDiskFullCode(r.winError)) {
                     finishItem(std::move(r));
                     abortRemaining(i + 1, /*cancelled=*/true, /*diskFull=*/true,
                                    L"interrotta: disco pieno");

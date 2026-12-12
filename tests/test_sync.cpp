@@ -792,10 +792,13 @@ TEST("sync-exec: failed copy is reported, no target created", [] {
     SyncAction action;
     action.source = SyncEntry(false, ReparseKind::None, 4, 0);
     std::wstring err;
+    uint32_t winError = 0;
     const bool ok =
-        CopyFileStaged(a, a + L"\\src.txt", b, b + L"\\dst.txt", action, nullptr, err);
+        CopyFileStaged(a, a + L"\\src.txt", b, b + L"\\dst.txt", action, nullptr, err,
+                       &winError);
     CloseHandle(hold);
     CHECK(!ok);
+    CHECK(winError != ERROR_SUCCESS);
     CHECK(!err.empty());
     CHECK(!fs::exists(b + L"\\dst.txt"));
 });

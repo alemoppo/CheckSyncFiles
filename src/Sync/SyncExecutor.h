@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <vector>
@@ -16,6 +17,7 @@ struct SyncActionResult {
     bool ok = false;
     bool skipped = false;   // safe no-op: shared content, already converged, ...
     bool cancelled = false; // user cancel or disk-full abort
+    uint32_t winError = 0;  // captured by the failing filesystem operation
     std::wstring message;   // details for failures / notable no-ops
 };
 

@@ -179,7 +179,14 @@ bool MatchesDigest(const std::wstring& file, const SyncEntry& entry,
 bool CopyFileStaged(const std::wstring& srcRoot, const std::wstring& srcAbs,
                     const std::wstring& dstRoot, const std::wstring& dstAbs,
                     const SyncAction& action, const std::atomic_bool* cancel,
-                    std::wstring& error) {
+                    std::wstring& error, uint32_t* winError) {
+    // Destroyed last, after all handles and temporary cleanup. Each failure
+    // path restores its original code with SetLastError before returning.
+    struct CaptureError {
+        uint32_t* out;
+        ~CaptureError() { if (out) *out = GetLastError(); }
+    } capture{winError};
+    if (winError) *winError = ERROR_SUCCESS;
     const auto unchanged = [&] {
         return CheckParentChain(srcRoot, srcAbs).empty() &&
                CheckParentChain(dstRoot, dstAbs).empty() &&
