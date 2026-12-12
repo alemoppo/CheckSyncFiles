@@ -203,12 +203,13 @@ Layout ComputeLayout(int W, int H) {
                     static_cast<float>(kBrowseW), static_cast<float>(kFieldH)};
 
     L.startBtn = {static_cast<float>(kMargin), static_cast<float>(L.y5), 120.0f, 30.0f};
-    // "Salva progressi" checkbox: 16px box + 8px gap + the 100px label, plus
-    // a little padding; the buttons after it shift right by the 12px net
-    // width (132 vs the old 120px SESSIONE button). Right edge (984) stays
-    // inside the 1000px window.
+    // "Salva progressi" checkbox: two-line control (16px box on top, label
+    // below) so the full 15px string fits in the 132px footprint instead of
+    // being cut off beside the box. Height 40 reaches yCkpt (y5 + 40), so the
+    // label below the box stays clickable too; the buttons after it keep
+    // their positions.
     L.saveProgChk = {static_cast<float>(kMargin + 130), static_cast<float>(L.y5), 132.0f,
-                     30.0f};
+                     40.0f};
     L.snapBtn = {static_cast<float>(kMargin + 272), static_cast<float>(L.y5), 120.0f, 30.0f};
     L.exportBtn = {static_cast<float>(kMargin + 402), static_cast<float>(L.y5), 120.0f, 30.0f};
     L.caricaBtn = {static_cast<float>(kMargin + 532), static_cast<float>(L.y5), 150.0f, 30.0f};
@@ -2690,8 +2691,8 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
     const bool overSaveChk = !running && hit(static_cast<int>(mx), static_cast<int>(my),
                                              L.saveProgChk);
     {
-        const int bx = static_cast<int>(L.saveProgChk.x) + 8;
-        const int by = static_cast<int>(L.saveProgChk.y) + 7; // 16px box, centred in the row
+        const int bx = static_cast<int>(L.saveProgChk.x) + 6;
+        const int by = static_cast<int>(L.saveProgChk.y) + 1; // box high, label below
         constexpr int kBox = 16;
         if (running) {
             FillRect(renderer_, bx, by, kBox, kBox, kCheckDisFill);
@@ -2719,9 +2720,9 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
                                static_cast<float>(bx + kBox - 3), static_cast<float>(by + 3));
             }
         }
-        DrawTextVCenter(renderer_, fontBody_, "Salva progressi", bx + kBox + 8,
-                        static_cast<int>(L.saveProgChk.y), static_cast<int>(L.saveProgChk.h),
-                        running ? kTextLo : kTextHi);
+        // Second line under the box: 107px at 15px, fits the 132px control.
+        DrawText(renderer_, fontBody_, "Salva progressi", bx, by + kBox + 1,
+                 running ? kTextLo : kTextHi);
     }
     // ---- Button RIPRENDI (arm resume) ----
     const bool overResume = !running && hit(static_cast<int>(mx), static_cast<int>(my),
@@ -3058,7 +3059,7 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
                                   ? "Salvataggio dei progressi attivo nel file " +
                                         ToUtf8(BaseName(st.sessionOut)) +
                                         ". Riclicca per disattivarlo."
-                                  : "Arma il salvataggio dei progressi della scansione su file, "
+                                  : "Attiva il salvataggio dei progressi della scansione su file, "
                                     "per riprenderla dopo con RIPRENDI.";
                     break;
                 case 3:

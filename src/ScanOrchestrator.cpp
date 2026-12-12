@@ -189,7 +189,7 @@ void ScanOrchestrator::clearSnapshot() {
 void ScanOrchestrator::setSessionOut(std::wstring base) {
     std::lock_guard<std::mutex> lk(mtx_);
     sessionOut_ = session::StripSessionSuffix(std::move(base));
-    statusNote_ = L"Sessione armata: salvataggio a fine scansione.";
+    statusNote_ = L"Sessione attivata: salvataggio a fine scansione.";
 }
 
 void ScanOrchestrator::clearSessionOut() {
@@ -247,7 +247,7 @@ void ScanOrchestrator::loadResumeSession(std::wstring file) {
     useResume_ = true;
     useSnapshot_ = false; // mutually exclusive modes
     snapshotFile_.clear();
-    statusNote_ = L"Ripresa armata: le righe invariate saranno riusate." + warnings;
+    statusNote_ = L"Ripresa attivata: le righe invariate saranno riusate." + warnings;
 }
 
 void ScanOrchestrator::clearResume() {
