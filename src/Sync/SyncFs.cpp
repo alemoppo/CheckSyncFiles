@@ -180,13 +180,12 @@ bool CopyFileStaged(const std::wstring& srcRoot, const std::wstring& srcAbs,
                     const std::wstring& dstRoot, const std::wstring& dstAbs,
                     const SyncAction& action, const std::atomic_bool* cancel,
                     std::wstring& error, uint32_t* winError) {
-    // Destroyed last, after all handles and temporary cleanup. Each failure
-    // path restores its original code with SetLastError before returning.
-    struct CaptureError {
-        uint32_t* out;
-        ~CaptureError() { if (out) *out = GetLastError(); }
-    } capture{winError};
     if (winError) *winError = ERROR_SUCCESS;
+    const auto fail = [&](DWORD code) {
+        if (winError) *winError = code;
+        SetLastError(code);
+        return false;
+    };
     const auto unchanged = [&] {
         return CheckParentChain(srcRoot, srcAbs).empty() &&
                CheckParentChain(dstRoot, dstAbs).empty() &&
@@ -195,8 +194,7 @@ bool CopyFileStaged(const std::wstring& srcRoot, const std::wstring& srcAbs,
     if (!action.source.present || action.source.kind != ReparseKind::None ||
         action.source.isDir || !unchanged() || WasCancelled(cancel)) {
         error = L"copia interrotta o percorsi modificati: " + dstAbs;
-        SetLastError(WasCancelled(cancel) ? ERROR_REQUEST_ABORTED : ERROR_INVALID_DATA);
-        return false;
+        return fail(WasCancelled(cancel) ? ERROR_REQUEST_ABORTED : ERROR_INVALID_DATA);
     }
     // Hold off writers and renames while copying a regular source.
     const std::wstring src = Prefixed(srcAbs);
@@ -205,16 +203,14 @@ bool CopyFileStaged(const std::wstring& srcRoot, const std::wstring& srcAbs,
     if (reader == INVALID_HANDLE_VALUE) {
         const DWORD code = GetLastError();
         error = L"apertura sorgente fallita: " + srcAbs;
-        SetLastError(code);
-        return false;
+        return fail(code);
     }
     ScopedHandle guard{reader};
     uint64_t nonce = 0;
     if (BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&nonce), sizeof nonce,
                         BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
         error = L"creazione nome temporaneo fallita";
-        SetLastError(ERROR_GEN_FAILURE);
-        return false;
+        return fail(ERROR_GEN_FAILURE);
     }
     const auto temp = dstAbs.substr(0, dstAbs.find_last_of(L'\\') + 1) +
                       L".bvtmp_" + std::to_wstring(nonce);
@@ -225,16 +221,14 @@ bool CopyFileStaged(const std::wstring& srcRoot, const std::wstring& srcAbs,
         const DWORD code = GetLastError();
         error = L"copia temporanea fallita (codice " + std::to_wstring(code) + L"): " + srcAbs;
         // A collision is not ours to clean up. PROGRESS_CANCEL removes the partial copy.
-        SetLastError(code);
-        return false;
+        return fail(code);
     }
     const auto discard = [&](DWORD code) {
         if (CheckParentChain(dstRoot, temp).empty() && StatLiveKind(temp) == LiveKind::File) {
             SetFileAttributesW(tmp.c_str(), FILE_ATTRIBUTE_NORMAL);
             if (!DeleteFileW(tmp.c_str())) error += L"; temporaneo residuo: " + temp;
         }
-        SetLastError(code);
-        return false;
+        return fail(code);
     };
     if (!PreserveTimesAndAttrs(reader, tmp, error)) return discard(GetLastError());
     // The full digest (when available) also catches edits with restored mtimes.

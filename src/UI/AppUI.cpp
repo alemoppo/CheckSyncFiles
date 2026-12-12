@@ -2405,6 +2405,7 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
     if (!st.resultsReady) {
         standbyDone_ = false;
     } else if (standbyAfterRun_ && !standbyDone_ && st.sourceOk && st.destinationOk &&
+               uiResults_.enumerationComplete &&
                !st.cancelled) {
         standbyDone_ = true;
         SuspendOnce();
@@ -2807,7 +2808,8 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
         }
     } else if (st.resultsReady && st.cancelled) {
         status = L"Scansione interrotta dall'utente.";
-    } else if (st.resultsReady && (!st.sourceOk || !st.destinationOk)) {
+    } else if (st.resultsReady && (!st.sourceOk || !st.destinationOk ||
+                                   !uiResults_.enumerationComplete)) {
         // A side failed or was only partially scanned: the run is NOT complete,
         // so it must never be presented as a successful comparison.
         status = L"Scansione incompleta: una o entrambe le radici non sono state "

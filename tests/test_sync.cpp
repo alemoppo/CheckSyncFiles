@@ -828,6 +828,22 @@ TEST("sync-exec: failed copy is reported, no target created", [] {
     CHECK(!fs::exists(b + L"\\dst.txt"));
 });
 
+TEST("sync-copy: explicit error survives cleanup and distinguishes cancellation", [] {
+    const std::wstring a = MakeTempDir();
+    const std::wstring b = MakeTempDir();
+    SyncAction action;
+    std::wstring error;
+    uint32_t code = 0;
+    std::atomic_bool cancelled{false};
+    CHECK(!CopyFileStaged(a, a + L"\\missing", b, b + L"\\dst", action,
+                          &cancelled, error, &code));
+    CHECK_EQ(code, static_cast<uint32_t>(ERROR_INVALID_DATA));
+    cancelled.store(true);
+    CHECK(!CopyFileStaged(a, a + L"\\missing", b, b + L"\\dst", action,
+                          &cancelled, error, &code));
+    CHECK_EQ(code, static_cast<uint32_t>(ERROR_REQUEST_ABORTED));
+});
+
 TEST("sync-orchestrator: requestSync runs the plan on a worker", [] {
     const std::wstring a = MakeTempDir();
     const std::wstring b = MakeTempDir();

@@ -951,9 +951,17 @@ ScanReport ScanController::run(const ScanOptions& options) {
                 report.destinationOk =
                     cr.destinationStatus == ConcurrentComparer::WorkerStatus::Success;
                 report.results = std::move(cr.results);
-                for (FileResult& p : plan.reusedProblems)
-                    report.results.problems.push_back(std::move(p));
-                report.results.stats += plan.reusedStats;
+                report.listingGaps += cr.gapDirs.size();
+                if (cr.gapDirs.empty()) {
+                    for (FileResult& p : plan.reusedProblems)
+                        report.results.problems.push_back(std::move(p));
+                    report.results.stats += plan.reusedStats;
+                } else {
+                    report.usedSession = false;
+                    report.sessionReused = 0;
+                    report.notes.push_back(L"resume non disponibile: cartelle non leggibili");
+                    report.results.markIncomplete();
+                }
                 SortResultProblems(report.results, caseSensitive_);
                 report.secondsHashing += compareHashSeconds;
                 report.hashCacheHits += comparer.cacheHits();
