@@ -54,6 +54,7 @@ private:
     bool init();
     void shutdown();
     void processEvents();
+    void updateUi(const bv::ScanOrchestrator::UiSnapshot& st);
     void render(const bv::ScanOrchestrator::UiSnapshot& st);
 
     void OnMouseDown(int mx, int my);

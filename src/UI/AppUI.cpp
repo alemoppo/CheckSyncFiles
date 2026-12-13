@@ -893,20 +893,26 @@ int AppUI::run() {
     // The orchestrator notifies us on progress; the flag triggers a repaint.
     orch_.setProgressCallback([this] { dirty_.store(true); });
 
+    const auto windowVisible = [this] {
+        return (SDL_GetWindowFlags(window_) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN)) == 0;
+    };
+    bool wasVisible = false;
     while (!quit_) {
         processEvents();
+        if (quit_) break;
 
-        // The indeterminate progress bar animates continuously while running,
-        // so keep repainting during a scan. Otherwise only repaint on demand
-        // (state changes set dirty_) so an idle window costs ~0% GPU.
-        bv::ScanOrchestrator::UiSnapshot st = orch_.snapshot();
-        if (st.running) dirty_.store(true);
-        // Hover tooltips appear after a short delay even when the mouse is
-        // perfectly still: keep polling while one is pending.
-        if (tipPending_) dirty_.store(true);
-        if (dirty_.load()) {
+        // Consume pending updates before reading the snapshot so notifications
+        // arriving during this iteration still wake the next one.
+        const bool changed = dirty_.exchange(false);
+        const auto st = orch_.snapshot();
+        if (changed) updateUi(st);
+
+        // Report handling can show a dialog and pump window events, so read
+        // visibility afterwards. Force a fresh frame on the first visible tick.
+        const bool visible = windowVisible();
+        if (visible && (changed || !wasVisible || st.running || tipPending_))
             render(st);
-        }
+        wasVisible = visible;
         SDL_Delay(10);
     }
 
@@ -984,6 +990,10 @@ void AppUI::processEvents() {
             case SDL_EVENT_QUIT:
                 quit_ = true;
                 orch_.stop(); // let the worker wind down before the join
+                break;
+            case SDL_EVENT_WINDOW_EXPOSED:
+            case SDL_EVENT_WINDOW_RESTORED:
+                dirty_ = true;
                 break;
             case SDL_EVENT_WINDOW_RESIZED:
                 winW_ = ev.window.data1;
@@ -2388,15 +2398,9 @@ std::vector<const bv::FileResult*> AppUI::FilteredRows() const {
     return rows;
 }
 
-void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
-    SDL_SetRenderDrawColor(renderer_, kBg.r, kBg.g, kBg.b, kBg.a);
-    SDL_RenderClear(renderer_);
-
+void AppUI::updateUi(const bv::ScanOrchestrator::UiSnapshot& st) {
     syncResultsCache(st);
-    // Fold in a finished single-file re-verification, if any. Same frame,
-    // same main thread: no race with the list draw below.
     PollSingleVerify();
-    // Fold in a finished sync report: retire converged rows, show the summary.
     PollSyncReport();
 
     // Standby-after-run: fire once per successfully completed scan. Cancelled
@@ -2411,28 +2415,29 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
         SuspendOnce();
     }
 
-    const Layout L = ComputeLayout(winW_, winH_);
-
-    const bool running = st.running;
-    const ScanProgress& progress = st.progress;
-    const unsigned int threadCountUsed = st.threadCountUsed;
-    const std::wstring& statusNote = st.statusNote;
-
-    // Live clock / byte rate for the running operation, drawn on the dedicated
-    // footer row (metricsY) so it never collides with the status line.
-    std::wstring footerMetrics;
-
-    // Arm the live clock on the first frame that observes the run, and reset it
-    // as soon as the run ends so a later run starts from zero again.
-    if (running) {
+    // Keep the live clock up to date even if frames are skipped.
+    if (st.running) {
         if (!runStarted_) {
             runStarted_ = true;
             runStartTicks_ = SDL_GetTicks();
             lastLiveBytes_ = 0;
         }
+        if (st.progress.bytes > 0) lastLiveBytes_ = st.progress.bytes;
     } else {
         runStarted_ = false;
     }
+}
+
+void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
+    SDL_SetRenderDrawColor(renderer_, kBg.r, kBg.g, kBg.b, kBg.a);
+    SDL_RenderClear(renderer_);
+
+    const Layout L = ComputeLayout(winW_, winH_);
+    const bool running = st.running;
+    const ScanProgress& progress = st.progress;
+    const unsigned int threadCountUsed = st.threadCountUsed;
+    const std::wstring& statusNote = st.statusNote;
+    std::wstring footerMetrics;
 
     // Title
     DrawText(renderer_, fontBold_, "Backup Verifier — Verifica backup (sola lettura)",
@@ -2795,7 +2800,6 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
             status += L"  [" + shortP + L"]";
         }
         if (runStarted_) {
-            if (progress.bytes > 0) lastLiveBytes_ = progress.bytes;
             const double elapsed = (SDL_GetTicks() - runStartTicks_) / 1000.0;
             footerMetrics = L"Tempo: " + FormatHms(elapsed);
             const uint64_t items = progress.files + progress.dirs;
@@ -3095,7 +3099,6 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
     DrawContextMenu();
 
     SDL_RenderPresent(renderer_);
-    dirty_.store(false);
 }
 
 void AppUI::DrawTimings(int yList, int listBottom, const bv::ScanOrchestrator::UiSnapshot& st) {
