@@ -160,6 +160,40 @@ TEST("safety: partial Win32 listings cannot authorize a full or selected sync", 
     }
 });
 
+TEST("safety: junction root can be scanned but cannot be synchronized", [] {
+    const auto work = MakeTempDir(), target = MakeTempDir(), dest = MakeTempDir();
+    const auto link = work + L"\\root";
+    CHECK(WriteFileBytes(target + L"\\item", "a", 1));
+    std::wstring err;
+    if (!CreateLink(link, target, ReparseKind::Junction, err)) {
+        std::cout << "  (junction unavailable, skipped)\n";
+        return;
+    }
+    ScanController controller(false);
+    for (auto backend : {EnumeratorBackend::Win32, EnumeratorBackend::Auto}) {
+        ScanOptions opts;
+        opts.source = target;
+        opts.destination = dest;
+        opts.backend = backend;
+        opts.mode = ScanMode::Size;
+        const auto direct = controller.run(opts);
+        opts.source = link;
+        const auto linked = controller.run(opts);
+        CHECK(linked.sourceOk && linked.destinationOk && linked.results.enumerationComplete);
+        CHECK_EQ(direct.results.stats.missingFiles, 1ull);
+        CHECK_EQ(linked.results.stats.missingFiles, direct.results.stats.missingFiles);
+        CHECK_EQ(linked.results.problems.size(), 1u);
+        const auto plan = BuildSyncPlan(linked.results, link, dest);
+        CHECK_EQ(plan.actions.size(), 1u);
+        const auto synced = ExecutePlan(plan, nullptr);
+        CHECK_EQ(synced.doneCount, 0u);
+        CHECK_EQ(synced.failedCount, 1u);
+        if (!synced.items.empty())
+            CHECK(synced.items.front().message.find(L"radice reparse point") != std::wstring::npos);
+        CHECK(!fs::exists(dest + L"\\item"));
+    }
+});
+
 TEST("safety: changed Extra survives explicit deletion and parent cleanup", [] {
     const auto a = MakeTempDir(), b = MakeTempDir();
     CHECK(fs::create_directory(b + L"\\sub"));

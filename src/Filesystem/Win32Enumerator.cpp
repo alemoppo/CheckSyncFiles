@@ -57,7 +57,8 @@ bool Win32Enumerator::enumerate(const std::wstring& root,
         const auto directory = pathutil::AddLongPathPrefix(f.abs);
         const DWORD attrs = GetFileAttributesW(directory.c_str());
         if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY) ||
-            (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) &&
+             (!f.rel.empty() || !allowReparseRoot_))) {
             const DWORD code = attrs == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_DIRECTORY;
             const bool lost = IsDeviceDisconnectError(code);
             onError({f.rel, L"Directory inaccessible, replaced or a reparse point", code,

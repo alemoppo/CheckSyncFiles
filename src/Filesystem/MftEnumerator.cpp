@@ -1062,7 +1062,7 @@ MftEnumerator::SubtreeStatus MftEnumerator::EnumerateWin32Subtree(
         }
     };
 
-    Win32Enumerator win32;
+    Win32Enumerator win32(/*allowReparseRoot=*/false);
     // The fallback subtree reports `listSeconds` through the same sink with
     // scan-root-relative keys (relPrefix = this directory).
     win32.setDirListSink(dirSink, relPrefix);
@@ -1291,8 +1291,17 @@ bool MftEnumerator::enumerate(const std::wstring& root,
     // Root directory file reference (record + sequence) from Win32.
     HANDLE hRoot = CreateFileW(pathutil::AddLongPathPrefix(normRoot).c_str(), 0,
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                               nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+                               nullptr, OPEN_EXISTING,
+                               FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                               nullptr);
     if (hRoot == INVALID_HANDLE_VALUE) { BVDBG("mft[2] cannot open root\\n"); return false; }
+    BY_HANDLE_FILE_INFORMATION rootAttributes{};
+    if (!GetFileInformationByHandle(hRoot, &rootAttributes) ||
+        !(rootAttributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        (rootAttributes.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        CloseHandle(hRoot);
+        return false; // Let Win32 resolve a user-selected junction or mount point.
+    }
     uint64_t rootRefWin = 0;
     {
         FILE_ID_INFO fid = {};

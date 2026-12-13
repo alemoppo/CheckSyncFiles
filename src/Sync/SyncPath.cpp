@@ -49,9 +49,11 @@ std::wstring CheckParentChain(const std::wstring& root, const std::wstring& abs,
     const std::wstring nRoot = pathutil::NormalizeRoot(root);
     if (nRoot.empty()) return L"percorso fuori radice";
     const DWORD rootAttrs = GetFileAttributesW(pathutil::AddLongPathPrefix(nRoot).c_str());
-    if (rootAttrs == INVALID_FILE_ATTRIBUTES || !(rootAttrs & FILE_ATTRIBUTE_DIRECTORY) ||
-        (rootAttrs & FILE_ATTRIBUTE_REPARSE_POINT))
-        return L"radice non accessibile o reparse point: " + nRoot;
+    if (rootAttrs == INVALID_FILE_ATTRIBUTES || !(rootAttrs & FILE_ATTRIBUTE_DIRECTORY))
+        return L"radice non accessibile: " + nRoot;
+    if (rootAttrs & FILE_ATTRIBUTE_REPARSE_POINT)
+        return L"radice reparse point (junction, symlink o mount point) non supportata "
+               L"per la sincronizzazione: " + nRoot;
     if (pathutil::FoldForCompare(abs) == pathutil::FoldForCompare(nRoot)) {
         return {}; // the root itself: no intermediate components to check
     }
