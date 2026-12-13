@@ -33,6 +33,8 @@ struct SyncReport {
 // (done, total, currentRel) progress callback, called on the worker thread.
 using SyncProgressFn = std::function<void(size_t, size_t, const std::wstring&)>;
 
+bool IsDiskFullCode(uint32_t code);
+
 // Executes every action in plan order on the calling thread (the orchestrator
 // runs this on its worker). Error policy: independent failures are collected
 // and execution continues; user cancel and disk-full stop the plan (remaining

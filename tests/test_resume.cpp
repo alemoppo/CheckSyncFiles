@@ -478,6 +478,41 @@ TEST("version: cache and resume reject same-size edits with restored mtime", [] 
     }
 });
 
+TEST("version: schema 1 session loads and rehashes Content rows without versions", [] {
+    TempDir tmp;
+    ScanOptions opts;
+    opts.source = tmp.path + L"\\a";
+    opts.destination = tmp.path + L"\\b";
+    opts.backend = EnumeratorBackend::Win32;
+    opts.mode = ScanMode::Content;
+    opts.sessionOut = tmp.path + L"\\current";
+    fs::create_directory(opts.source);
+    fs::create_directory(opts.destination);
+    CHECK(WriteText(opts.source + L"\\item", "same"));
+    CHECK(WriteText(opts.destination + L"\\item", "same"));
+    ScanController controller(false);
+    CHECK(controller.run(opts).sessionSaved);
+    ScanSession legacy;
+    CHECK(LoadSession(opts.sessionOut, legacy).ok);
+    CHECK_EQ(legacy.journal.size(), 1u);
+    legacy.schemaVersion = 1;
+    for (auto& row : legacy.journal) {
+        row.versionA = {};
+        row.versionB = {};
+    }
+    std::wstring error;
+    opts.resumeFrom = tmp.path + L"\\legacy";
+    opts.sessionOut.clear();
+    CHECK(SaveSession(opts.resumeFrom, legacy, error));
+    ScanSession loaded;
+    CHECK(LoadSession(opts.resumeFrom, loaded).ok);
+    CHECK_EQ(loaded.schemaVersion, 1u);
+    const auto resumed = controller.run(opts);
+    CHECK(resumed.usedSession && resumed.results.enumerationComplete);
+    CHECK_EQ(resumed.sessionReused, 0u);
+    CHECK_EQ(resumed.results.stats.identicalFiles, 1u);
+});
+
 TEST("version: a snapshot never attaches a newer digest to old enumeration metadata", [] {
     TempDir tmp;
     const auto file = tmp.path + L"\\item";

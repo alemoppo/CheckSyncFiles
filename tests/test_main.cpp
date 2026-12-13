@@ -749,6 +749,7 @@ TEST("access denied subdirectory is reported and scan continues", [] {
         if (f) { fputs("s", f); fclose(f); }
     }
 
+    const auto baseline = RunScan(dir + L"\\src", dir + L"\\dst", ScanMode::Presence);
     if (!DenyListAccess(denied)) {
         std::cout << "  (icacls non disponibile, test saltato)\n";
         RestoreAccess(denied);
@@ -760,6 +761,17 @@ TEST("access denied subdirectory is reported and scan continues", [] {
     CHECK_EQ(r.results.stats.accessDenied, 1ull);
     // a.txt at the root still compared: the scan continued past the error.
     CHECK_EQ(r.results.stats.identicalFiles, 4ull);
+    const auto outside = [](const ResultSet& results) {
+        std::set<std::pair<std::wstring, Status>> rows;
+        for (const auto& row : results.problems) {
+            if ((row.status == Status::Missing || row.status == Status::Extra) &&
+                row.relativePath != L"denied" && row.relativePath.rfind(L"denied\\", 0) != 0)
+                rows.emplace(row.relativePath, row.status);
+        }
+        return rows;
+    };
+    CHECK(!outside(baseline.results).empty());
+    CHECK(outside(r.results) == outside(baseline.results));
 });
 
 TEST("stress: 5000 files across 100 directories", [] {
@@ -3423,6 +3435,41 @@ TEST("cache: second run reuses stored hashes without re-reading", [] {
     std::wstring err;
     hashing::HashCache loaded(cache, err);
     CHECK_MSG(loaded.size() > 0, "cache reloaded from disk");
+});
+
+TEST("cache: discard legacy keys and reject CRC errors or trailing bytes", [] {
+    const auto file = MakeTempDir() + L"\\versions.bin";
+    std::wstring err;
+    hashing::HashCache cache(file, err);
+    cache.Store(L"C:\\file", 1, 2, {}, 100, PartialPattern::Edges, FileVersion{3, 4, 5});
+    CHECK(cache.Save(err));
+    const auto valid = ReadFileBytes(file);
+    CHECK(valid.size() > 16);
+    if (valid.size() <= 16) return;
+    for (char version : {1, 2}) {
+        auto legacy = valid;
+        legacy[4] = version;
+        CHECK(WriteFileBytes(file, legacy.data(), legacy.size()));
+        hashing::HashCache ignored(file, err);
+        CHECK(err.empty());
+        CHECK_EQ(ignored.size(), 0u);
+    }
+    for (bool trailingByte : {false, true}) {
+        auto damaged = valid;
+        if (trailingByte) damaged.push_back('\0');
+        else damaged.back() ^= 1;
+        CHECK(WriteFileBytes(file, damaged.data(), damaged.size()));
+        hashing::HashCache rejected(file, err);
+        CHECK(err.find(L"danneggiata") != std::wstring::npos);
+        CHECK_EQ(rejected.size(), 0u);
+    }
+});
+
+TEST("version: missing files and unusable identities never validate", [] {
+    const auto file = MakeTempDir() + L"\\item";
+    CHECK(WriteFileBytes(file, "x", 1));
+    CHECK(!hashing::SameFileVersion(file, 1, 0, {}));
+    CHECK(!hashing::SameFileVersion(file + L".absent", 1, 0, FileVersion{1, 2, 3}));
 });
 
 TEST("cache: persistence round-trip preserves digests and key semantics", [] {

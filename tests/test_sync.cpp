@@ -160,6 +160,13 @@ TEST("safety: partial Win32 listings cannot authorize a full or selected sync", 
     }
 });
 
+TEST("sync: both Windows disk-full codes request a plan abort", [] {
+    CHECK(IsDiskFullCode(ERROR_DISK_FULL));
+    CHECK(IsDiskFullCode(ERROR_HANDLE_DISK_FULL));
+    CHECK(!IsDiskFullCode(ERROR_ACCESS_DENIED));
+    CHECK(!IsDiskFullCode(ERROR_SUCCESS));
+});
+
 TEST("safety: junction root can be scanned but cannot be synchronized", [] {
     const auto work = MakeTempDir(), target = MakeTempDir(), dest = MakeTempDir();
     const auto link = work + L"\\root";

@@ -9,14 +9,15 @@
 
 namespace bv {
 namespace sync {
+
+bool IsDiskFullCode(uint32_t code) {
+    return code == ERROR_DISK_FULL || code == ERROR_HANDLE_DISK_FULL;
+}
+
 namespace {
 
 bool WasCancelled(const std::atomic_bool* cancel) {
     return cancel && cancel->load(std::memory_order_relaxed);
-}
-
-bool IsDiskFullCode(DWORD code) {
-    return code == ERROR_DISK_FULL || code == ERROR_HANDLE_DISK_FULL;
 }
 
 bool IsCancelCode(DWORD code, const std::atomic_bool* cancel) {
