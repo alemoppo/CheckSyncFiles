@@ -12,9 +12,9 @@ namespace {
 constexpr uint32_t kWinErrorAccessDenied = 5; // ERROR_ACCESS_DENIED
 
 bool UnderGap(const std::wstring& rel, const std::vector<std::wstring>& gaps) {
+    if (gaps.empty()) return false;
     const auto key = pathutil::FoldForCompare(rel);
-    for (const auto& gap : gaps) {
-        const auto folded = pathutil::FoldForCompare(gap);
+    for (const auto& folded : gaps) {
         if (key == folded || (key.size() > folded.size() &&
             key.compare(0, folded.size(), folded) == 0 && key[folded.size()] == L'\\'))
             return true;
@@ -76,7 +76,8 @@ bool FileComparator::run(const std::wstring& destRoot,
         },
          [&](const ScanError& err) {
             out.enumerationComplete = false;
-            if (err.subtreeOnly && !err.lostDevice) gaps.push_back(err.path);
+            if (err.subtreeOnly && !err.lostDevice)
+                gaps.push_back(pathutil::FoldForCompare(err.path));
             else unknownExtent = true;
             FileResult r;
             r.isDirectory = true; // errors occur on directories we cannot read

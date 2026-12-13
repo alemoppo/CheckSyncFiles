@@ -844,7 +844,6 @@ ScanReport ScanController::run(const ScanOptions& options) {
                 SortResultProblems(report.results, caseSensitive_);
                 report.destinationOk = true;
             } else {
-                const auto reusableForGap = sessionReusedEntries;
                 ThreadPool hashPool(mode == ScanMode::Content ? resolveHashThreads() : 0);
                 if (mode == ScanMode::Content)
                     report.hashThreadsUsed = hashPool.threadCount();
@@ -868,7 +867,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
                 if (checkpointOn) {
                     // Reused rows enter the pending queue so the incremental
                     // final save contains the whole journal.
-                    checkpointPending = std::move(sessionReusedEntries);
+                    checkpointPending = sessionReusedEntries;
                     checkpointStats = plan.reusedStats;
                     checkpointUsed = true;
                     checkpointStop.store(false, std::memory_order_relaxed);
@@ -958,10 +957,13 @@ ScanReport ScanController::run(const ScanOptions& options) {
                         report.results.problems.push_back(std::move(p));
                     report.results.stats += plan.reusedStats;
                 } else {
+                    std::vector<std::wstring> foldedGaps;
+                    foldedGaps.reserve(cr.gapDirs.size());
+                    for (const auto& gap : cr.gapDirs)
+                        foldedGaps.push_back(pathutil::FoldForCompare(gap));
                     const auto underGap = [&](const std::wstring& path) {
                         const auto folded = pathutil::FoldForCompare(path);
-                        for (const auto& gap : cr.gapDirs) {
-                            const auto g = pathutil::FoldForCompare(gap);
+                        for (const auto& g : foldedGaps) {
                             if (folded == g || (folded.size() > g.size() &&
                                 folded.compare(0, g.size(), g) == 0 && folded[g.size()] == L'\\'))
                                 return true;
@@ -970,7 +972,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
                     };
                     Stats retained;
                     report.sessionReused = 0;
-                    for (const auto& entry : reusableForGap) {
+                    for (const auto& entry : sessionReusedEntries) {
                         if (underGap(entry.relativePath)) continue;
                         FileEntry a, b;
                         const bool hasA = sourceIndex.find(entry.relativePath, a);

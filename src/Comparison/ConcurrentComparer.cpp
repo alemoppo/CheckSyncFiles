@@ -481,7 +481,7 @@ void ConcurrentComparer::finalizeMissingExtra(MatchTable& table, ResultSet& out,
     sourceItems.reserve(remaining.size());
     destItems.reserve(remaining.size());
     for (auto& kv : remaining) {
-        if (underGap(kv.second.relativePath)) {
+        if (!foldedGaps.empty() && underGap(kv.second.relativePath)) {
             ++out.stats.suppressedUnderGaps;
             continue;
         }
