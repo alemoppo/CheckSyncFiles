@@ -768,6 +768,12 @@ void ScanOrchestrator::workerThread(ScanOptions options) {
         } else {
             statusNote_.clear();
         }
+        if (report.listingGaps) {
+            if (!statusNote_.empty()) statusNote_ += L" ";
+            statusNote_ += std::to_wstring(report.listingGaps) + L" cartelle non leggibili: " +
+                           std::to_wstring(results_.stats.suppressedUnderGaps) +
+                           L" voci Missing/Extra escluse, sincronizzazione bloccata.";
+        }
         // Journal health warnings ride along any resumed run (a damaged tail
         // or a .prev fallback never stops the resume: unseen paths are
         // re-verified, but the user must know about it).

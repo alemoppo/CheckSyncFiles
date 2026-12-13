@@ -3111,11 +3111,17 @@ TEST("export: json escaping and no BOM", [] {
 
     const std::wstring file = MakeTempDir() + L"\\out.json";
     std::wstring err;
+    r.markIncomplete();
+    r.listingGaps = 2;
+    r.stats.suppressedUnderGaps = 4;
     CHECK(WriteJson(file, r, profiling::DirTimingReport{}, 0ull, VerifyInfo{}, err));
     const std::string bytes = ReadFileBytes(file);
 
     CHECK(bytes[0] == '{'); // no BOM, wrapping object
     CHECK(bytes.find("\"problems\":[") != std::string::npos);
+    CHECK(bytes.find("\"complete\":false") != std::string::npos);
+    CHECK(bytes.find("\"listing_gaps\":2") != std::string::npos);
+    CHECK(bytes.find("\"suppressed_under_gaps\":4") != std::string::npos);
     CHECK(bytes.find("CONTENUTO_DIVERSO") != std::string::npos);
     // JSON escaping: quote, backslash, tab.
     CHECK(bytes.find("dir\\\\qu\\\"ote\\\\path\\tfile.bin") != std::string::npos);
@@ -3132,6 +3138,9 @@ TEST("export: json escaping and no BOM", [] {
     const std::string bytes2 = ReadFileBytes(file2);
     CHECK(wellFormed(bytes2));
     CHECK(bytes2.find("\"problems\":[") != std::string::npos);
+    CHECK(bytes2.find("\"complete\":true") != std::string::npos);
+    CHECK(bytes2.find("\"listing_gaps\":0") != std::string::npos);
+    CHECK(bytes2.find("\"suppressed_under_gaps\":0") != std::string::npos);
 });
 
 TEST("snapshot: index round-trip preserves entries, hashes and case policy", [] {

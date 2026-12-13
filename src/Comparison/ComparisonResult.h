@@ -140,6 +140,7 @@ struct ResultSet {
     // Matched discrepancies may remain visible after a failed listing.
     // They must not authorize any sync from this comparison.
     bool enumerationComplete = true;
+    size_t listingGaps = 0;
 
     void markIncomplete() {
         enumerationComplete = false;

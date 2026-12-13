@@ -807,7 +807,8 @@ bv::ScanController controller(options.caseSensitive);
     }
     if (report.listingGaps) {
         std::wcout << L"\nATTENZIONE: " << report.listingGaps
-                   << L" cartelle non leggibili: confronto incompleto, sincronizzazione bloccata.\n";
+                   << L" cartelle non leggibili: " << report.results.stats.suppressedUnderGaps
+                   << L" voci Missing/Extra escluse, sincronizzazione bloccata.\n";
     }
     if (report.pathCollisions > 0) {
         std::wcout << L"ATTENZIONE: " << Group(report.pathCollisions)

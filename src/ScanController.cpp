@@ -524,10 +524,15 @@ ScanReport ScanController::run(const ScanOptions& options) {
     //    output. A plain live-live comparison skips this phase entirely: the
     //    source is enumerated concurrently with the destination below.
     // ---------------------------------------------------------------------
+    std::unordered_set<std::wstring> listingGapKeys;
+    const auto recordGap = [&](const std::wstring& path) {
+        listingGapKeys.insert(pathutil::FoldForCompare(path));
+        report.listingGaps = listingGapKeys.size();
+    };
     const auto recordListingErrors = [&](const std::wstring& root,
                                          const std::vector<ScanError>& errors) {
         for (const ScanError& err : errors) {
-            if (err.subtreeOnly) ++report.listingGaps;
+            if (err.subtreeOnly) recordGap(err.path);
             FileResult r;
             r.status = (err.winError == 5) ? Status::AccessDenied : Status::ReadError;
             r.fullPath = pathutil::MakeAbsolute(root, err.path);
@@ -951,7 +956,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
                 report.destinationOk =
                     cr.destinationStatus == ConcurrentComparer::WorkerStatus::Success;
                 report.results = std::move(cr.results);
-                report.listingGaps += cr.gapDirs.size();
+                for (const auto& gap : cr.gapDirs) recordGap(gap);
                 if (cr.gapDirs.empty()) {
                     for (FileResult& p : plan.reusedProblems)
                         report.results.problems.push_back(std::move(p));
@@ -1081,7 +1086,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
         }
         report.destinationOk = cr.destinationStatus == ConcurrentComparer::WorkerStatus::Success;
         report.results = std::move(cr.results);
-        report.listingGaps += cr.gapDirs.size();
+        for (const auto& gap : cr.gapDirs) recordGap(gap);
         report.secondsHashing += compareHashSeconds;
         report.hashCacheHits += comparer.cacheHits();
         report.hashingErrors += hashPool.taskErrors();
@@ -1234,6 +1239,9 @@ ScanReport ScanController::run(const ScanOptions& options) {
     // ---------------------------------------------------------------------
     // 3. Export the problems (non-identical entries) as CSV/JSON (optional).
     // ---------------------------------------------------------------------
+    if (!report.sourceOk || !report.destinationOk || (options.cancel && options.cancel->load()))
+        report.results.markIncomplete();
+    report.results.listingGaps = report.listingGaps;
     if (!options.exportPath.empty()) {
         exporting::ExportFormat fmt = options.exportFormat == exporting::ExportFormat::Auto
                                           ? exporting::InferFormat(options.exportPath)
@@ -1264,8 +1272,6 @@ ScanReport ScanController::run(const ScanOptions& options) {
         report.sessionTotalMillis =
             resumePrevMillis + static_cast<uint64_t>(report.secondsTotal * 1000.0);
 
-    if (!report.sourceOk || !report.destinationOk || (options.cancel && options.cancel->load()))
-        report.results.markIncomplete();
     if (hashProf) hashProf->Finalize(report.hashProfile);
 
     return report;
