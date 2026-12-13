@@ -267,24 +267,26 @@ and -/+ keys from 1% (0% = Size only) and a run-level banner when the read was a
 
 ### Persistent hash cache
 
-`--hash-cache <file>` activates a SHA-256 cache with key `(absolute path, size, last modification,
-actual percentage and pattern)`: if the file is unchanged the digest is reused and the file **is not re-read**.
-The cache is an optional optimization: it never changes a verdict (the key is calculated on the current
-file before lookup). A corrupted cache file is ignored with a warning, never blocking.
+`--hash-cache <file>` reuses SHA-256 digests with a key that includes the absolute path,
+size, last-write time, effective verification level and the current file version
+(volume serial, file ID and Windows change time). If the version is unavailable,
+the file is read without a cache hit. Cache format v3 includes a checksum.
+Older caches are ignored and rebuilt, and corrupt caches produce a warning.
 
 ### Advanced errors
 
-- **File modified during scan** (`ChangedDuringScan`): before hashing size/timestamp are checked against
-  the value recorded at enumeration; if they change the file is reported without a false verdict (neither
-  "Identical" nor "ContentMismatch").
+- **File modified during scan** (`ChangedDuringScan`): hashing checks enumeration
+  metadata against the open file and rechecks it after reading. Content hashing
+  opens regular files with read sharing only. A conflicting writer can produce an
+  access error, and observed changes invalidate the verdict.
 - **Device disconnected** (NAS/USB during operation): Win32 disconnection errors (59, 64, 67, 995, 1167,
   1222, 1231, 1236) abort enumeration and are reported for re-verification; `ACCESS_DENIED` (SMB ACL) is
   not considered a disconnection.
 
 ## 8. Known limitations
 
-- Reparse point directories (junction/symlink) not followed and reported as single entry;
-  their contents are not explored.
+- A directory junction or symlink chosen as a scan root is read through Win32.
+  Directory reparse points found below the root are reported as single entries.
 - An error on a directory (e.g. access denied) prevents seeing its children:
   the directory is reported with `ReadError`/`AccessDenied` and children are not counted.
 - Raw MFT reading requires an **elevated** process (admin / `SeBackup`); without it the MFT backend
@@ -398,10 +400,13 @@ directory cleanup considers every row of the result set. Each file and link
 requires its own action. Cleanup only removes empty directories, deepest
 first, and preserves directories still present on the source side.
 
-A listing error on either side makes the comparison incomplete. Matched
-rows can still be displayed, but synchronization is disabled. A failed
-source listing cannot be saved as a snapshot. Restore access and repeat
-the comparison before synchronizing.
+A listing error on either side makes the comparison incomplete and blocks
+synchronization. When Win32 can identify the unreadable subtrees, the live
+comparison keeps matched results and Missing/Extra outside those subtrees.
+Unmatched entries within the subtrees are excluded and counted. JSON exports
+include `complete`, `listing_gaps` and `suppressed_under_gaps`.
+A failed source listing cannot be saved as a snapshot. Restore access and
+repeat the comparison before synchronizing.
 
 Links are tree elements, never followed: file/dir symlinks and junctions are
 compared by (kind, target) — absolute targets inside their own root compare
@@ -420,7 +425,7 @@ Keep both trees idle during synchronization. Entries without full hashes
 preserved. Path checks cannot exclude every concurrent rename. Type changes
 and link replacements may remove an old entry before creating its replacement.
 There is no transaction across actions. After an interruption or failure,
-check for leftover temporary files and repeat the scan.
+repeat the scan. Leftover `.bvtmp_*` files in the destination can appear as Extra.
 
 ### With Visual Studio / MSVC and CMake (Windows 11)
 
@@ -447,6 +452,13 @@ bv_cli --source <path> --dest <path> [--mode presence|size|content]
         [--checkpoint-rows <N>] [--checkpoint-secs <N>]
         [--export <file>] [--export-format csv|json] [--help]
 ```
+
+Sessions use schema 2 to record file versions for Content verification.
+Schema 1 sessions still load, and Content verdicts without the required
+version evidence are reverified when resumed. If the initial enumeration
+is incomplete, the resume stops. If an unreadable subtree is found only
+during the second pass, earlier rows outside that subtree can still be reused
+and the final comparison stays incomplete.
 
 During a long scan with `--session-out`, `--checkpoint-rows N` and/or
 `--checkpoint-secs N` flush finalized rows to the session files periodically,
