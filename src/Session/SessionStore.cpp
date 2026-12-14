@@ -226,20 +226,21 @@ bool ReadAll(const std::wstring& path, std::string& out, std::wstring& error) {
     return true;
 }
 
-// Best-effort OS-level flush so a power loss right after a checkpoint is less
-// likely to lose the tmp file before the rename. Failure is non-fatal (the
-// rename still happens; process-crash safety never depended on this).
-void FlushToDisk(const std::wstring& path) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+// Ask Windows to persist the file before publishing its name.
+bool FlushToDisk(const std::wstring& path) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return;
-    FlushFileBuffers(h);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    const bool ok = FlushFileBuffers(h) != FALSE;
     CloseHandle(h);
+    return ok;
 }
 
 bool WriteAtomic(const std::wstring& finalPath, const std::string& bytes,
-                 bool keepPrev, std::wstring& error) {
-    const std::wstring tmp = finalPath + L".tmp";
+                 bool keepPrev, std::wstring& error, bool exclusive = false) {
+    const std::wstring tmp = exclusive
+        ? finalPath + L"." + pathutil::FromUtf8(GenerateSessionId()) + L".tmp"
+        : finalPath + L".tmp";
     {
         std::ofstream f(fs::path(tmp), std::ios::binary | std::ios::trunc);
         if (!f) {
@@ -250,10 +251,19 @@ bool WriteAtomic(const std::wstring& finalPath, const std::string& bytes,
         f.flush();
         if (!f) {
             error = L"write failed: " + tmp;
+            f.close();
+            if (exclusive) DeleteFileW(tmp.c_str());
             return false;
         }
     }
-    FlushToDisk(tmp);
+    const bool flushed = FlushToDisk(tmp);
+    if (exclusive) {
+        if (flushed && MoveFileExW(tmp.c_str(), finalPath.c_str(), MOVEFILE_WRITE_THROUGH))
+            return true;
+        DeleteFileW(tmp.c_str());
+        error = L"impossibile pubblicare il file: " + finalPath;
+        return false;
+    }
     std::error_code ec;
     if (keepPrev && fs::exists(finalPath, ec)) {
         fs::rename(finalPath, finalPath + kPrevSuffix, ec);
@@ -413,6 +423,8 @@ std::string BuildContext(const ScanSession& s, const std::string& journalName,
     o["createdAt"] = Value::Int((int64_t)s.createdAtUnix);
     o["sourceA"] = Value::String(pathutil::ToUtf8(s.sourceA));
     o["sourceB"] = Value::String(pathutil::ToUtf8(s.sourceB));
+    if (!s.sourceSnapshot.empty())
+        o["sourceSnapshot"] = Value::String(pathutil::ToUtf8(s.sourceSnapshot));
     Value set = Value::MakeObject();
     (*set.obj)["mode"] = Value::String(ModeToStr(s.settings.mode));
     (*set.obj)["caseSensitive"] = Value::Bool(s.settings.caseSensitive);
@@ -536,6 +548,14 @@ bool ParseContext(const std::string& text, ScanSession& out, SessionError& error
     }
     s.sourceA = pathutil::FromUtf8(sA->str);
     s.sourceB = pathutil::FromUtf8(sB->str);
+    if (const Value* snapshot = root.find("sourceSnapshot")) {
+        if (snapshot->type != Value::Type::String) {
+            error = SessionError::CorruptHeader;
+            detail = "invalid sourceSnapshot";
+            return false;
+        }
+        s.sourceSnapshot = pathutil::FromUtf8(snapshot->str);
+    }
     const Value* set = root.find("settings");
     if (!set || set->type != Value::Type::Object) {
         error = SessionError::CorruptHeader;
@@ -730,7 +750,9 @@ bool ReadTrailer(const std::wstring& basePath, uint64_t& records, uint64_t& byte
 std::wstring StripSessionSuffix(std::wstring path) {
     constexpr wchar_t kSuffix[] = L".bvss";
     constexpr size_t kLen = sizeof(kSuffix) / sizeof(wchar_t) - 1;
-    if (path.size() > kLen && path.compare(path.size() - kLen, kLen, kSuffix) == 0)
+    if (path.size() > kLen &&
+        CompareStringOrdinal(path.data() + path.size() - kLen, static_cast<int>(kLen),
+                             kSuffix, static_cast<int>(kLen), TRUE) == CSTR_EQUAL)
         path.resize(path.size() - kLen);
     return path;
 }
@@ -743,6 +765,38 @@ bool SaveSession(const std::wstring& basePath, const ScanSession& session, std::
     const std::string ctx = BuildContext(session, JournalFileName(basePath),
                                          session.journal.size(), journal.size(), crc);
     return WriteAtomic(ContextPath(basePath), ctx, true, error);
+}
+
+bool CopySession(const std::wstring& from, const std::wstring& to, std::wstring& error) {
+    ScanSession context;
+    uint64_t records = 0, bytes = 0;
+    uint32_t crc = 0;
+    LoadOutcome outcome;
+    if (!LoadContextOnly(from, context, records, bytes, crc, outcome) ||
+        outcome.fellBackToPrev) {
+        error = L"contesto del checkpoint non disponibile";
+        return false;
+    }
+    const std::wstring journal = JournalPath(to);
+    const std::wstring tmp = journal + L"." + pathutil::FromUtf8(GenerateSessionId()) + L".tmp";
+    if (!CopyFileW(JournalPath(from).c_str(), tmp.c_str(), TRUE)) {
+        error = L"impossibile copiare il journal in: " + journal;
+        return false;
+    }
+    std::error_code ec;
+    if (fs::file_size(fs::path(tmp), ec) != bytes || ec || !FlushToDisk(tmp) ||
+        !MoveFileExW(tmp.c_str(), journal.c_str(), MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp.c_str());
+        error = L"impossibile pubblicare il journal (verificare spazio e nome): " + journal;
+        return false;
+    }
+    const auto text = BuildContext(context, JournalFileName(to), records, bytes, crc);
+    if (!WriteAtomic(ContextPath(to), text, false, error, true)) {
+        DeleteFileW(journal.c_str());
+        return false;
+    }
+    error.clear();
+    return true;
 }
 
 bool AppendJournal(const std::wstring& basePath, const ScanSession& contextSession,

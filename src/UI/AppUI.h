@@ -63,6 +63,8 @@ private:
     // dismisses the menu. Always consumes the click.
     void OnContextMenuClick(int mx, int my);
     void DrawContextMenu();
+    void ShowContextMenu(int mx, int my);
+    void OpenSelectionMenu(int mx, int my);
     // Opens Explorer on the folder containing `path`, with `path` selected.
     static void OpenInExplorer(const std::wstring& path);
     void CloseContextMenu() {
@@ -72,12 +74,10 @@ private:
     void OnKeyDown(unsigned int key, bool repeat);
     void OnTextInput(const char* text);
     bool isPointerOverList(float wx, float wy);
-    void startScanFromUi();
+    void startScanFromUi(bool resumeLoaded = false);
     void onLoadSnapshot();
-    // Phase 3: arm/disarm session capture (save dialog for the <base>.bvss +
-    // <base>.bvj pair, second click disarms) and resume (open dialog for a
-    // .bvss file, second click disarms). Toggle semantics mirror onLoadSnapshot.
-    void onArmSession();
+    void onPauseSave();
+    void onChangeRecoveryFolder();
     void onLoadResumeSession();
     // Puts the PC to sleep (standby, not hibernate); warns on failure.
     void SuspendOnce();
@@ -108,6 +108,7 @@ private:
     void PruneRowSelection();
     // Selected rows that still exist in uiResults_ (original casing).
     std::vector<std::wstring> SelectedRelPaths() const;
+    std::vector<const FileResult*> SelectedRows() const;
     // Group action on the checked rows: each selected row is synced in the
     // requested direction (toA == false is A -> B, true is B -> A), with the
     // usual confirmation and report.
@@ -127,8 +128,7 @@ private:
 
     // hits ------------------------------------------------------------------
     bool hit(int mx, int my, const SDL_FRect& r) const;
-    // M4: tooltip control id at (mx, my): 1..7 for the action-button row
-    // controls in tooltip order, 0 when none. Single source of truth for both
+    // Tooltip control id at (mx, my), 0 when none. Single source of truth for both
     // the tooltip mapping (render) and click suppression (OnMouseDown).
     int TipControlIdAt(const Layout& L, int mx, int my) const;
 
@@ -149,6 +149,9 @@ private:
     // scan puts the PC to sleep once (edge-triggered per run via
     // standbyDone_; cancelled/failed runs never suspend).
     bool standbyAfterRun_ = false;
+    bool saveProgress_ = true;
+    std::wstring defaultRecoveryFolder_;
+    std::wstring recoveryFolder_;
     bool standbyDone_ = false;
     // Hover tooltips on the action-button row: id of the hovered control
     // (0 = none), the tick when the current hover started (the tooltip only
@@ -255,6 +258,7 @@ private:
     // True when the in-flight sync came from "Sincronizza tutto" (report
     // dialog always shown) vs a single-row action (dialog only on failure).
     bool syncWasGlobal_ = false;
+    size_t syncPlanSkipped_ = 0;
 
     // Right-click context menu over a result row ("Apri A/B in Esplora
     // risorse", "Riscansiona", sync actions). Only the items whose side path
@@ -262,23 +266,20 @@ private:
     // row's relative path for a rescan/sync item), never row indices.
     struct CtxMenuItem {
         std::string labelUtf8;
-        std::wstring targetPath; // explorer target; empty for rescan/sync items
-        bool isRescan = false;
-        std::wstring relPath; // row identity for rescan/sync items
-        bool isSync = false;
-        sync::ManualOp syncOp = sync::ManualOp::CopyToDst;
-        bool syncToA = false; // manual direction: content flows B -> A
+        std::wstring path; // Explorer target, or relative path for a row action
+        enum class Kind { Explorer, Verify, ManualSync, DirectionalSync,
+                          PauseSave, StopScan, ContinueScan };
+        Kind kind = Kind::Explorer;
+        bool selection = false;
+        size_t manualAction = 0;
+        bool toA = false;
     };
-    // Forwards one single-file re-verification to the orchestrator with the
-    // settings frozen at click time. Silently ignored when busy/offline.
-    void RequestSingleVerify(const std::wstring& relPath);
-    // Picks up a finished single-verify outcome (if any) and folds it into
-    // uiResults_ (row replace/remove, stats fix, cache rebuild).
-    void PollSingleVerify();
-    // Forwards one manual sync action from a context-menu item: builds the
-    // single-action plan from the live row and runs it on the sync worker.
-    // Recursive directory deletes ask for confirmation first.
+    bool CanVerify(const bv::ScanOrchestrator::UiSnapshot& st) const;
+    void RequestVerify(const CtxMenuItem& item);
+    void PollVerifyReport();
     void RequestSyncAction(const CtxMenuItem& item);
+    void ConfirmGroupSync(const sync::SyncPlan& plan, const std::wstring& heading,
+                          const std::wstring& title);
     // Global "Sincronizza tutto" (A -> B): builds the plan from the displayed
     // results, shows the summary/confirm dialog, runs it on the sync worker.
     void onSyncAll();
@@ -287,7 +288,7 @@ private:
     // syncs and failures).
     void PollSyncReport();
     bool ctxOpen_ = false;
-    int ctxX_ = 0, ctxY_ = 0, ctxW_ = 0, ctxH_ = 0;
+    int ctxX_ = 0, ctxY_ = 0, ctxW_ = 0, ctxH_ = 0, ctxRowH_ = 0;
     std::vector<CtxMenuItem> ctxItems_;
     // Filtered view of uiResults_.problems, rebuilt only by rebuildFilteredCache
     // (new results or filter change). Render + mouse handlers read this instead
@@ -296,7 +297,7 @@ private:
     // INVARIANT (M1): every pointer here must address a row inside the LIVE
     // uiResults_.problems storage. The cache is therefore only valid between a
     // rebuildFilteredCache() and the next mutation of uiResults_. Any code that
-    // mutates uiResults_ (syncResultsCache, PollSingleVerify, PollSyncReport)
+    // mutates uiResults_ (syncResultsCache, PollVerifyReport, PollSyncReport)
     // must either clear this cache before the mutation or rebuild it before any
     // reader runs -- never read it while it still points into replaced/freed
     // storage. refreshVisibleSelectionState carries a debug-only assert that
@@ -315,6 +316,8 @@ private:
     // filtered cache changes (never per frame).
     bool allVisibleSelected_ = false;
     bool anyVisibleSelected_ = false;
+    bool verifySelection_ = false;
+    size_t verifySkipped_ = 0;
 
     // All business state lives here; the view reads a per-frame snapshot.
     bv::ScanOrchestrator orch_;

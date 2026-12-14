@@ -393,13 +393,10 @@ SyncPlan BuildSelectionPlan(const ResultSet& results,
     return plan;
 }
 
-SyncPlan BuildSingleActionPlan(const FileResult& row, ManualOp op,
-                               const std::wstring& rootA, const std::wstring& rootB,
-                               bool toA) {
-    SyncPlan plan;
-    plan.sourceRoot = toA ? rootB : rootA;
-    plan.destRoot = toA ? rootA : rootB;
-    plan.sourceIsA = !toA;
+namespace {
+
+void AppendManualAction(SyncPlan& plan, Groups& g, const FileResult& row, ManualOp op) {
+    const bool toA = !plan.sourceIsA;
     const bool replace = row.status == Status::SizeMismatch ||
                          row.status == Status::ContentMismatch ||
                          row.status == Status::ContentMismatchPartial;
@@ -408,14 +405,13 @@ SyncPlan BuildSingleActionPlan(const FileResult& row, ManualOp op,
                                       : row.status == (toA ? Status::Extra : Status::Missing);
     if (row.incompleteScan || !compatible) {
         PushSkip(plan, row, "scansione incompleta o azione incompatibile");
-        return plan;
+        return;
     }
     if (ResolveWithinRoot(plan.destRoot, row.relativePath).empty() ||
         ResolveWithinRoot(plan.sourceRoot, row.relativePath).empty()) {
         PushSkip(plan, row, "percorso fuori radice");
-        return plan;
+        return;
     }
-    Groups g;
     std::vector<std::wstring> noAncestors;
     // Source/destination sides from the row, oriented by the manual direction.
     const SyncEntry sideA = ExpectedSide(row, true);
@@ -439,17 +435,28 @@ SyncPlan BuildSingleActionPlan(const FileResult& row, ManualOp op,
             AppendMissingLike(plan, g, row.relativePath, src, /*allowDir=*/true);
             break;
     }
-    // Direct insert (same group order as BuildSyncPlan): the Append* helpers
-    // above already called Tally for every action, so PushAction here would
-    // count plan.summary twice.
-    plan.actions.reserve(g.createDirs.size() + g.deletes.size() + g.deleteDirs.size() +
-                         g.fileWrites.size() + g.linkWrites.size());
-    plan.actions.insert(plan.actions.end(), g.createDirs.begin(), g.createDirs.end());
-    plan.actions.insert(plan.actions.end(), g.deletes.begin(), g.deletes.end());
-    plan.actions.insert(plan.actions.end(), g.deleteDirs.begin(), g.deleteDirs.end());
-    plan.actions.insert(plan.actions.end(), g.fileWrites.begin(), g.fileWrites.end());
-    plan.actions.insert(plan.actions.end(), g.linkWrites.begin(), g.linkWrites.end());
+}
+
+} // namespace
+
+SyncPlan BuildManualSelectionPlan(const std::vector<const FileResult*>& rows,
+                                  ManualOp op, const std::wstring& rootA,
+                                  const std::wstring& rootB, bool toA) {
+    SyncPlan plan;
+    plan.sourceRoot = toA ? rootB : rootA;
+    plan.destRoot = toA ? rootA : rootB;
+    plan.sourceIsA = !toA;
+    Groups groups;
+    for (const FileResult* row : rows) AppendManualAction(plan, groups, *row, op);
+    std::vector<std::wstring> noAncestors, noClaims;
+    FinishPlan(plan, groups, noAncestors, noClaims);
     return plan;
+}
+
+SyncPlan BuildSingleActionPlan(const FileResult& row, ManualOp op,
+                               const std::wstring& rootA, const std::wstring& rootB,
+                               bool toA) {
+    return BuildManualSelectionPlan({&row}, op, rootA, rootB, toA);
 }
 
 } // namespace sync

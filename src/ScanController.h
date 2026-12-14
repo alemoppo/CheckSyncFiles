@@ -137,6 +137,12 @@ struct ScanOptions {
     // without `sessionOut`.
     uint64_t checkpointRows = 0;
     uint64_t checkpointSecs = 0;
+    // Managed GUI scans may save before any verdict exists. An explicit
+    // "stop without saving" suppresses the final flush, leaving older
+    // checkpoints intact.
+    bool saveEmptyInterruptedSession = false;
+    const std::atomic_bool* skipInterruptedSave = nullptr;
+    std::function<void(const std::wstring&)> onCheckpointError;
 };
 
 struct ScanReport {

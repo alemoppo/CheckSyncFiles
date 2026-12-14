@@ -331,18 +331,20 @@ cmake --build build_gui
 GUI executable: `build_gui/src/bv_gui.exe`. At startup the GUI must find the SDL DLLs: add
 `C:\msys64\mingw64\bin` to PATH or copy them next to the `.exe`.
 
-The GUI runs the scan on a separate thread, shows progress, progress bar, AVVIA / INTERROMPI / SNAPSHOT /
-ESPORTA CSV / **CARICA SNAP.** (offline comparison), the **"Salva progressi"** checkbox (session
-capture arming, right of AVVIA) and hover tooltips explaining each action button, the filterable
+The GUI runs the scan on a separate thread, shows progress, progress bar, AVVIA / PAUSA / SNAPSHOT /
+ESPORTA CSV / **CARICA SNAP.** (offline comparison), the **"Salva progressi"** checkpoint settings
+and hover tooltips explaining each action button, the filterable
 problems list (All / Identical /
 Missing / Extra / Size / Content / Errors / **Timelines**) with scroll (mouse wheel +
 draggable sidebar scrollbar: drag the thumb or click on the track) and the choice of the **enumeration
 backend** (Auto / Win32 / MFT). Every result row carries a checkbox in the fixed left gutter;
 shift-click on a checkbox selects the whole range from the last clicked row to that one. The
 selection bar above the list has a tri-state "Seleziona visibili" checkbox, "Deseleziona", the
-selected-row count and the group actions "Sincronizza A -> B" / "Sincronizza B -> A", which apply
-the usual per-row sync semantics only to the checked rows (with the same confirmation and final
-report as the global sync). The comparison mode is chosen only from the verification slider
+selected-row count and the "Azioni sui selezionati" menu. It includes directional sync, the
+applicable per-row sync commands and "Riscansiona selezionati". The latter rechecks selected files
+with the current verification settings, skips directory rows and keeps completed results if
+interrupted. The menu includes selections from other filters. The comparison mode is chosen only
+from the verification slider
 (0% = Size, 1-99% = Partial Content, 100% = Full Content): Presence and case-sensitive remain available
 only from CLI. The Timelines view shows the slowest directories of the run (A/B selector,
 Enumeration + Hash panels with "Top-N estimated" note for hash, global hash cache hit count;
@@ -360,19 +362,27 @@ re-running the full scan. In offline comparison the source does not exist: sourc
 registered paths from the snapshot. The SNAPSHOT button captures the source index into a binary file;
 EXPORT CSV saves non-identical entries of the last scan (native Windows save dialogs). LOAD SNAP.
 opens a selection dialog and verifies **only the destination** against the snapshot (the source is not
-read): a second click or choosing a source with Browse returns to online mode. The "Salva progressi"
-checkbox (right of AVVIA) arms saving a resumable session (`<base>.bvss` + `<base>.bvj`, default name
-derived from the source) at the end of the next runs, with periodic checkpoints every 1000 rows / 30 s
-while armed; the label is always "Salva progressi": when armed the box stays checked and the
-session file name is shown in its tooltip instead of replacing the label; during a scan the
-control is drawn disabled (dimmed box and X, no hover) and cannot be toggled; unchecking disarms it.
-RIPRENDI arms resuming a previous session (open dialog for a `.bvss` file): unchanged files are reused
-and only the rest is re-verified; empty source/destination fields are pre-filled from the session
-(explicitly typed roots always win), and the footer shows cumulative time since the first run. Snapshot and
-resume arming are mutually exclusive. Cancelling a run with the checkbox armed still saves whatever was
-finalized (`Interrupted` state), resumable later. Below the buttons, the Checkpoint row tunes the
-periodic flush while a session is armed (rows and seconds steppers cycling fixed ladders;
-0 = that trigger off, both 0 = save at the end only; defaults 1000 rows / 30 s). The "Standby
+read): a second click or choosing a source with Browse returns to online mode.
+
+**Salva progressi** is enabled by default. Checkpoints are written to `%LOCALAPPDATA%\CheckSyncFiles\tmp`
+when either threshold is reached (default **1000 entries** or **120 s**). A zero threshold disables
+that trigger; setting both to zero leaves only the final automatic save. **Cambia cartella…**
+saves a different location for future automatic checkpoints. Starting a comparison removes older
+app-managed temporary checkpoints from those folders while keeping the checkpoint being resumed.
+Use **Pausa e salva** to keep a permanent copy. Checkpoints must be outside both compared trees.
+If a checkpoint write fails, the GUI reports the error and suspends checkpoint writes for the
+rest of that run. Keep the `.bvss` context and matching `.bvj` journal together.
+
+During a comparison, **PAUSA → Pausa e salva** opens the save dialog, even if automatic checkpoints
+are off. Cancelling the dialog leaves the comparison running. After saving, the GUI confirms that
+the PC can be switched off and **RIPRENDI** starts from that session without another file dialog.
+**Interrompi senza salvare** stops without writing a final checkpoint; existing automatic checkpoints
+remain available. After reopening the GUI, **RIPRENDI** lets you select a `.bvss`; pressing **RIPRENDI**
+again starts it. Unchanged entries can be reused; unfinished or changed entries are checked again.
+**AVVIA** starts a fresh comparison. A resumed offline comparison still requires its original input
+snapshot.
+
+The "Standby
 alla fine" checkbox (status row, right end; toggling allowed even mid-run) puts the PC to sleep
 once when a scan completes successfully (cancelled/incomplete runs never suspend; the checkbox
 stays as set for the next runs). It also fires after a clean synchronization (at least one
@@ -394,11 +404,14 @@ continue; user cancel and disk-full stop the plan (completed actions stay, no
 rollback, no backup: destructive steps run only after your confirmation).
 Successful actions retire their row through the same updater as "Riscansiona".
 
-Group sync ("Sincronizza A -> B" / "Sincronizza B -> A" in the selection bar)
+Group sync ("Sincronizza A -> B" / "Sincronizza B -> A" in "Azioni sui selezionati")
 applies exactly the same per-row matrix to the checked rows only. Ancestor
 directory cleanup considers every row of the result set. Each file and link
 requires its own action. Cleanup only removes empty directories, deepest
 first, and preserves directories still present on the source side.
+Explicit group commands (for example "Copia A -> B" or "Elimina da B") show the number of applicable
+selected rows. Confirmation lists incompatible rows as skipped, and the command does not schedule
+ancestor directory cleanup.
 
 A listing error on either side makes the comparison incomplete and blocks
 synchronization. When Win32 can identify the unreadable subtrees, the live

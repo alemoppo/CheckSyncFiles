@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <exception>
+#include <filesystem>
+#include <system_error>
 #include <utility>
 
 #define WIN32_LEAN_AND_MEAN
@@ -10,11 +12,71 @@
 
 #include "Export/CsvExporter.h"
 #include "Filesystem/PathUtil.h"
+#include "Session/SessionLogic.h"
 #include "Session/SessionStore.h"
 
 namespace bv {
 
 namespace {
+
+namespace fs = std::filesystem;
+
+bool AtOrBelow(const fs::path& path, const fs::path& root) {
+    if (path.empty() || root.empty()) return false;
+    std::error_code ec;
+    const auto child = fs::weakly_canonical(path, ec).make_preferred();
+    if (ec) return true;
+    const auto parent = fs::weakly_canonical(root, ec).make_preferred();
+    if (ec) return true;
+    auto c = child.begin();
+    for (const auto& part : parent) {
+        if (part.empty()) continue;
+        if (c == child.end() || pathutil::FoldForCompare(c->wstring()) !=
+                                   pathutil::FoldForCompare(part.wstring())) return false;
+        ++c;
+    }
+    return true;
+}
+
+void RemoveSessionFiles(const fs::path& directory) {
+    for (const auto* name : {L"checkpoint", L"working"}) {
+        const auto base = (directory / name).wstring();
+        for (const auto& path : {session::ContextPath(base), session::JournalPath(base),
+                                 session::PrevPath(base)}) {
+            DeleteFileW(path.c_str());
+            DeleteFileW((path + L".tmp").c_str());
+        }
+    }
+}
+
+void RemoveEmptyRecoveryDir(const fs::path& dir) {
+    const auto lock = dir / L"owner.lock";
+    std::error_code ec;
+    fs::directory_iterator first(dir, ec), end;
+    if (!ec && first != end && first->path() == lock && ++first == end) {
+        DeleteFileW(lock.c_str());
+        RemoveDirectoryW(dir.c_str());
+    }
+}
+
+void CleanRecoveryFolder(const fs::path& folder, const std::wstring& resumeFile) {
+    std::error_code ec;
+    for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto dir = it->path();
+        if (dir.filename().wstring().rfind(L"CheckSyncFiles-scan-", 0) != 0 ||
+            AtOrBelow(resumeFile, dir)) continue;
+        const DWORD attributes = GetFileAttributesW(dir.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY) ||
+            (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+        const auto lock = dir / L"owner.lock";
+        const HANDLE lease = CreateFileW(lock.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                                         FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (lease == INVALID_HANDLE_VALUE) continue; // active scan or user-owned directory
+        RemoveSessionFiles(dir);
+        CloseHandle(lease);
+        RemoveEmptyRecoveryDir(dir);
+    }
+}
 
 // Whether the profiling .bat is in use: the GUI enables its content-hash
 // profiler (and writes the hash/emit report) only when BV_MFT_PROFILE is set --
@@ -163,6 +225,11 @@ void ScanOrchestrator::setVerifyPattern(PartialPattern p) {
 
 void ScanOrchestrator::useLiveSource() {
     std::lock_guard<std::mutex> lk(mtx_);
+    if (useSnapshot_) {
+        useResume_ = false;
+        resumeFile_.clear();
+        paused_ = false;
+    }
     useSnapshot_ = false;
     snapshotFile_.clear();
     statusNote_.clear();
@@ -173,6 +240,7 @@ void ScanOrchestrator::loadSnapshot(std::wstring file) {
     snapshotFile_ = std::move(file);
     useSnapshot_ = true;
     useResume_ = false; // mutually exclusive modes
+    paused_ = false;
     resumeFile_.clear();
     source_.clear(); // the device is no longer needed
     sourcePrefilled_ = false;
@@ -181,6 +249,11 @@ void ScanOrchestrator::loadSnapshot(std::wstring file) {
 
 void ScanOrchestrator::clearSnapshot() {
     std::lock_guard<std::mutex> lk(mtx_);
+    if (useSnapshot_) {
+        useResume_ = false;
+        resumeFile_.clear();
+        paused_ = false;
+    }
     useSnapshot_ = false;
     snapshotFile_.clear();
     statusNote_ = L"Modalita online: sorgente da enumerare.";
@@ -245,14 +318,22 @@ void ScanOrchestrator::loadResumeSession(std::wstring file) {
                     L"); verra usata quella digitata.";
     }
     useResume_ = true;
-    useSnapshot_ = false; // mutually exclusive modes
-    snapshotFile_.clear();
+    paused_ = false;
+    useSnapshot_ = !sess.sourceSnapshot.empty();
+    snapshotFile_ = sess.sourceSnapshot;
+    verifyPercent_ = sess.settings.mode == ScanMode::Size ? 0
+                                                         : sess.settings.verify.percentRequested;
+    verifyPattern_ = sess.settings.verify.pattern;
+    if (sess.settings.backend == "win32") backend_ = EnumeratorBackend::Win32;
+    else if (sess.settings.backend == "mft") backend_ = EnumeratorBackend::Mft;
+    else if (sess.settings.backend == "auto") backend_ = EnumeratorBackend::Auto;
     statusNote_ = L"Ripresa attivata: le righe invariate saranno riusate." + warnings;
 }
 
 void ScanOrchestrator::clearResume() {
     std::lock_guard<std::mutex> lk(mtx_);
     useResume_ = false;
+    paused_ = false;
     resumeFile_.clear();
     // Wipe fields that were never typed by the user, so no stale prefill
     // survives disarming.
@@ -278,6 +359,12 @@ void ScanOrchestrator::setCheckpointSecs(uint64_t n) {
 }
 
 bool ScanOrchestrator::requestSingleVerify(const SingleVerifyParams& params) {
+    return requestVerifySelection(params, {params.relativePath});
+}
+
+bool ScanOrchestrator::requestVerifySelection(const SingleVerifyParams& params,
+                                              std::vector<std::wstring> relativePaths) {
+    if (relativePaths.empty()) return false;
     {
         std::lock_guard<std::mutex> lk(mtx_);
         if (running_ || verifyRunning_ || syncRunning_) return false;
@@ -290,7 +377,6 @@ bool ScanOrchestrator::requestSingleVerify(const SingleVerifyParams& params) {
     // once, percent mapped exactly like startLiveScan (0 = Size). The worker
     // below is then fully deterministic given this request.
     SingleVerifyRequest req;
-    req.relativePath = params.relativePath;
     req.sourceRoot = params.sourceRoot;
     req.destRoot = params.destRoot;
     const int percent = std::max(0, std::min(100, params.percent));
@@ -311,11 +397,19 @@ bool ScanOrchestrator::requestSingleVerify(const SingleVerifyParams& params) {
         std::lock_guard<std::mutex> lk(mtx_);
         if (running_ || verifyRunning_ || syncRunning_) return false; // defensive re-check
         verifyCancel_.store(false);
+        verifyPath_ = relativePaths.front();
+        const size_t total = relativePaths.size();
+        try {
+            verifyThread_ = std::thread(&ScanOrchestrator::verifyThread, this,
+                                        std::move(req), std::move(relativePaths));
+        } catch (const std::system_error&) {
+            return false;
+        }
         verifyRunning_ = true;
         verifyReady_ = false;
-        pendingVerify_ = SingleVerifyOutcome{};
-        verifyPath_ = params.relativePath;
-        verifyThread_ = std::thread(&ScanOrchestrator::verifyThread, this, std::move(req));
+        pendingVerify_ = {};
+        verifyDone_ = 0;
+        verifyTotal_ = total;
     }
     notify();
     return true;
@@ -323,31 +417,59 @@ bool ScanOrchestrator::requestSingleVerify(const SingleVerifyParams& params) {
 
 bool ScanOrchestrator::takeSingleVerifyResult(SingleVerifyOutcome& out) {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (!verifyReady_) return false;
-    out = std::move(pendingVerify_);
-    pendingVerify_ = SingleVerifyOutcome{};
+    if (!verifyReady_ || pendingVerify_.total != 1) return false;
+    out = {};
+    out.relativePath = verifyPath_;
+    out.cancelled = pendingVerify_.cancelled || pendingVerify_.failed;
+    if (!pendingVerify_.rows.empty()) out.result = std::move(pendingVerify_.rows.front());
+    pendingVerify_ = {};
     verifyReady_ = false;
     return true;
 }
 
-void ScanOrchestrator::verifyThread(SingleVerifyRequest req) {
-    // An unhandled C++ exception must never cross this thread function
-    // (std::terminate). On throw, publish a coherent internal error instead:
-    // the flag clearing and publish below run unconditionally, so the mutex
-    // is never left held, verifyRunning_ always clears, and the GUI consumes
-    // a normal ReadError outcome.
-    SingleVerifyOutcome outcome;
-    outcome.relativePath = req.relativePath;
+bool ScanOrchestrator::takeVerifyReport(VerifyReport& out) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (!verifyReady_) return false;
+    out = std::move(pendingVerify_);
+    pendingVerify_ = {};
+    verifyReady_ = false;
+    return true;
+}
+
+void ScanOrchestrator::verifyThread(SingleVerifyRequest req,
+                                    std::vector<std::wstring> paths) {
+    VerifyReport report;
+    report.total = paths.size();
     try {
-        outcome = VerifySingleFile(req);
-    } catch (const std::exception& e) {
-        outcome.result = MakeInternalVerifyError(req, e.what());
+        report.rows.reserve(paths.size());
+        for (std::wstring& path : paths) {
+            if (verifyCancel_.load()) break;
+            req.relativePath = std::move(path);
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                verifyDone_ = report.rows.size();
+                verifyPath_ = req.relativePath;
+            }
+            notify();
+            SingleVerifyOutcome outcome;
+            try {
+                outcome = VerifySingleFile(req);
+            } catch (const std::exception& e) {
+                outcome.result = MakeInternalVerifyError(req, e.what());
+            } catch (...) {
+                outcome.result = MakeInternalVerifyError(req, nullptr);
+            }
+            if (outcome.cancelled) break;
+            report.rows.push_back(std::move(outcome.result));
+        }
     } catch (...) {
-        outcome.result = MakeInternalVerifyError(req, nullptr);
+        report.failed = true;
     }
+    report.cancelled = report.rows.size() < report.total && verifyCancel_.load();
     {
         std::lock_guard<std::mutex> lk(mtx_);
-        pendingVerify_ = std::move(outcome);
+        verifyDone_ = report.rows.size();
+        pendingVerify_ = std::move(report);
         verifyReady_ = true;
         verifyRunning_ = false;
     }
@@ -428,10 +550,13 @@ void ScanOrchestrator::syncThread(sync::SyncPlan plan) {
 }
 
 bool ScanOrchestrator::startLiveScan() {
+    return startLiveScan(Recovery{});
+}
+
+bool ScanOrchestrator::startLiveScan(const Recovery& recovery) {
     {
         std::lock_guard<std::mutex> lk(mtx_);
         if (running_ || verifyRunning_ || syncRunning_) return false;
-        if (useSnapshot_ && useResume_) return false; // mutually exclusive
         if (useSnapshot_) {
             if (snapshotFile_.empty() || dest_.empty()) return false;
         } else if (source_.empty() || dest_.empty()) {
@@ -449,10 +574,85 @@ bool ScanOrchestrator::startLiveScan() {
     if (worker_.joinable()) worker_.join();
 
     std::lock_guard<std::mutex> lk(mtx_);
-    if (running_ || verifyRunning_) return false; // another start won the race (defensive)
+    if (running_ || verifyRunning_ || syncRunning_) return false;
+
+    const bool managed = !recovery.workingFolder.empty();
+    const bool temporary = managed &&
+        (!recovery.automatic || (checkpointRows_ == 0 && checkpointSecs_ == 0));
+    std::wstring journalBase, finalAutomaticBase;
+    std::shared_ptr<void> recoveryLease, resumeLease;
+    if (managed) {
+        const auto& rootA = useSnapshot_ ? std::wstring{} : source_;
+        const auto overlaps = [&](const std::wstring& folder) {
+            return AtOrBelow(folder, rootA) || AtOrBelow(folder, dest_);
+        };
+        const std::wstring resume = recovery.resumeLoaded && useResume_ ? resumeFile_ : L"";
+        if (!resume.empty() && overlaps(resume)) {
+            statusNote_ = L"Spostare la sessione (.bvss e .bvj) fuori dalle cartelle confrontate.";
+            return false;
+        }
+        if (!resume.empty()) {
+            const auto directory = fs::path(resume).parent_path();
+            const auto lock = directory / L"owner.lock";
+            std::error_code markerError;
+            if (directory.filename().wstring().rfind(L"CheckSyncFiles-scan-", 0) == 0 &&
+                fs::exists(lock, markerError)) {
+                const HANDLE handle = CreateFileW(lock.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                                  nullptr, OPEN_EXISTING, 0, nullptr);
+                if (handle == INVALID_HANDLE_VALUE) {
+                    statusNote_ = L"Il checkpoint automatico è in uso da un'altra scansione.";
+                    return false;
+                }
+                resumeLease = std::shared_ptr<void>(handle, [](void* h) { CloseHandle(h); });
+            }
+        }
+        const auto& folder = recovery.automatic || overlaps(recovery.workingFolder)
+            ? recovery.folder : recovery.workingFolder;
+        if (overlaps(folder)) {
+            statusNote_ = L"Scegliere una cartella per i checkpoint esterna alla sorgente "
+                          L"e alla destinazione.";
+            return false;
+        }
+        std::error_code ec;
+        fs::create_directories(fs::path(folder), ec);
+        if (ec) {
+            statusNote_ = L"Cartella dei checkpoint non disponibile: " + folder;
+            return false;
+        }
+        const auto dir = fs::path(folder) / (L"CheckSyncFiles-scan-" +
+            pathutil::MakeSessionBaseNameNow(source_) + L"_" +
+            pathutil::FromUtf8(session::GenerateSessionId()));
+        if (!fs::create_directory(dir, ec)) {
+            statusNote_ = L"Impossibile scrivere nella cartella dei checkpoint: " + folder;
+            return false;
+        }
+        const HANDLE lease = CreateFileW((dir / L"owner.lock").c_str(), GENERIC_WRITE, 0,
+                                         nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (lease == INVALID_HANDLE_VALUE) {
+            RemoveDirectoryW(dir.c_str());
+            statusNote_ = L"Impossibile inizializzare la cartella dei checkpoint: " + folder;
+            return false;
+        }
+        recoveryLease = std::shared_ptr<void>(lease, [](void* handle) { CloseHandle(handle); });
+        CleanRecoveryFolder(folder, resume);
+        if (folder != recovery.workingFolder)
+            CleanRecoveryFolder(recovery.workingFolder, resume);
+        if (folder != recovery.folder)
+            CleanRecoveryFolder(recovery.folder, resume);
+        journalBase = (dir / (temporary ? L"working" : L"checkpoint")).wstring();
+        if (temporary && recovery.automatic)
+            finalAutomaticBase = (dir / L"checkpoint").wstring();
+    }
 
     cancel_.store(false);
     resetForRunLocked();
+    activeRecoveryBase_ = journalBase;
+    activeScanSource_ = useSnapshot_ ? L"" : source_;
+    activeScanDest_ = dest_;
+    if (!recovery.resumeLoaded) {
+        useResume_ = false;
+        resumeFile_.clear();
+    }
 
     ScanOptions options;
     options.source = source_;
@@ -471,11 +671,23 @@ bool ScanOrchestrator::startLiveScan() {
     options.verifyLevel.percent = std::max(1, verifyPercent_);
     options.verifyLevel.pattern = verifyPattern_;
     // Phase 3: session capture (periodic checkpoints while armed) and resume.
-    options.sessionOut = sessionOut_;
+    options.sessionOut = managed ? std::move(journalBase) : sessionOut_;
     if (useResume_) options.resumeFrom = resumeFile_;
-    if (!sessionOut_.empty()) {
-        options.checkpointRows = checkpointRows_;
-        options.checkpointSecs = checkpointSecs_;
+    if (!options.sessionOut.empty()) {
+        options.checkpointRows = temporary ? 1000 : checkpointRows_;
+        options.checkpointSecs = temporary ? 120 : checkpointSecs_;
+        options.saveEmptyInterruptedSession = managed;
+        if (managed) {
+            options.skipInterruptedSave = &skipInterruptedSave_;
+            options.onCheckpointError = [this](const std::wstring& error) {
+                {
+                    std::lock_guard<std::mutex> lk(mtx_);
+                    checkpointWarning_ = L"Salvataggi sospesi: " + error;
+                    statusNote_ = checkpointWarning_;
+                }
+                notify();
+            };
+        }
     }
     options.cancel = &cancel_;
     options.onProgress = [this](const ScanProgress& p) {
@@ -501,7 +713,9 @@ bool ScanOrchestrator::startLiveScan() {
     } else {
         options.hashProfiler = nullptr;
     }
-    worker_ = std::thread(&ScanOrchestrator::workerThread, this, std::move(options));
+    worker_ = std::thread(&ScanOrchestrator::workerThread, this, std::move(options),
+                          temporary, std::move(finalAutomaticBase), std::move(recoveryLease),
+                          std::move(resumeLease));
     return true;
 }
 
@@ -551,24 +765,70 @@ bool ScanOrchestrator::startSnapshotScan(const std::wstring& outFile) {
     } else {
         options.hashProfiler = nullptr;
     }
-    worker_ = std::thread(&ScanOrchestrator::workerThread, this, std::move(options));
+    worker_ = std::thread(&ScanOrchestrator::workerThread, this, std::move(options),
+                          false, std::wstring{}, std::shared_ptr<void>{}, std::shared_ptr<void>{});
     return true;
 }
 
-void ScanOrchestrator::stop() {
-    cancel_.store(true);
-    verifyCancel_.store(true); // also winds down a single verification, if any
-    syncCancel_.store(true);   // and a filesystem sync, if any
+bool ScanOrchestrator::requestPause(std::wstring file) {
+    const auto base = session::StripSessionSuffix(std::move(file));
+    if (base.empty()) return false;
+    const auto parent = fs::path(base).parent_path();
+    if (parent.filename().wstring().rfind(L"CheckSyncFiles-scan-", 0) == 0) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        statusNote_ = L"Scegliere una destinazione fuori dalla cartella temporanea della scansione.";
+        return false;
+    }
+    std::error_code ec;
+    for (const auto& path : {session::ContextPath(base), session::JournalPath(base),
+                             session::PrevPath(base)}) {
+        if (fs::exists(fs::path(path), ec) || ec) {
+            std::lock_guard<std::mutex> lk(mtx_);
+            statusNote_ = L"Scegliere un nome nuovo: il file di sessione esiste già o non è accessibile.";
+            return false;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (!running_ || activeRecoveryBase_.empty() || cancel_.load()) return false;
+        if (AtOrBelow(base, activeScanSource_) || AtOrBelow(base, activeScanDest_)) {
+            statusNote_ = L"Scegliere un file di sessione fuori dalle cartelle confrontate.";
+            return false;
+        }
+        pauseDestination_ = base;
+        cancel_.store(true);
+    }
+    notify();
+    return true;
 }
 
-bool ScanOrchestrator::exportCsv(const std::wstring& path) {
+void ScanOrchestrator::stopWithoutSaving() {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (running_ || !resultsReady_) {
+    if (!running_ || activeRecoveryBase_.empty() || cancel_.load()) return;
+    skipInterruptedSave_.store(true);
+    cancel_.store(true);
+}
+
+void ScanOrchestrator::stop() {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (!running_ && (verifyRunning_ || verifyReady_)) {
+        verifyCancel_.store(true);
+    } else if (!running_ && (syncRunning_ || syncReady_)) {
+        syncCancel_.store(true);
+    } else {
+        if (!pauseDestination_.empty()) return;
+        cancel_.store(true);
+    }
+}
+
+bool ScanOrchestrator::exportCsv(const std::wstring& path, const ResultSet* displayed) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (running_ || verifyRunning_ || syncRunning_ || !resultsReady_) {
         statusNote_ = L"Eseguire prima una scansione.";
         return false;
     }
     std::wstring err;
-    if (exporting::WriteCsv(path, results_, err)) {
+    if (exporting::WriteCsv(path, displayed ? *displayed : results_, err)) {
         statusNote_ = L"Esportazione salvata: " + path;
         return true;
     }
@@ -612,11 +872,20 @@ ScanOrchestrator::UiSnapshot ScanOrchestrator::snapshot() const {
     s.lastSessionTotalMillis = lastSessionTotalMillis_;
     s.checkpointRows = checkpointRows_;
     s.checkpointSecs = checkpointSecs_;
+    s.canPause = running_ && !activeRecoveryBase_.empty() && !cancel_.load();
+    s.pauseSaving = running_ && !pauseDestination_.empty();
+    s.paused = paused_;
+    s.activeRecoveryBase = activeRecoveryBase_;
+    s.checkpointWarning = checkpointWarning_;
     s.running = running_;
     s.resultsReady = resultsReady_;
+    s.resultsSource = resultsSource_;
+    s.resultsDest = resultsDest_;
     s.cancelled = cancel_.load();
     s.verifyRunning = verifyRunning_;
     s.verifyPath = verifyPath_;
+    s.verifyDone = verifyDone_;
+    s.verifyTotal = verifyTotal_;
     s.syncRunning = syncRunning_;
     s.syncDone = syncDone_;
     s.syncTotal = syncTotal_;
@@ -684,17 +953,90 @@ void ScanOrchestrator::resetForRunLocked() {
     hashCacheHits_ = 0;
     dirTiming_ = {};
     verify_ = {};
-    // A stale single-verify outcome must never apply to the new results.
+    // Outcomes from the previous comparison must not update the new results.
     verifyReady_ = false;
-    pendingVerify_ = SingleVerifyOutcome{};
+    pendingVerify_ = {};
+    syncReady_ = false;
+    pendingSync_ = {};
     verifyPath_.clear();
+    resultsSource_.clear();
+    resultsDest_.clear();
     statusNote_.clear();
     lastSnapshotPath_.clear();
+    activeRecoveryBase_.clear();
+    pauseDestination_.clear();
+    paused_ = false;
+    skipInterruptedSave_.store(false);
+    checkpointWarning_.clear();
 }
 
-void ScanOrchestrator::workerThread(ScanOptions options) {
+void ScanOrchestrator::workerThread(ScanOptions options, bool temporaryJournal,
+                                    std::wstring finalAutomaticBase,
+                                    std::shared_ptr<void> recoveryLease,
+                                    std::shared_ptr<void> resumeLease) {
     ScanController controller(options.caseSensitive);
     ScanReport report = controller.run(options);
+    std::wstring pauseDestination;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        activeRecoveryBase_.clear(); // too late for a new pause request
+        pauseDestination = pauseDestination_;
+    }
+    if (options.saveEmptyInterruptedSession && cancel_.load()) {
+        report.results.markIncomplete();
+    }
+    std::wstring saveNote;
+    std::wstring resumeBase;
+    const auto& target = !pauseDestination.empty() ? pauseDestination : finalAutomaticBase;
+    const bool publish = !target.empty() && (!pauseDestination.empty() || !cancel_.load());
+    bool keepWorkingFiles = false;
+    if (publish) {
+        std::wstring error;
+        // Before the resume plan is ready, no new verdict has been produced.
+        // The original journal is the complete usable checkpoint in that case.
+        const bool earlyResumePause = !pauseDestination.empty() &&
+                                      !options.resumeFrom.empty() && !report.usedSession;
+        const auto& from = earlyResumePause ? options.resumeFrom : options.sessionOut;
+        if ((earlyResumePause || report.sessionSaved) && session::CopySession(from, target, error)) {
+            report.sessionSaved = true;
+            report.sessionPath = target;
+            if (!pauseDestination.empty()) {
+                resumeBase = target;
+                saveNote = L"Progressi salvati: puoi spegnere. " + session::ContextPath(target);
+            }
+        } else {
+            saveNote = L"Salvataggio nella destinazione richiesta non riuscito.";
+            if (!error.empty()) saveNote += L" " + error;
+            session::ScanSession fallback;
+            if (session::PeekSessionHeader(from, fallback).ok) {
+                keepWorkingFiles = from == options.sessionOut;
+                resumeBase = from;
+            } else if (!options.resumeFrom.empty() &&
+                       session::PeekSessionHeader(options.resumeFrom, fallback).ok) {
+                resumeBase = options.resumeFrom;
+            }
+            if (!resumeBase.empty()) {
+                saveNote += L" Checkpoint disponibile in: " + session::ContextPath(resumeBase);
+            }
+        }
+    }
+    if (temporaryJournal && !keepWorkingFiles && checkpointWarning_.empty()) {
+        for (const auto& path : {session::ContextPath(options.sessionOut),
+                                 session::JournalPath(options.sessionOut),
+                                 session::PrevPath(options.sessionOut)}) {
+            DeleteFileW(path.c_str());
+            DeleteFileW((path + L".tmp").c_str());
+        }
+        if (report.sessionPath == options.sessionOut) {
+            report.sessionSaved = false;
+            report.sessionPath.clear();
+        }
+    }
+    if (recoveryLease) {
+        recoveryLease.reset();
+        RemoveEmptyRecoveryDir(fs::path(options.sessionOut).parent_path());
+    }
+    resumeLease.reset();
 
     // GUI profiling report (only when the profiling .bat launched us): append
     // the hash/emit breakdown to <BV_MFT_PROFILE>.hash.txt alongside the
@@ -711,8 +1053,11 @@ void ScanOrchestrator::workerThread(ScanOptions options) {
     {
         std::lock_guard<std::mutex> lk(mtx_);
         results_ = std::move(report.results);
+        resultsSource_ = options.source;
+        resultsDest_ = options.destination;
         resultsReady_ = true;
         running_ = false;
+        pauseDestination_.clear();
         threadCountUsed_ = report.hashThreadsUsed;
         lastSecondsTotal_ = report.secondsTotal;
         hashingErrors_ = report.hashingErrors;
@@ -785,6 +1130,28 @@ void ScanOrchestrator::workerThread(ScanOptions options) {
             if (lastSessionFellBackToPrev_)
                 statusNote_ += L" ATTENZIONE: contesto sessione principale inutilizzabile:"
                                L" usato il backup precedente.";
+        }
+        if (!resumeBase.empty()) {
+            resumeFile_ = std::move(resumeBase);
+            useResume_ = true;
+            paused_ = true;
+            useSnapshot_ = !options.compareFrom.empty();
+            snapshotFile_ = options.compareFrom;
+            source_ = options.source;
+            dest_ = options.destination;
+            sourcePrefilled_ = destPrefilled_ = false;
+            backend_ = options.backend;
+            verifyPercent_ = report.modeUsed == ScanMode::Size ? 0 : report.verify.percentRequested;
+            verifyPattern_ = report.verify.pattern;
+        } else if (options.saveEmptyInterruptedSession && !options.resumeFrom.empty() &&
+                   report.sourceOk && report.destinationOk && !cancel_.load()) {
+            useResume_ = false;
+            resumeFile_.clear();
+        }
+        if (!saveNote.empty()) statusNote_ = std::move(saveNote);
+        if (!checkpointWarning_.empty()) {
+            if (!statusNote_.empty()) statusNote_ += L" ";
+            statusNote_ += checkpointWarning_;
         }
     }
     std::function<void()> hook;

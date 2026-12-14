@@ -670,6 +670,21 @@ TEST("sync-plan: selection matching and source claims are case-insensitive", [] 
     CHECK(p2.actions[0].op == SyncOp::FileDelete);
 });
 
+TEST("sync-plan: explicit group deletion skips incompatible rows without ancestor cleanup", [] {
+    const FileResult first = MakeRow(Status::Extra, L"one\\a.txt");
+    const FileResult second = MakeRow(Status::Extra, L"two\\b.txt");
+    const FileResult missing = MakeRow(Status::Missing, L"missing.txt");
+    const SyncPlan plan = BuildManualSelectionPlan({&first, &second, &missing},
+                                                   ManualOp::DeleteAtDst, L"C:\\A", L"C:\\B",
+                                                   false);
+    CHECK_EQ(plan.actions.size(), 2ull);
+    CHECK_EQ(plan.summary.deleteFiles, 2ull);
+    CHECK_EQ(plan.summary.deleteDirs, 0ull);
+    CHECK_EQ(plan.skipped.size(), 1ull);
+    CHECK(plan.actions[0].relativePath == first.relativePath);
+    CHECK(plan.actions[1].relativePath == second.relativePath);
+});
+
 TEST("sync-plan: single manual actions", [] {
     const FileResult missing = MakeRow(Status::Missing, L"n.txt", false, 40);
     SyncPlan p = BuildSingleActionPlan(missing, ManualOp::CopyToDst, L"C:\\A", L"C:\\B",

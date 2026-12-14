@@ -93,6 +93,10 @@ const char* SessionErrorName(SessionError e);
 bool SaveSession(const std::wstring& basePath, const ScanSession& session,
                  std::wstring& error);
 
+// Publishes a finished session under a new base, with bounded memory. The
+// source pair and any pre-existing destination files are left untouched.
+bool CopySession(const std::wstring& from, const std::wstring& to, std::wstring& error);
+
 // Append `entries` to <base>.bvj (pure append + flush) and atomically refresh
 // <base>.bvss from `contextSession` (same rows + new entries, updated
 // progress/stats/checkpoint as passed in). The journal file is never

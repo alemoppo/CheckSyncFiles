@@ -5215,7 +5215,7 @@ TEST("orchestrator: session-out run saves a loadable session", [] {
     orch.setSessionOut(base);
     CHECK(orch.snapshot().sessionOut == base);
     CHECK(orch.snapshot().checkpointRows == 1000u);
-    CHECK(orch.snapshot().checkpointSecs == 30u);
+    CHECK(orch.snapshot().checkpointSecs == 120u);
     orch.setCheckpointRows(100);
     orch.setCheckpointSecs(0);
     CHECK(orch.snapshot().checkpointRows == 100u);
@@ -5232,6 +5232,142 @@ TEST("orchestrator: session-out run saves a loadable session", [] {
     const bv::session::LoadOutcome o = bv::session::LoadSession(base, loaded);
     CHECK(o.ok);
     CHECK(!loaded.journal.empty());
+});
+
+TEST("orchestrator: pause saves and arms a session with automatic checkpoints off", [] {
+    const std::wstring dir = MakeTempDir();
+    const std::wstring src = dir + L"\\src";
+    const std::wstring dst = dir + L"\\dst";
+    const std::wstring base = dir + L"\\paused";
+    const std::wstring working = dir + L"\\working";
+    fs::create_directories(src);
+    fs::create_directories(dst);
+    CHECK(WriteFileBytes(src + L"\\a.txt", "a", 1));
+    CHECK(WriteFileBytes(dst + L"\\a.txt", "a", 1));
+    CHECK(WriteFileBytes(dir + L"\\occupied.bvj", "keep", 4));
+
+    std::atomic_bool requested{false}, accepted{false}, rejectedExisting{false};
+    bv::ScanOrchestrator orch;
+    orch.setSource(src);
+    orch.setDest(dst);
+    orch.setBackend(bv::EnumeratorBackend::Win32);
+    orch.setProgressCallback([&] {
+        const auto st = orch.snapshot();
+        if (st.canPause && st.progress.phase == bv::ScanPhase::Hashing &&
+            st.progress.files > 0 && !requested.exchange(true)) {
+            rejectedExisting = !orch.requestPause(dir + L"\\occupied.bvss");
+            accepted = orch.requestPause(base + L".BVSS");
+        }
+    });
+    const bv::ScanOrchestrator::Recovery recovery{dir + L"\\auto", working, false};
+    CHECK(orch.startLiveScan(recovery));
+    CHECK_MSG(WaitForRunDone(orch, 10000), "pause did not finish");
+    const auto paused = orch.snapshot();
+    CHECK(rejectedExisting);
+    CHECK(accepted);
+    CHECK(paused.paused);
+    CHECK(paused.useResume);
+    CHECK(paused.resumeFile == base);
+    CHECK(paused.lastSessionSaved);
+    CHECK(std::filesystem::is_empty(working));
+
+    bv::session::ScanSession session;
+    const auto loaded = bv::session::LoadSession(base, session);
+    CHECK(loaded.ok);
+    CHECK(!loaded.journalTruncated);
+    CHECK(session.state == bv::session::SessionState::Interrupted);
+    CHECK_EQ(session.journal.size(), 1ull);
+
+    const std::wstring secondBase = dir + L"\\paused-again";
+    bv::ScanOrchestrator reopened;
+    reopened.loadResumeSession(base);
+    CHECK(reopened.snapshot().backend == bv::EnumeratorBackend::Win32);
+    reopened.setProgressCallback([&] {
+        const auto st = reopened.snapshot();
+        if (st.canPause && st.progress.phase == bv::ScanPhase::EnumerateSource &&
+            st.progress.files > 0) {
+            reopened.requestPause(secondBase);
+        }
+    });
+    CHECK(reopened.startLiveScan(recovery));
+    CHECK_MSG(WaitForRunDone(reopened, 10000), "second pause did not finish");
+    CHECK(reopened.snapshot().resumeFile == secondBase);
+    bv::session::ScanSession secondSession;
+    CHECK(bv::session::LoadSession(secondBase, secondSession).ok);
+    CHECK(secondSession.journal == session.journal);
+
+    orch.loadResumeSession(secondBase);
+    orch.setCheckpointRows(0);
+    orch.setCheckpointSecs(0);
+    CHECK(orch.startLiveScan({recovery.folder, working, true}));
+    CHECK_MSG(WaitForRunDone(orch, 10000), "resume did not finish");
+    const auto resumed = orch.snapshot();
+    CHECK(resumed.lastUsedSession);
+    CHECK(resumed.lastSessionSaved);
+    CHECK(!std::filesystem::is_empty(recovery.folder));
+    CHECK(std::filesystem::is_empty(working));
+    CHECK_EQ(resumed.lastSessionReused, 1ull);
+    CHECK_EQ(orch.results().stats.identicalFiles, 1ull);
+
+    const auto oldAutomatic = fs::directory_iterator(recovery.folder)->path();
+    CHECK(orch.startLiveScan({recovery.folder, working, true, false}));
+    CHECK_MSG(WaitForRunDone(orch, 10000), "fresh scan did not finish");
+    CHECK(!fs::exists(oldAutomatic));
+    CHECK(fs::exists(bv::session::ContextPath(secondBase)));
+});
+
+TEST("scan: managed checkpoint write failure is reported once and does not stop comparison", [] {
+    const std::wstring dir = MakeTempDir();
+    const std::wstring src = dir + L"\\src";
+    const std::wstring dst = dir + L"\\dst";
+    fs::create_directories(src);
+    fs::create_directories(dst);
+    CHECK(WriteFileBytes(src + L"\\a.txt", "a", 1));
+    CHECK(WriteFileBytes(dst + L"\\a.txt", "a", 1));
+    std::atomic_uint warnings{0};
+    bv::ScanOptions options;
+    options.source = src;
+    options.destination = dst;
+    options.mode = bv::ScanMode::Size;
+    options.backend = bv::EnumeratorBackend::Win32;
+    options.sessionOut = dir + L"\\missing-folder\\checkpoint";
+    options.checkpointRows = 1;
+    options.onCheckpointError = [&](const std::wstring& error) {
+        if (!error.empty()) ++warnings;
+    };
+    bv::ScanController controller(false);
+    const auto report = controller.run(options);
+    CHECK_EQ(warnings.load(), 1u);
+    CHECK(report.sourceOk && report.destinationOk);
+    CHECK_EQ(report.results.stats.identicalFiles, 1ull);
+    CHECK(!report.sessionSaved);
+});
+
+TEST("orchestrator: explicit stop does not publish an interrupted session", [] {
+    const std::wstring dir = MakeTempDir();
+    const std::wstring src = dir + L"\\src";
+    const std::wstring dst = dir + L"\\dst";
+    const std::wstring automatic = dir + L"\\auto";
+    fs::create_directories(src);
+    fs::create_directories(dst);
+    CHECK(WriteFileBytes(src + L"\\a.txt", "a", 1));
+    CHECK(WriteFileBytes(dst + L"\\a.txt", "a", 1));
+
+    bv::ScanOrchestrator orch;
+    orch.setSource(src);
+    orch.setDest(dst);
+    orch.setBackend(bv::EnumeratorBackend::Win32);
+    orch.setCheckpointRows(0);
+    orch.setProgressCallback([&] {
+        const auto st = orch.snapshot();
+        if (st.canPause) orch.stopWithoutSaving();
+    });
+    CHECK(orch.startLiveScan({automatic, dir + L"\\working", true}));
+    CHECK_MSG(WaitForRunDone(orch, 10000), "stop did not finish");
+    CHECK(orch.snapshot().cancelled);
+    CHECK(!orch.snapshot().lastSessionSaved);
+    CHECK(!orch.snapshot().useResume);
+    CHECK(std::filesystem::is_empty(automatic));
 });
 
 TEST("orchestrator: resume run reuses rows and matches the first run", [] {
@@ -6260,6 +6396,50 @@ TEST("singleverify: random resolves independently, never literally", [] {
         const auto st = orch.snapshot();
         CHECK(!st.verifyRunning);
     }
+    orch.shutdown();
+});
+
+TEST("verify-selection: interruption keeps completed rows and leaves the rest untouched", [] {
+    const std::wstring dir = MakeTempDir();
+    const std::wstring src = dir + L"\\src";
+    const std::wstring dst = dir + L"\\dst";
+    fs::create_directories(src);
+    fs::create_directories(dst);
+    CHECK(WriteFileBytes(src + L"\\resolved.txt", "a", 1));
+    CHECK(WriteFileBytes(dst + L"\\resolved.txt", "a", 1));
+    CHECK(WriteFileBytes(src + L"\\missing.txt", "b", 1));
+
+    std::promise<void> finished;
+    auto done = finished.get_future();
+    std::atomic_bool published{false};
+    bv::ScanOrchestrator orch;
+    orch.setProgressCallback([&] {
+        const auto st = orch.snapshot();
+        if (st.verifyRunning && st.verifyPath == L"interrupted.txt") orch.stop();
+        if (!st.verifyRunning && st.verifyDone == 2 && !published.exchange(true)) {
+            finished.set_value();
+        }
+    });
+
+    bv::ScanOrchestrator::SingleVerifyParams settings;
+    settings.sourceRoot = src;
+    settings.destRoot = dst;
+    settings.percent = 0;
+    CHECK(orch.requestVerifySelection(settings,
+                                      {L"resolved.txt", L"missing.txt", L"interrupted.txt"}));
+    CHECK(done.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    bv::ScanOrchestrator::VerifyReport report;
+    CHECK(orch.takeVerifyReport(report));
+    CHECK_EQ(report.total, 3ull);
+    CHECK(report.cancelled);
+    CHECK(!report.failed);
+    CHECK_EQ(report.rows.size(), 2ull);
+    CHECK(report.rows[0].relativePath == L"resolved.txt");
+    CHECK(report.rows[0].status == bv::Status::Identical);
+    CHECK(report.rows[1].relativePath == L"missing.txt");
+    CHECK(report.rows[1].status == bv::Status::Missing);
+    CHECK(!orch.snapshot().cancelled);
+    CHECK(!orch.takeVerifyReport(report));
     orch.shutdown();
 });
 

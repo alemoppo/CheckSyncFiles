@@ -234,6 +234,26 @@ TEST("session: round-trip preserves every significant field", [] {
     CheckSessionEqual(src, loaded);
 });
 
+TEST("session: publishing a copy preserves the offline input and never replaces an existing pair", [] {
+    TempDir tmp;
+    const auto from = tmp.path + L"\\from";
+    const auto to = tmp.path + L"\\to";
+    auto original = MakeRichSession();
+    original.sourceSnapshot = L"C:\\backup\\index.bin";
+    std::wstring error;
+    CHECK(SaveSession(from, original, error));
+    CHECK(CopySession(from, to, error));
+    CHECK(!CopySession(from, to, error));
+
+    ScanSession saved;
+    const auto loaded = LoadSession(to, saved);
+    CHECK(loaded.ok);
+    CHECK(!loaded.journalTruncated);
+    CHECK(saved.sourceSnapshot == original.sourceSnapshot);
+    CHECK(saved.journal == original.journal);
+    CHECK(fs::exists(JournalPath(from)));
+});
+
 TEST("session: NeedsReverify staleness matrix", [] {
     const JournalEntry e = MakeEntry(L"f.txt", Status::Identical, true);
     // Same size + same mtime on both sides: reusable.

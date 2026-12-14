@@ -126,8 +126,9 @@ struct ScanSession {
     // different base forks a new identity.
     std::string sessionId;
     uint64_t createdAtUnix = 0; // Unix seconds (UTC)
-    std::wstring sourceA;    // live root, or snapshot path for offline runs
+    std::wstring sourceA;    // live root, or the root recorded in the source snapshot
     std::wstring sourceB;    // destination root
+    std::wstring sourceSnapshot; // optional input snapshot file for offline resume
     ScanSettings settings;
     SessionState state = SessionState::InProgress;
     SideProgress progressA;

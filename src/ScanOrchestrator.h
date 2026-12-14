@@ -58,15 +58,23 @@ public:
         // Checkpoint knobs applied to armed session runs (0 = that trigger
         // off; both 0 = save at the end only). Defaults: 1000 rows / 30 s.
         uint64_t checkpointRows = 1000;
-        uint64_t checkpointSecs = 30;
+        uint64_t checkpointSecs = 120;
+        bool canPause = false;
+        bool pauseSaving = false;
+        bool paused = false;
+        std::wstring activeRecoveryBase;
+        std::wstring checkpointWarning;
 
         bool running = false;
         bool resultsReady = false;
+        std::wstring resultsSource;
+        std::wstring resultsDest;
         bool cancelled = false; // last run was interrupted by the user
-        // A single-file re-verification is in flight (see requestSingleVerify)
-        // and which relative path it is checking, for status display.
+        // Re-verification progress, for one row or a selection.
         bool verifyRunning = false;
         std::wstring verifyPath;
+        size_t verifyDone = 0;
+        size_t verifyTotal = 0;
         // A filesystem sync is in flight (see requestSync): done/total/current
         // for the determinate progress bar and status line.
         bool syncRunning = false;
@@ -154,6 +162,17 @@ public:
     // when none is pending; the slot is cleared on take.
     bool takeSingleVerifyResult(SingleVerifyOutcome& out);
 
+    struct VerifyReport {
+        std::vector<FileResult> rows;
+        size_t total = 0;
+        bool cancelled = false;
+        bool failed = false;
+    };
+    // Shares the single-file worker and settings across the entire selection.
+    bool requestVerifySelection(const SingleVerifyParams& settings,
+                                std::vector<std::wstring> relativePaths);
+    bool takeVerifyReport(VerifyReport& out);
+
     // -- Filesystem sync ("Sincronizza tutto" + single-row actions) ---------
     // Runs a frozen SyncPlan on a dedicated worker (same pattern as the
     // single verify: by-value plan, own cancel flag, outcome published for
@@ -168,6 +187,16 @@ public:
     // startLiveScan handles both the live case (source + destination) and the
     // offline case (snapshot + destination), mirroring the previous UI logic.
     bool startLiveScan();
+    struct Recovery {
+        std::wstring folder;
+        std::wstring workingFolder;
+        bool automatic = true;
+        bool resumeLoaded = true;
+    };
+    bool startLiveScan(const Recovery& recovery);
+    // Stops a managed comparison and publishes its final checkpoint at `file`.
+    bool requestPause(std::wstring file);
+    void stopWithoutSaving();
     // Captures the source index to `outFile` (the caller already picked it with
     // a save dialog). Returns false when no source is set.
     bool startSnapshotScan(const std::wstring& outFile);
@@ -175,7 +204,7 @@ public:
     void stop();
     // Exports the last results as CSV. Fails when no completed scan is present;
     // the status note carries the outcome in either case.
-    bool exportCsv(const std::wstring& path);
+    bool exportCsv(const std::wstring& path, const ResultSet* displayed = nullptr);
     // Cancels and joins the worker thread. Safe to call at any time.
     void shutdown();
 
@@ -200,11 +229,10 @@ public:
     profiling::DirTimingReport dirTiming() const;
 
 private:
-    void workerThread(ScanOptions options);
-    // Dedicated single-verify worker: runs one VerifySingleFile, then
-    // publishes the outcome and clears verifyRunning_ under mtx_. Touches
-    // only its by-value request plus verify* state; never GUI objects.
-    void verifyThread(SingleVerifyRequest req);
+    void workerThread(ScanOptions options, bool temporaryJournal,
+                      std::wstring finalAutomaticBase, std::shared_ptr<void> recoveryLease,
+                      std::shared_ptr<void> resumeLease);
+    void verifyThread(SingleVerifyRequest req, std::vector<std::wstring> paths);
     // Dedicated sync worker: runs ExecutePlan, then publishes the report and
     // clears syncRunning_ under mtx_. Touches only its by-value plan plus
     // sync* state; never GUI objects.
@@ -247,7 +275,7 @@ private:
     bool sourcePrefilled_ = false;
     bool destPrefilled_ = false;
     uint64_t checkpointRows_ = 1000;
-    uint64_t checkpointSecs_ = 30;
+    uint64_t checkpointSecs_ = 120;
     bool lastUsedSession_ = false;
     bool lastSessionSaved_ = false;
     uint64_t lastSessionReused_ = 0;
@@ -257,6 +285,12 @@ private:
     size_t lastSessionRecovered_ = 0;
     bool lastSessionFellBackToPrev_ = false;
     std::wstring lastSessionPath_;
+    std::wstring activeRecoveryBase_;
+    std::wstring pauseDestination_;
+    std::wstring activeScanSource_, activeScanDest_;
+    std::wstring checkpointWarning_;
+    bool paused_ = false;
+    std::atomic_bool skipInterruptedSave_{false};
 
     // Run state.
     bool running_ = false;
@@ -269,8 +303,12 @@ private:
     std::thread verifyThread_;
     bool verifyRunning_ = false;
     bool verifyReady_ = false;
-    SingleVerifyOutcome pendingVerify_;
+    VerifyReport pendingVerify_;
     std::wstring verifyPath_;
+    size_t verifyDone_ = 0;
+    size_t verifyTotal_ = 0;
+    std::wstring resultsSource_;
+    std::wstring resultsDest_;
     // Sync state. syncCancel_ is deliberately separate (same rationale as
     // verifyCancel_): the three operations never run concurrently.
     std::atomic_bool syncCancel_{false};

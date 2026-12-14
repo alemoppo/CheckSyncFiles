@@ -412,6 +412,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
     std::atomic_bool checkpointStop{false};
     std::mutex checkpointMutex;
     std::wstring checkpointError; // first checkpoint failure (reported as note)
+    std::atomic_bool checkpointFailed{false};
     std::thread checkpointThread;
 
     // Moves captured rows into the session files (serialized by
@@ -424,6 +425,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
     // cancel paths so a reported save always matches files on disk.
     auto doCheckpoint = [&](session::SessionState state, bool force = false) -> bool {
         std::lock_guard<std::mutex> lock(checkpointMutex);
+        if (checkpointFailed.load()) return false;
         if (checkpointSessionId.empty()) {
             if (keepSessionIdentity) {
                 checkpointSessionId = keepSessionId;
@@ -450,6 +452,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
         ctx.createdAtUnix = checkpointCreatedAt;
         ctx.sourceA = SessionSourceA(haveCompare, loadedRoot, options.source);
         ctx.sourceB = options.destination;
+        ctx.sourceSnapshot = options.compareFrom;
         // Persist the EFFECTIVE mode: Content may have degraded to Size
         // (digest-less snapshot), and journaled rows were produced under it.
         ctx.settings.mode = report.modeUsed;
@@ -476,6 +479,12 @@ ScanReport ScanController::run(const ScanOptions& options) {
         }
         if (!ok) {
             if (checkpointError.empty()) checkpointError = werr;
+            if (options.onCheckpointError) {
+                checkpointFailed.store(true);
+                rowSink.stop();
+                std::vector<session::JournalEntry>().swap(checkpointPending);
+                options.onCheckpointError(werr);
+            }
             return false;
         }
         checkpointPending.clear();
@@ -488,7 +497,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
     // from the progress callbacks) or when the time interval elapsed. Stops on
     // request or cancellation; the final save is the main thread's job.
     auto pumpMain = [&]() {
-        while (!checkpointStop.load(std::memory_order_relaxed)) {
+        while (!checkpointStop.load(std::memory_order_relaxed) && !checkpointFailed.load()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             if (checkpointStop.load(std::memory_order_relaxed)) break;
             if (options.cancel && options.cancel->load(std::memory_order_relaxed)) break;
@@ -509,7 +518,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
     // Row-count trigger for the progress callbacks (cheap: one atomic load and
     // a flag store; the pump thread does the file I/O).
     auto maybeRequestCheckpoint = [&]() {
-        if (!checkpointOn) return;
+        if (!checkpointOn || checkpointFailed.load()) return;
         const size_t total =
             checkpointTakenTotal.load(std::memory_order_relaxed) + rowSink.size();
         if (session::ShouldCheckpoint(
@@ -1132,6 +1141,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
         }
         sess.sourceA = SessionSourceA(haveCompare, loadedRoot, options.source);
         sess.sourceB = options.destination;
+        sess.sourceSnapshot = options.compareFrom;
         // See doCheckpoint: the journaled rows were produced under the
         // effective mode, which may differ from the requested one.
         sess.settings.mode = report.modeUsed;
@@ -1194,7 +1204,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
         // no rows by construction, so everything journaled is complete.
         const bool cancelled = options.cancel && options.cancel->load(std::memory_order_relaxed);
         bool interruptedSaved = false;
-        if (cancelled) {
+        if (cancelled && !(options.skipInterruptedSave && options.skipInterruptedSave->load())) {
             if (checkpointUsed) {
                 // A bootstrapped session is always left marked Interrupted,
                 // even with no new rows (context-only rewrite, journal
@@ -1202,12 +1212,14 @@ ScanReport ScanController::run(const ScanOptions& options) {
                 // data and still refuses, leaving prior checkpoints intact).
                 // Without any persisted checkpoint yet, only actual rows
                 // justify creating session files.
-                if (!checkpointPending.empty() || rowSink.size() > 0 || checkpointBootstrapped)
+                if (!checkpointPending.empty() || rowSink.size() > 0 || checkpointBootstrapped ||
+                    options.saveEmptyInterruptedSession)
                     interruptedSaved =
                         doCheckpoint(session::SessionState::Interrupted, true);
             } else {
                 std::vector<ClassifiedRow> rows = rowSink.take();
-                if (!sessionReusedEntries.empty() || !rows.empty()) {
+                if (!sessionReusedEntries.empty() || !rows.empty() ||
+                    options.saveEmptyInterruptedSession) {
                     session::ScanSession sess =
                         buildFinalSession(session::SessionState::Interrupted);
                     sess.journal = std::move(sessionReusedEntries);
