@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <string>
 
 #define WIN32_LEAN_AND_MEAN
@@ -35,9 +36,11 @@ enum class HashStatus : uint8_t {
 // stream stops early and returns Cancelled (no digest, no fake read error) so a
 // running hashing pool can be drained quickly on Interrompi instead of reading
 // the rest of every in-flight file to the end.
+// `onChunkHashed`, if supplied, runs after each nonempty chunk is hashed.
 HashStatus Sha256File(const std::wstring& path, std::array<uint8_t, 32>& digest,
                       profiling::FileTimings* timings = nullptr,
-                      const std::atomic_bool* cancel = nullptr);
+                      const std::atomic_bool* cancel = nullptr,
+                      const std::function<void()>& onChunkHashed = {});
 
 // SHA-256 of an in-memory buffer (e.g. a link target string) into digest.
 // Used for link-vs-link comparison rows, which carry digests like content
@@ -73,7 +76,8 @@ template <bool Profile>
 HashStatus Sha256FileFromHandle(HANDLE h, std::array<uint8_t, 32>& digest,
                                 profiling::FileTimings* timings,
                                 const std::atomic_bool* cancel = nullptr,
-                                const partial::PartialReadPlan* plan = nullptr);
+                                const partial::PartialReadPlan* plan = nullptr,
+                                const std::function<void()>& onChunkHashed = {});
 
 // Reports the current size and last-write time (FILETIME ticks) of an
 // ALREADY-OPEN handle, reusing exactly the conversion StatFile() performs on

@@ -65,6 +65,7 @@ public:
         bool inUse = false;
         bool isDir = false;
         uint64_t dataSize = 0; // size of the unnamed $DATA stream only
+        bool hasDataSize = false;
         // Timestamps parsed from the record. mtime comes from $FILE_NAME
         // (offset +0x10); standardMtime from $STANDARD_INFORMATION (offset +0x08).
         // lastWriteTime is the value enumerate() emits in FileEntry: SI when
@@ -96,13 +97,15 @@ public:
     // Outcome of MergeRecordForTest: what a record carries after the same
     // Pass A + Pass B reconstruction a scan performs (see ResolveDirectoryForTest
     // for the chain). Exposes the merged $FILE_NAME list and $STANDARD_INFORMATION
-    // timestamp so the order-independent recovery of those attributes (and the
+    // timestamp and the unnamed $DATA size so recovery of those attributes (and the
     // Pass A + Pass B dedup) can be asserted deterministically in-memory.
     struct MergedRecordInfo {
         bool parsed = false;
         bool inUse = false;
         uint64_t mtime = 0;         // best-known $FILE_NAME mtime (last wins)
         uint64_t standardMtime = 0; // $STANDARD_INFORMATION modified time
+        uint64_t dataSize = 0;
+        bool hasDataSize = false;
         std::vector<MergedNameInfo> names;
     };
 

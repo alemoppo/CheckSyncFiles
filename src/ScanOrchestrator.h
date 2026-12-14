@@ -64,6 +64,7 @@ public:
         bool paused = false;
         std::wstring activeRecoveryBase;
         std::wstring checkpointWarning;
+        bool checkpointAborted = false;
 
         bool running = false;
         bool resultsReady = false;
@@ -218,6 +219,8 @@ public:
     // observe that a start acquired the lock. The hook must not acquire mtx_
     // (it is already held) and must not block indefinitely.
     void setStartLockedHook(std::function<void()> hook);
+    void setBeforePeriodicCheckpointHook(
+        std::function<void(const std::wstring&, bool)> hook);
 
     // -- Read-only state ------------------------------------------------------
     UiSnapshot snapshot() const;
@@ -289,6 +292,7 @@ private:
     std::wstring pauseDestination_;
     std::wstring activeScanSource_, activeScanDest_;
     std::wstring checkpointWarning_;
+    bool checkpointAborted_ = false;
     bool paused_ = false;
     std::atomic_bool skipInterruptedSave_{false};
 
@@ -338,6 +342,7 @@ private:
 
     std::function<void()> beforeNotifyHook_;
     std::function<void()> startLockedHook_;
+    std::function<void(const std::wstring&, bool)> beforePeriodicCheckpointHook_;
 
     // Content-hash profiler for the GUI. Owned here (recreated per run in the
     // start entry points so each run starts from zero) and handed to

@@ -5316,7 +5316,90 @@ TEST("orchestrator: pause saves and arms a session with automatic checkpoints of
     CHECK(fs::exists(bv::session::ContextPath(secondBase)));
 });
 
-TEST("scan: managed checkpoint write failure is reported once and does not stop comparison", [] {
+static void CheckPeriodicCheckpointFailure(bool preservePrevious) {
+    const std::wstring dir = MakeTempDir();
+    const std::wstring a = dir + L"\\a";
+    const std::wstring b = dir + L"\\b";
+    // The private journal keeps its own 1000-row threshold even when the
+    // automatic controls are off.
+    const int filesPerDir = preservePrevious ? 1000 : 1;
+    for (const auto& root : {a, b}) {
+        fs::create_directories(root + L"\\child");
+        for (int i = 0; i < filesPerDir; ++i) {
+            const auto leaf = std::to_wstring(i) + L".txt";
+            CHECK(WriteFileBytes(root + L"\\" + leaf, "a", 1));
+            CHECK(WriteFileBytes(root + L"\\child\\" + leaf, "b", 1));
+        }
+    }
+
+    std::atomic_bool heldRoot{false}, heldChild{false}, faultCreated{false};
+    bv::ScanOrchestrator orch;
+    orch.setSource(a);
+    orch.setDest(b);
+    orch.setVerifyPercent(0);
+    orch.setBackend(bv::EnumeratorBackend::Win32);
+    orch.setCheckpointRows(1);
+    orch.setBeforePeriodicCheckpointHook([&](const std::wstring& base, bool hasCheckpoint) {
+        if (hasCheckpoint != preservePrevious) return;
+        std::error_code ec;
+        faultCreated = fs::create_directory(bv::session::ContextPath(base) + L".tmp", ec);
+    });
+    orch.setProgressCallback([&] {
+        const auto st = orch.snapshot();
+        if (!st.canPause || st.progress.phase != bv::ScanPhase::CompareDestination) return;
+        const bool atRoot = st.progress.currentPath.empty();
+        if (atRoot ? heldRoot.exchange(true) : !preservePrevious || heldChild.exchange(true))
+            return;
+
+        // Park one enumerator at each directory boundary. The other side
+        // can finish matching its entries while the checkpoint pump runs.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        const auto context = bv::session::ContextPath(st.activeRecoveryBase);
+        while (std::chrono::steady_clock::now() < deadline) {
+            std::error_code ec;
+            if (orch.snapshot().cancelled ||
+                (atRoot && preservePrevious && fs::exists(context, ec))) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    });
+    const bv::ScanOrchestrator::Recovery recovery{
+        dir + L"\\auto", dir + L"\\working", !preservePrevious};
+    CHECK(orch.startLiveScan(recovery));
+    CHECK_MSG(WaitForRunDone(orch, 15000), "checkpoint abort did not finish");
+    const auto stopped = orch.snapshot();
+    CHECK(faultCreated);
+    CHECK(stopped.checkpointAborted);
+    CHECK(stopped.cancelled);
+    CHECK(!orch.results().enumerationComplete);
+    CHECK(stopped.useResume == preservePrevious);
+    CHECK(!stopped.checkpointWarning.empty());
+    if (!preservePrevious) {
+        CHECK(stopped.resumeFile.empty());
+        CHECK(stopped.statusNote.find(L"Nessun checkpoint valido") != std::wstring::npos);
+        return;
+    }
+
+    bv::session::ScanSession saved;
+    CHECK(bv::session::LoadSession(stopped.resumeFile, saved).ok);
+    CHECK(!saved.journal.empty());
+    orch.setProgressCallback({});
+    orch.setBeforePeriodicCheckpointHook({});
+    CHECK(orch.startLiveScan(recovery));
+    CHECK_MSG(WaitForRunDone(orch, 10000), "resume after checkpoint abort did not finish");
+    CHECK(!orch.snapshot().cancelled);
+    CHECK(orch.snapshot().lastSessionReused > 0);
+    CHECK_EQ(orch.results().stats.identicalFiles, 2ull * filesPerDir);
+}
+
+TEST("scan: periodic failure after a checkpoint aborts and arms recovery", [] {
+    CheckPeriodicCheckpointFailure(true);
+});
+
+TEST("scan: first periodic checkpoint failure aborts without arming recovery", [] {
+    CheckPeriodicCheckpointFailure(false);
+});
+
+TEST("scan: final save failure leaves the completed comparison usable", [] {
     const std::wstring dir = MakeTempDir();
     const std::wstring src = dir + L"\\src";
     const std::wstring dst = dir + L"\\dst";
@@ -5331,14 +5414,15 @@ TEST("scan: managed checkpoint write failure is reported once and does not stop 
     options.mode = bv::ScanMode::Size;
     options.backend = bv::EnumeratorBackend::Win32;
     options.sessionOut = dir + L"\\missing-folder\\checkpoint";
-    options.checkpointRows = 1;
-    options.onCheckpointError = [&](const std::wstring& error) {
-        if (!error.empty()) ++warnings;
+    options.onCheckpointError = [&](const std::wstring& error, bool duringScan) {
+        if (!error.empty() && !duringScan) ++warnings;
     };
     bv::ScanController controller(false);
     const auto report = controller.run(options);
     CHECK_EQ(warnings.load(), 1u);
     CHECK(report.sourceOk && report.destinationOk);
+    CHECK(report.results.enumerationComplete);
+    CHECK(!report.checkpointAborted);
     CHECK_EQ(report.results.stats.identicalFiles, 1ull);
     CHECK(!report.sessionSaved);
 });
@@ -5642,6 +5726,44 @@ TEST("mft: ParseRecord unnamed $DATA only", [] {
     CHECK_EQ(result.dataSize, 48u);
 });
 
+TEST("mft: the first unnamed $DATA extent supplies the size via $ATTRIBUTE_LIST", [] {
+    constexpr uint64_t base = 1010, first = 1009, later = 1011;
+    constexpr uint16_t baseSeq = 3;
+    constexpr uint64_t streamSize = 266889152752ull;
+    constexpr uint64_t baseRef = base | (uint64_t{baseSeq} << 48);
+    auto makeRecords = [&](uint16_t listedSeq, uint64_t firstOwner, int64_t firstVcn) {
+        std::vector<uint8_t> list;
+        PushAttrListEntry(list, 0x80, L"", later, 1, 8);
+        PushAttrListEntry(list, 0x80, L"Zone.Identifier", first, 1, 0);
+        PushAttrListEntry(list, 0x80, L"", first, listedSeq, 0);
+        auto b = BuildFileRecord(base, baseSeq, 0x0001, 0);
+        AppendResidentAttr(b, 0x20, L"", list);
+        auto f = BuildFileRecord(first, 1, 0x0001, firstOwner);
+        AppendNonResidentAttr(f, 0x80, L"", firstVcn, 7, 1, streamSize);
+        AppendResidentDataAttr(f, 0x80, L"Zone.Identifier", 26);
+        auto tail = BuildFileRecord(later, 1, 0x0001, baseRef);
+        AppendNonResidentAttr(tail, 0x80, L"", 8, 8, 1, 123);
+        FinishRecord(b);
+        FinishRecord(f);
+        FinishRecord(tail);
+        return std::map<uint64_t, std::vector<uint8_t>>{{base, b}, {first, f}, {later, tail}};
+    };
+
+    const auto live = MftEnumerator::MergeRecordForTest(makeRecords(1, baseRef, 0), base);
+    CHECK(live.hasDataSize);
+    CHECK_EQ(live.dataSize, streamSize);
+    CHECK(!MftEnumerator::MergeRecordForTest(makeRecords(2, baseRef, 0), base).hasDataSize);
+    CHECK(!MftEnumerator::MergeRecordForTest(makeRecords(1, baseRef + 2, 0), base).hasDataSize);
+    CHECK(!MftEnumerator::MergeRecordForTest(makeRecords(1, baseRef, 1), base).hasDataSize);
+});
+
+TEST("mft: a known zero-byte stream is distinct from a missing size", [] {
+    auto record = BuildFileRecordWithData(1012, 1, 0x0001, 0, L"empty.txt", {}, 0);
+    const auto parsed = MftEnumerator::ParseRecordForTest(record);
+    CHECK(parsed.hasDataSize);
+    CHECK_EQ(parsed.dataSize, 0ull);
+});
+
 // Test B: Unnamed $DATA + named ADS => dataSize == 48 (ADS must NOT overwrite)
 TEST("mft: ParseRecord unnamed $DATA + named ADS", [] {
     auto rec = BuildFileRecordWithData(1001, 1, 0x0001, 0, L"test.txt", {L"Zone.Identifier"}, 48);
@@ -5693,6 +5815,7 @@ TEST("mft: ParseRecord non-resident named ADS only dataSize 0", [] {
     auto result = MftEnumerator::ParseRecordForTest(r);
     // dataSize deve rimanere 0 (nessun unnamed $DATA), il named ADS deve essere ignorato.
     CHECK_EQ(result.dataSize, 0u);
+    CHECK(!result.hasDataSize);
 });
 
 // ---------------------------------------------------------------------------

@@ -362,6 +362,12 @@ bool ScanOrchestrator::requestSingleVerify(const SingleVerifyParams& params) {
     return requestVerifySelection(params, {params.relativePath});
 }
 
+void ScanOrchestrator::setBeforePeriodicCheckpointHook(
+    std::function<void(const std::wstring&, bool)> hook) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    beforePeriodicCheckpointHook_ = std::move(hook);
+}
+
 bool ScanOrchestrator::requestVerifySelection(const SingleVerifyParams& params,
                                               std::vector<std::wstring> relativePaths) {
     if (relativePaths.empty()) return false;
@@ -679,10 +685,15 @@ bool ScanOrchestrator::startLiveScan(const Recovery& recovery) {
         options.saveEmptyInterruptedSession = managed;
         if (managed) {
             options.skipInterruptedSave = &skipInterruptedSave_;
-            options.onCheckpointError = [this](const std::wstring& error) {
+            options.beforePeriodicCheckpoint = beforePeriodicCheckpointHook_;
+            const auto context = session::ContextPath(options.sessionOut);
+            options.onCheckpointError = [this, context](const std::wstring& error,
+                                                         bool duringScan) {
                 {
                     std::lock_guard<std::mutex> lk(mtx_);
-                    checkpointWarning_ = L"Salvataggi sospesi: " + error;
+                    checkpointWarning_ = (duringScan ? L"Scansione interrotta: checkpoint non scritto. "
+                                                     : L"Salvataggio finale non riuscito. ") +
+                                         context + L": " + error;
                     statusNote_ = checkpointWarning_;
                 }
                 notify();
@@ -877,6 +888,7 @@ ScanOrchestrator::UiSnapshot ScanOrchestrator::snapshot() const {
     s.paused = paused_;
     s.activeRecoveryBase = activeRecoveryBase_;
     s.checkpointWarning = checkpointWarning_;
+    s.checkpointAborted = checkpointAborted_;
     s.running = running_;
     s.resultsReady = resultsReady_;
     s.resultsSource = resultsSource_;
@@ -968,6 +980,7 @@ void ScanOrchestrator::resetForRunLocked() {
     paused_ = false;
     skipInterruptedSave_.store(false);
     checkpointWarning_.clear();
+    checkpointAborted_ = false;
 }
 
 void ScanOrchestrator::workerThread(ScanOptions options, bool temporaryJournal,
@@ -990,7 +1003,23 @@ void ScanOrchestrator::workerThread(ScanOptions options, bool temporaryJournal,
     const auto& target = !pauseDestination.empty() ? pauseDestination : finalAutomaticBase;
     const bool publish = !target.empty() && (!pauseDestination.empty() || !cancel_.load());
     bool keepWorkingFiles = false;
-    if (publish) {
+    if (report.checkpointAborted) {
+        for (const auto& candidate : {options.sessionOut, options.resumeFrom}) {
+            if (candidate.empty()) continue;
+            session::ScanSession header;
+            std::error_code ec;
+            if (session::PeekSessionHeader(candidate, header).ok &&
+                fs::is_regular_file(session::JournalPath(candidate), ec)) {
+                resumeBase = candidate;
+                keepWorkingFiles = candidate == options.sessionOut;
+                break;
+            }
+        }
+        saveNote = resumeBase.empty()
+            ? L"Nessun checkpoint valido disponibile per la ripresa."
+            : L"Premi RIPRENDI per usare l'ultimo checkpoint valido: " +
+              session::ContextPath(resumeBase);
+    } else if (publish) {
         std::wstring error;
         // Before the resume plan is ready, no new verdict has been produced.
         // The original journal is the complete usable checkpoint in that case.
@@ -1057,6 +1086,7 @@ void ScanOrchestrator::workerThread(ScanOptions options, bool temporaryJournal,
         resultsDest_ = options.destination;
         resultsReady_ = true;
         running_ = false;
+        checkpointAborted_ = report.checkpointAborted;
         pauseDestination_.clear();
         threadCountUsed_ = report.hashThreadsUsed;
         lastSecondsTotal_ = report.secondsTotal;
@@ -1134,22 +1164,27 @@ void ScanOrchestrator::workerThread(ScanOptions options, bool temporaryJournal,
         if (!resumeBase.empty()) {
             resumeFile_ = std::move(resumeBase);
             useResume_ = true;
-            paused_ = true;
+            paused_ = !report.checkpointAborted && cancel_.load();
             useSnapshot_ = !options.compareFrom.empty();
             snapshotFile_ = options.compareFrom;
             source_ = options.source;
             dest_ = options.destination;
-            sourcePrefilled_ = destPrefilled_ = false;
+            sourcePrefilled_ = destPrefilled_ = true;
             backend_ = options.backend;
             verifyPercent_ = report.modeUsed == ScanMode::Size ? 0 : report.verify.percentRequested;
             verifyPattern_ = report.verify.pattern;
-        } else if (options.saveEmptyInterruptedSession && !options.resumeFrom.empty() &&
-                   report.sourceOk && report.destinationOk && !cancel_.load()) {
+        } else if (report.checkpointAborted ||
+                   (options.saveEmptyInterruptedSession && !options.resumeFrom.empty() &&
+                    report.sourceOk && report.destinationOk && !cancel_.load())) {
             useResume_ = false;
             resumeFile_.clear();
         }
-        if (!saveNote.empty()) statusNote_ = std::move(saveNote);
-        if (!checkpointWarning_.empty()) {
+        if (report.checkpointAborted) {
+            statusNote_ = checkpointWarning_ + L" " + saveNote;
+        } else if (!saveNote.empty()) {
+            statusNote_ = std::move(saveNote);
+        }
+        if (!report.checkpointAborted && !checkpointWarning_.empty()) {
             if (!statusNote_.empty()) statusNote_ += L" ";
             statusNote_ += checkpointWarning_;
         }

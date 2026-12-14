@@ -142,7 +142,10 @@ struct ScanOptions {
     // checkpoints intact.
     bool saveEmptyInterruptedSession = false;
     const std::atomic_bool* skipInterruptedSave = nullptr;
-    std::function<void(const std::wstring&)> onCheckpointError;
+    // Managed GUI callback: a periodic failure aborts the scan; a final
+    // save failure only reports the error.
+    std::function<void(const std::wstring&, bool duringScan)> onCheckpointError;
+    std::function<void(const std::wstring&, bool hasCheckpoint)> beforePeriodicCheckpoint;
 };
 
 struct ScanReport {
@@ -195,6 +198,7 @@ struct ScanReport {
     uint64_t sessionStale = 0;  // journaled paths routed to re-verification
     bool sessionSaved = false;  // a session file was written for this run
     std::wstring sessionPath;   // base path it was written to
+    bool checkpointAborted = false;
     // Cumulative wall time (previous runs + this one, milliseconds), set when
     // a session is resumed so the caller can show time since the very first run.
     uint64_t sessionTotalMillis = 0;

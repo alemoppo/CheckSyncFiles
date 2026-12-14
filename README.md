@@ -370,15 +370,19 @@ that trigger; setting both to zero leaves only the final automatic save. **Cambi
 saves a different location for future automatic checkpoints. Starting a comparison removes older
 app-managed temporary checkpoints from those folders while keeping the checkpoint being resumed.
 Use **Pausa e salva** to keep a permanent copy. Checkpoints must be outside both compared trees.
-If a checkpoint write fails, the GUI reports the error and suspends checkpoint writes for the
-rest of that run. Keep the `.bvss` context and matching `.bvj` journal together.
+If a periodic checkpoint write fails, the GUI stops the comparison and reports the cause and
+path. It arms **RIPRENDI** with the last usable checkpoint, if any. The interrupted results
+cannot be used for sync or trigger standby. A failure during the final save still leaves the
+completed results usable. Keep the `.bvss` context and matching `.bvj` journal together.
 
 During a comparison, **PAUSA → Pausa e salva** opens the save dialog, even if automatic checkpoints
 are off. Cancelling the dialog leaves the comparison running. After saving, the GUI confirms that
 the PC can be switched off and **RIPRENDI** starts from that session without another file dialog.
 **Interrompi senza salvare** stops without writing a final checkpoint; existing automatic checkpoints
 remain available. After reopening the GUI, **RIPRENDI** lets you select a `.bvss`; pressing **RIPRENDI**
-again starts it. Unchanged entries can be reused; unfinished or changed entries are checked again.
+again starts it. Right-click **RIPRENDI** while a session is armed to choose another file or
+clear the pending resume. Cancelling the file picker leaves the previous session armed.
+Unchanged entries can be reused; unfinished or changed entries are checked again.
 **AVVIA** starts a fresh comparison. A resumed offline comparison still requires its original input
 snapshot.
 

@@ -42,7 +42,8 @@ bool IsDiskFullCode(uint32_t code);
 // rollback). Starts with a free-space precheck: when the inbound bytes
 // clearly exceed the free space, nothing runs.
 SyncReport ExecutePlan(const SyncPlan& plan, const std::atomic_bool* cancel,
-                       const SyncProgressFn& onProgress = {});
+                        const SyncProgressFn& onProgress = {},
+                        const std::function<void()>& onStagedChunkHashed = {});
 
 } // namespace sync
 } // namespace bv

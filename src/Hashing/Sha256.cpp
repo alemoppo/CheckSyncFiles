@@ -22,7 +22,8 @@ constexpr DWORD kiChunk = 1024 * 1024; // 1 MiB streaming buffer
 // is shared with HashOneSide's unified single-handle flow.
 template <bool Profile>
 HashStatus Sha256FileImpl(const std::wstring& path, std::array<uint8_t, 32>& digest,
-                          profiling::FileTimings* timings, const std::atomic_bool* cancel) {
+                          profiling::FileTimings* timings, const std::atomic_bool* cancel,
+                          const std::function<void()>& onChunkHashed) {
     const uint64_t t0 = profiling::QpcNow();
     const std::wstring win = pathutil::AddLongPathPrefix(path);
     HANDLE h = CreateFileW(win.c_str(), GENERIC_READ,
@@ -41,7 +42,8 @@ HashStatus Sha256FileImpl(const std::wstring& path, std::array<uint8_t, 32>& dig
                                                      : HashStatus::ReadError;
     }
 
-    const HashStatus result = Sha256FileFromHandle<Profile>(h, digest, timings, cancel);
+    const HashStatus result = Sha256FileFromHandle<Profile>(
+        h, digest, timings, cancel, nullptr, onChunkHashed);
     CloseHandle(h);
     if constexpr (Profile) {
         if (timings) timings->totalTicks = profiling::QpcNow() - t0;
@@ -63,7 +65,8 @@ template <bool Profile>
 HashStatus Sha256FileFromHandle(HANDLE h, std::array<uint8_t, 32>& digest,
                                 profiling::FileTimings* timings,
                                 const std::atomic_bool* cancel,
-                                const partial::PartialReadPlan* plan) {
+                                const partial::PartialReadPlan* plan,
+                                const std::function<void()>& onChunkHashed) {
     const uint64_t t0 = profiling::QpcNow();
     const auto finalize = [&](uint64_t readT, uint64_t hashT, uint64_t bytes) {
         if constexpr (Profile) {
@@ -131,12 +134,12 @@ HashStatus Sha256FileFromHandle(HANDLE h, std::array<uint8_t, 32>& digest,
             return false;
         }
         if constexpr (Profile) hashT += profiling::QpcNow() - th0;
+        if (onChunkHashed) onChunkHashed();
         return true;
     };
 
     if (plan == nullptr || plan->isFullRead) {
-        // Whole-file path, loop bit-for-bit identical to the historical one
-        // (the null check above is the only addition): stream to EOF.
+        // Whole-file path: stream to EOF or cancellation.
         uint64_t budget = (std::numeric_limits<uint64_t>::max)();
         while (budget > 0 && streamChunk(budget)) {
         }
@@ -188,16 +191,19 @@ HashStatus Sha256FileFromHandle(HANDLE h, std::array<uint8_t, 32>& digest,
 template HashStatus Sha256FileFromHandle<false>(HANDLE, std::array<uint8_t, 32>&,
                                                 profiling::FileTimings*,
                                                 const std::atomic_bool*,
-                                                const partial::PartialReadPlan*);
+                                                const partial::PartialReadPlan*,
+                                                const std::function<void()>&);
 template HashStatus Sha256FileFromHandle<true>(HANDLE, std::array<uint8_t, 32>&,
                                                profiling::FileTimings*,
                                                const std::atomic_bool*,
-                                               const partial::PartialReadPlan*);
+                                                const partial::PartialReadPlan*,
+                                                const std::function<void()>&);
 
 HashStatus Sha256File(const std::wstring& path, std::array<uint8_t, 32>& digest,
-                      profiling::FileTimings* timings, const std::atomic_bool* cancel) {
-    return timings ? Sha256FileImpl<true>(path, digest, timings, cancel)
-                   : Sha256FileImpl<false>(path, digest, nullptr, cancel);
+                      profiling::FileTimings* timings, const std::atomic_bool* cancel,
+                      const std::function<void()>& onChunkHashed) {
+    return timings ? Sha256FileImpl<true>(path, digest, timings, cancel, onChunkHashed)
+                    : Sha256FileImpl<false>(path, digest, nullptr, cancel, onChunkHashed);
 }
 
 bool StatHandle(HANDLE h, uint64_t& size, uint64_t& lastWriteTime, FileVersion* version) {

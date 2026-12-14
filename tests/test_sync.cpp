@@ -16,6 +16,7 @@
 #include "Filesystem/PathUtil.h"
 #include "Filesystem/ReparsePoint.h"
 #include "Filesystem/Win32Enumerator.h"
+#include "Hashing/Sha256.h"
 #include "ScanOrchestrator.h"
 #include "Sync/SyncConfirm.h"
 #include "Sync/SyncExecutor.h"
@@ -747,6 +748,47 @@ TEST("sync-exec: full A->B plan converges trees", [] {
     // No temp files left behind.
     for (const auto& e : fs::recursive_directory_iterator(b)) {
         CHECK(e.path().filename().wstring().find(L".bvtmp_") == std::wstring::npos);
+    }
+});
+
+TEST("sync-exec: cancelling during staged digest preserves the original and cancels remaining actions", [] {
+    const std::wstring a = MakeTempDir();
+    const std::wstring b = MakeTempDir();
+    const std::string replacement(2 * 1024 * 1024, 'n');
+    const std::string original(replacement.size(), 'o');
+    CHECK(WriteFileBytes(a + L"\\replace.txt", replacement.data(), replacement.size()));
+    CHECK(WriteFileBytes(b + L"\\replace.txt", original.data(), original.size()));
+    CHECK(WriteFileBytes(a + L"\\later.txt", "later", 5));
+
+    auto replace = MakeRow(Status::ContentMismatch, L"replace.txt", false,
+                           replacement.size(), original.size());
+    replace.hasHashSource = hashing::Sha256Bytes(replacement.data(), replacement.size(),
+                                                replace.hashSource);
+    replace.hasHashDest = hashing::Sha256Bytes(original.data(), original.size(),
+                                              replace.hashDest);
+    CHECK(replace.hasHashSource && replace.hasHashDest);
+    ResultSet results;
+    results.problems = {replace, MakeRow(Status::Missing, L"later.txt", false, 5)};
+    const auto plan = BuildSyncPlan(results, a, b);
+    CHECK_EQ(plan.actions.size(), 2ull);
+    CHECK(plan.actions.front().relativePath == L"replace.txt");
+
+    std::atomic_bool cancel{false};
+    int chunks = 0;
+    const auto report = ExecutePlan(plan, &cancel, {}, [&] {
+        ++chunks;
+        cancel.store(true);
+    });
+    CHECK_EQ(chunks, 1);
+    CHECK(report.cancelled);
+    CHECK_EQ(report.doneCount, 0ull);
+    CHECK_EQ(report.failedCount, 0ull);
+    CHECK_EQ(report.items.size(), plan.actions.size());
+    for (const auto& item : report.items) CHECK(item.cancelled);
+    CHECK(ReadAll(b + L"\\replace.txt") == original);
+    CHECK(!fs::exists(b + L"\\later.txt"));
+    for (const auto& entry : fs::directory_iterator(b)) {
+        CHECK(entry.path().filename().wstring().find(L".bvtmp_") == std::wstring::npos);
     }
 });
 

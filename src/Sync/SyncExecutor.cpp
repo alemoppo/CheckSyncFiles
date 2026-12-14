@@ -62,7 +62,8 @@ bool EnsureParentDirs(const SyncPlan& plan, const std::wstring& dstAbs,
 
 SyncActionResult RunCopy(const SyncPlan& plan, const SyncAction& a,
                          const std::wstring& srcAbs, const std::wstring& dstAbs,
-                         const std::atomic_bool* cancel) {
+                          const std::atomic_bool* cancel,
+                          const std::function<void()>& onStagedChunkHashed) {
     std::wstring err;
     uint32_t winError = 0;
     if (!EnsureParentDirs(plan, dstAbs, err, &winError)) {
@@ -71,7 +72,7 @@ SyncActionResult RunCopy(const SyncPlan& plan, const SyncAction& a,
         return r;
     }
     if (!CopyFileStaged(plan.sourceRoot, srcAbs, plan.destRoot, dstAbs, a, cancel, err,
-                        &winError)) {
+                        &winError, onStagedChunkHashed)) {
         SyncActionResult r = Fail(a.op, a.relativePath, err);
         r.winError = winError;
         if (IsCancelCode(winError, cancel)) {
@@ -124,7 +125,8 @@ SyncActionResult RunLink(const SyncPlan& plan, const SyncAction& a,
 } // namespace
 
 SyncReport ExecutePlan(const SyncPlan& plan, const std::atomic_bool* cancel,
-                       const SyncProgressFn& onProgress) {
+                        const SyncProgressFn& onProgress,
+                        const std::function<void()>& onStagedChunkHashed) {
     SyncReport report;
     const size_t total = plan.actions.size();
     size_t done = 0;
@@ -209,7 +211,7 @@ SyncReport ExecutePlan(const SyncPlan& plan, const std::atomic_bool* cancel,
         switch (a.op) {
             case SyncOp::FileCopy:
             case SyncOp::FileReplace: {
-                SyncActionResult r = RunCopy(plan, a, srcAbs, dstAbs, cancel);
+                SyncActionResult r = RunCopy(plan, a, srcAbs, dstAbs, cancel, onStagedChunkHashed);
                 if (r.cancelled) {
                     abortRemaining(i, true, false, L"interrotta dall'utente");
                     return report;

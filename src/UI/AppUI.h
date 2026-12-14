@@ -79,6 +79,7 @@ private:
     void onPauseSave();
     void onChangeRecoveryFolder();
     void onLoadResumeSession();
+    void chooseResumeSession();
     // Puts the PC to sleep (standby, not hibernate); warns on failure.
     void SuspendOnce();
     // Copies the finished results out of the orchestrator once per run, so the
@@ -268,7 +269,7 @@ private:
         std::string labelUtf8;
         std::wstring path; // Explorer target, or relative path for a row action
         enum class Kind { Explorer, Verify, ManualSync, DirectionalSync,
-                          PauseSave, StopScan, ContinueScan };
+                          PauseSave, StopScan, ContinueScan, ChooseResume, ClearResume };
         Kind kind = Kind::Explorer;
         bool selection = false;
         size_t manualAction = 0;

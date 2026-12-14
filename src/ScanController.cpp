@@ -414,12 +414,21 @@ ScanReport ScanController::run(const ScanOptions& options) {
     std::wstring checkpointError; // first checkpoint failure (reported as note)
     std::atomic_bool checkpointFailed{false};
     std::thread checkpointThread;
+    const auto notifyCheckpointError = [&](const std::wstring& error, bool duringScan) {
+        if (!options.onCheckpointError) return;
+        if (duringScan) {
+            checkpointFailed.store(true);
+            if (options.cancel) options.cancel->store(true);
+            rowSink.stop();
+            std::vector<session::JournalEntry>().swap(checkpointPending);
+        }
+        options.onCheckpointError(error, duringScan);
+    };
 
     // Moves captured rows into the session files (serialized by
     // checkpointMutex; called from the pump thread and once from the main
     // thread after join). The first call bootstraps via SaveSession, later
-    // ones append. Failures keep the rows queued for the next attempt and are
-    // sticky-reported once; they never fail the scan itself.
+    // ones append. Unmanaged callers keep failed rows queued for retry.
     // `force` persists even with no new rows (context-only rewrite when
     // bootstrapped, empty bootstrap save otherwise): used by the final and
     // cancel paths so a reported save always matches files on disk.
@@ -471,6 +480,9 @@ ScanReport ScanController::run(const ScanOptions& options) {
                         static_cast<uint64_t>((NowSeconds() - t0) * 1000.0);
         std::wstring werr;
         bool ok = false;
+        const bool periodic = state == session::SessionState::Checkpointed;
+        if (periodic && options.beforePeriodicCheckpoint)
+            options.beforePeriodicCheckpoint(options.sessionOut, checkpointBootstrapped);
         if (!checkpointBootstrapped) {
             ctx.journal = checkpointPending; // copy: kept on failure for retry
             ok = session::SaveSession(options.sessionOut, ctx, werr);
@@ -479,12 +491,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
         }
         if (!ok) {
             if (checkpointError.empty()) checkpointError = werr;
-            if (options.onCheckpointError) {
-                checkpointFailed.store(true);
-                rowSink.stop();
-                std::vector<session::JournalEntry>().swap(checkpointPending);
-                options.onCheckpointError(werr);
-            }
+            notifyCheckpointError(werr, periodic);
             return false;
         }
         checkpointPending.clear();
@@ -1196,6 +1203,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
                 r.errorMessage = L"salvataggio sessione fallito: " + serr;
                 report.results.problems.push_back(std::move(r));
                 ++report.results.stats.readErrors;
+                notifyCheckpointError(serr, false);
             }
         }
     } else if (haveSessionOut) {
@@ -1204,7 +1212,8 @@ ScanReport ScanController::run(const ScanOptions& options) {
         // no rows by construction, so everything journaled is complete.
         const bool cancelled = options.cancel && options.cancel->load(std::memory_order_relaxed);
         bool interruptedSaved = false;
-        if (cancelled && !(options.skipInterruptedSave && options.skipInterruptedSave->load())) {
+        if (cancelled && !checkpointFailed.load() &&
+            !(options.skipInterruptedSave && options.skipInterruptedSave->load())) {
             if (checkpointUsed) {
                 // A bootstrapped session is always left marked Interrupted,
                 // even with no new rows (context-only rewrite, journal
@@ -1227,8 +1236,10 @@ ScanReport ScanController::run(const ScanOptions& options) {
                         sess.journal.push_back(session::ToJournalEntry(row));
                     std::wstring serr;
                     interruptedSaved = session::SaveSession(options.sessionOut, sess, serr);
-                    if (!interruptedSaved)
+                    if (!interruptedSaved) {
                         report.notes.push_back(L"salvataggio interrotto fallito: " + serr);
+                        notifyCheckpointError(serr, false);
+                    }
                 }
             }
         }
@@ -1242,6 +1253,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
     }
     if (checkpointUsed && !checkpointError.empty())
         report.notes.push_back(L"avvisi checkpoint: " + checkpointError);
+    report.checkpointAborted = checkpointFailed.load();
 
     // Publish the slowest-directories tops as plain data (the live profilers
     // hold a mutex and never cross the report boundary). Done before the
@@ -1251,7 +1263,8 @@ ScanReport ScanController::run(const ScanOptions& options) {
     // ---------------------------------------------------------------------
     // 3. Export the problems (non-identical entries) as CSV/JSON (optional).
     // ---------------------------------------------------------------------
-    if (!report.sourceOk || !report.destinationOk || (options.cancel && options.cancel->load()))
+    if (report.checkpointAborted || !report.sourceOk || !report.destinationOk ||
+        (options.cancel && options.cancel->load()))
         report.results.markIncomplete();
     report.results.listingGaps = report.listingGaps;
     if (!options.exportPath.empty()) {

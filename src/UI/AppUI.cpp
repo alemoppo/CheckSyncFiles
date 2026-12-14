@@ -985,7 +985,8 @@ int AppUI::run() {
     orch_.setProgressCallback([this] { dirty_.store(true); });
 
     const auto windowVisible = [this] {
-        return (SDL_GetWindowFlags(window_) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN)) == 0;
+        constexpr auto notVisible = SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN | SDL_WINDOW_OCCLUDED;
+        return (SDL_GetWindowFlags(window_) & notVisible) == 0;
     };
     bool wasVisible = false;
     while (!quit_) {
@@ -1448,7 +1449,8 @@ void AppUI::OnMouseDown(int mx, int my) {
         onLoadResumeSession();
         dirty_.store(true);
     }
-    if (hit(mx, my, L.syncBtn) && !running && !st.verifyRunning && !st.syncRunning) {
+    if (hit(mx, my, L.syncBtn) && !running && !st.verifyRunning && !st.syncRunning &&
+        !st.checkpointAborted) {
         onSyncAll();
         dirty_.store(true);
     }
@@ -1620,6 +1622,16 @@ void AppUI::OnMouseDown(int mx, int my) {
 void AppUI::OnRightClick(int mx, int my) {
     CloseContextMenu();
     const Layout L = ComputeLayout(winW_, winH_);
+    if (hit(mx, my, L.resumeBtn)) {
+        const auto st = orch_.snapshot();
+        if (!st.running && st.useResume) {
+            using Kind = CtxMenuItem::Kind;
+            ctxItems_.push_back({"Scegli un altro file…", {}, Kind::ChooseResume});
+            ctxItems_.push_back({"Annulla ripresa", {}, Kind::ClearResume});
+        }
+        ShowContextMenu(mx, my);
+        return;
+    }
     // Same list area as DrawResultsList, excluding the scrollbar strip.
     constexpr int scrollbarW = 12;
     const int listRight = winW_ - kMargin - scrollbarW;
@@ -1772,6 +1784,10 @@ void AppUI::OnContextMenuClick(int mx, int my) {
             orch_.stopWithoutSaving();
             break;
         case Kind::ContinueScan: break;
+        case Kind::ChooseResume: chooseResumeSession(); break;
+        case Kind::ClearResume:
+            if (!orch_.snapshot().running) orch_.clearResume();
+            break;
         case Kind::Explorer: {
             std::error_code ec;
             if (!item.path.empty() && std::filesystem::exists(item.path, ec) && !ec) {
@@ -2387,8 +2403,13 @@ void AppUI::onLoadResumeSession() {
         startScanFromUi(true);
         return;
     }
+    chooseResumeSession();
+}
 
-    if (orch_.snapshot().sourceFocus || orch_.snapshot().destFocus) {
+void AppUI::chooseResumeSession() {
+    const auto st = orch_.snapshot();
+    if (st.running) return;
+    if (st.sourceFocus || st.destFocus) {
         orch_.setSourceFocus(false);
         orch_.setDestFocus(false);
         SDL_StopTextInput(window_);
@@ -2902,8 +2923,8 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
                      static_cast<int>(L.resumeBtn.w), static_cast<int>(L.resumeBtn.h), kTextHi);
 
     // ---- Button SINCRONIZZA (global A -> B sync; idle with results only) ----
-    const bool syncIdle =
-        !running && !st.verifyRunning && !st.syncRunning && st.resultsReady;
+    const bool syncIdle = !running && !st.verifyRunning && !st.syncRunning &&
+                          st.resultsReady && !st.checkpointAborted;
     const bool overSync =
         syncIdle && hit(static_cast<int>(mx), static_cast<int>(my), L.syncBtn);
     FillRect(renderer_, static_cast<int>(L.syncBtn.x), static_cast<int>(L.syncBtn.y),
@@ -2966,6 +2987,8 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
         }
     } else if (st.paused) {
         status = L"Scansione in pausa. Premi RIPRENDI per continuare.";
+    } else if (st.checkpointAborted) {
+        status = L"Scansione interrotta per errore di checkpoint.";
     } else if (st.resultsReady && st.cancelled) {
         status = L"Scansione interrotta dall'utente.";
     } else if (st.resultsReady && (!st.sourceOk || !st.destinationOk ||
@@ -2989,7 +3012,8 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
     }
     // Run-level partial banner (like the offline note above): percent and
     // pattern EFFECTIVELY used, shown only when the read was really partial.
-    if (st.resultsReady && !st.paused && st.verify.percentEffective < 100) {
+    if (st.resultsReady && !st.paused && !st.checkpointAborted &&
+        st.verify.percentEffective < 100) {
         status += L"   —  Verifica parziale " +
                   std::to_wstring(st.verify.percentEffective) + L"% (" +
                   VerifyPatternName(st.verify.pattern) + L")" +
@@ -3001,7 +3025,8 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
     if (!running && !st.verifyRunning && !st.paused && st.useResume)
         status += L"   —  Ripresa da " + BaseName(st.resumeFile) + L".";
     if (!statusNote.empty() && (!running || statusNote != st.checkpointWarning)) {
-        if (st.paused) status = statusNote + L" — Premi RIPRENDI per continuare.";
+        if (st.checkpointAborted) status = statusNote;
+        else if (st.paused) status = statusNote + L" — Premi RIPRENDI per continuare.";
         else status += (status == L"Pronto. Specificare sorgente e destinazione." ? L"" : L"   —  ") +
                        statusNote;
     }
@@ -3009,8 +3034,8 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
         status += (status == L"Pronto. Specificare sorgente e destinazione." ? L"" : L"   —  ") +
                   localNote_;
     }
-    const bool checkpointError = running && !st.checkpointWarning.empty();
-    if (checkpointError) status = st.checkpointWarning + L" — " + status;
+    const bool checkpointError = !st.checkpointWarning.empty();
+    if (checkpointError && running) status = st.checkpointWarning + L" — " + status;
     DrawText(renderer_, fontBody_, ToUtf8(status), kMargin, L.y6,
              checkpointError ? kWarn : kTextHi);
 
@@ -3221,7 +3246,8 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
                     break;
                 case 6:
                     tipText = st.useResume
-                        ? "Riprendi da " + ToUtf8(BaseName(st.resumeFile)) + "."
+                        ? "Riprendi da " + ToUtf8(BaseName(st.resumeFile)) +
+                          ". Click destro: scegli un altro file o annulla la ripresa."
                         : "Scegli un file di sessione da riprendere.";
                     break;
                 case 7:

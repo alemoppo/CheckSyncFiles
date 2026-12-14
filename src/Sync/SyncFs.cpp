@@ -167,10 +167,12 @@ bool MatchesEntry(const std::wstring& abs, const SyncEntry& expected) {
 namespace {
 
 bool MatchesDigest(const std::wstring& file, const SyncEntry& entry,
-                   const std::atomic_bool* cancel) {
+                    const std::atomic_bool* cancel,
+                    const std::function<void()>& onChunkHashed = {}) {
     if (!entry.digest) return true;
     SyncEntry::Digest actual{};
-    return hashing::Sha256File(file, actual, nullptr, cancel) == hashing::HashStatus::Ok &&
+    return hashing::Sha256File(file, actual, nullptr, cancel, onChunkHashed) ==
+               hashing::HashStatus::Ok &&
            actual == *entry.digest;
 }
 
@@ -179,7 +181,8 @@ bool MatchesDigest(const std::wstring& file, const SyncEntry& entry,
 bool CopyFileStaged(const std::wstring& srcRoot, const std::wstring& srcAbs,
                     const std::wstring& dstRoot, const std::wstring& dstAbs,
                     const SyncAction& action, const std::atomic_bool* cancel,
-                    std::wstring& error, uint32_t* winError) {
+                    std::wstring& error, uint32_t* winError,
+                    const std::function<void()>& onStagedChunkHashed) {
     if (winError) *winError = ERROR_SUCCESS;
     const auto fail = [&](DWORD code) {
         if (winError) *winError = code;
@@ -232,7 +235,7 @@ bool CopyFileStaged(const std::wstring& srcRoot, const std::wstring& srcAbs,
     };
     if (!PreserveTimesAndAttrs(reader, tmp, error)) return discard(GetLastError());
     // The full digest (when available) also catches edits with restored mtimes.
-    if (!unchanged() || !MatchesDigest(temp, action.source, cancel) ||
+    if (!unchanged() || !MatchesDigest(temp, action.source, cancel, onStagedChunkHashed) ||
         !MatchesDigest(dstAbs, action.destination, cancel) || !unchanged() ||
         WasCancelled(cancel)) {
         error = L"copia annullata o file modificato, ripetere il confronto: " + dstAbs;
