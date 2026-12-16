@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "Comparison/ComparisonResult.h"
+#include "Filesystem/FileVersion.h"
 #include "Comparison/ScanMode.h"
 #include "Filesystem/FileEntry.h"
 
@@ -39,6 +40,7 @@ struct ClassifiedRow {
     FileEntry entryA; // valid iff hasA (size+mtime of the observed version)
     FileEntry entryB; // valid iff hasB
     Status verdict = Status::Identical;
+    FileVersion versionA, versionB;
     bool hasHashA = false;
     bool hasHashB = false;
     std::array<uint8_t, 32> hashA{};
@@ -66,7 +68,7 @@ class BufferedRowSink : public IRowSink {
 public:
     void onRow(ClassifiedRow row) override {
         std::lock_guard<std::mutex> lock(mutex_);
-        rows_.push_back(std::move(row));
+        if (enabled_) rows_.push_back(std::move(row));
     }
     std::vector<ClassifiedRow> take() {
         std::vector<ClassifiedRow> out;
@@ -78,10 +80,16 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         return rows_.size();
     }
+    void stop() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        enabled_ = false;
+        std::vector<ClassifiedRow>().swap(rows_);
+    }
 
 private:
     mutable std::mutex mutex_;
     std::vector<ClassifiedRow> rows_;
+    bool enabled_ = true;
 };
 
 } // namespace bv

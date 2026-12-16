@@ -53,6 +53,7 @@ ScanReport ConfigError(ScanMode mode, const std::wstring& message) {
     r.backendUsed = EnumeratorBackend::Win32;
     r.modeUsed = mode;
     r.sourceOk = false;
+    r.results.enumerationComplete = false;
     FileResult fr;
     fr.status = Status::ReadError;
     fr.isDirectory = true;
@@ -115,10 +116,6 @@ bool SameSessionBase(const std::wstring& a, const std::wstring& b) {
 }
 
 // Full single-side enumeration with MFT -> Win32 fallback (resume path).
-// Unlike the snapshot-capture block above (kept byte-identical for zero
-// regression risk), enumeration errors are NOT converted to result rows here:
-// the remainder pass re-traverses the same directories through the comparer
-// and rediscovers them itself, so converting here would duplicate every error.
 struct SideBuild {
     FileIndex::BuildResult build;
     bool ok = false;
@@ -175,9 +172,12 @@ void HashSourceIndex(FileIndex& index, const std::wstring& root, ThreadPool& poo
                      const std::function<void(uint64_t done, uint64_t total)>& onProgress,
                      std::function<void()> onBatchSubmitted,
                      profiling::HashProfiler* prof, profiling::DirHashTop* dirHash) {
-    std::vector<std::wstring> files;
+    // The entry map is immutable during capture. setHash updates a separate map.
+    std::vector<const FileEntry*> files;
+    files.reserve(index.size());
     for (const auto& kv : index.entries()) {
-        if (!kv.second.isDirectory) files.push_back(kv.second.relativePath);
+        if (!kv.second.isDirectory && kv.second.reparseKind == ReparseKind::None)
+            files.push_back(&kv.second);
     }
 
     const size_t total = files.size();
@@ -200,49 +200,20 @@ void HashSourceIndex(FileIndex& index, const std::wstring& root, ThreadPool& poo
                     slot.skipped = true;
                     return;
                 }
-                const std::wstring& rel = files[relIndex];
-                const std::wstring abs = pathutil::MakeAbsolute(root, rel);
-                uint64_t sz = 0;
-                uint64_t mt = 0;
-                if (!hashing::StatFile(abs, sz, mt)) {
-                    slot.skipped = true;
-                    return;
-                }
-                // Snapshot capture always reads fully: the full key (100/Edges)
-                // is shared with any run whose plan collapses to a full read.
-                if (cache && cache->Lookup(abs, sz, mt, slot.digest, 100,
-                                           PartialPattern::Edges)) {
-                    cacheHits.fetch_add(1, std::memory_order_relaxed);
-                    return;
-                }
-                profiling::FileTimings ft;
-                const bool pf = prof && prof->enabled();
-                // Collect FileTimings whenever the hash profiler OR the
-                // slowest-directories sink needs them.
-                const bool wantFt = pf || dirHash != nullptr;
-                if (pf) prof->FileBegin(session, profiling::Side::Source, abs, sz);
-                const bool ok =
-                    hashing::Sha256File(abs, slot.digest, wantFt ? &ft : nullptr, cancel) ==
-                    hashing::HashStatus::Ok;
-                if (pf) prof->FileEnd(session, profiling::Side::Source, abs, sz, ft, ok);
-                // Snapshot-capture hashing is always tree A. A cache hit
-                // returned above without reading, so only real work lands here.
-                if (dirHash) {
-                    dirHash->add(profiling::Side::Source, profiling::DirParent(abs),
-                                 profiling::QpcToSeconds(ft.totalTicks));
-                }
-                if (ok) {
-                    if (cache)
-                        cache->Store(abs, sz, mt, slot.digest, 100, PartialPattern::Edges);
-                } else {
-                    slot.skipped = true;
-                }
+                const FileEntry& entry = *files[relIndex];
+                const auto abs = pathutil::MakeAbsolute(root, entry.relativePath);
+                bool changed = false;
+                hashing::HashStatus status = hashing::HashStatus::ReadError;
+                hashing::HashOneSide(abs, entry.size, entry.lastWriteTime, changed, status,
+                                     slot.digest, true, cache, cacheHits, &session,
+                                     profiling::Side::Source, cancel, dirHash);
+                slot.skipped = changed || status != hashing::HashStatus::Ok;
             });
         }
         if (onBatchSubmitted) onBatchSubmitted();
         pool.waitAll();
         for (size_t i = 0; i < n; ++i) {
-            if (!slots[i].skipped) index.setHash(files[done + i], slots[i].digest);
+            if (!slots[i].skipped) index.setHash(files[done + i]->relativePath, slots[i].digest);
         }
         done += n;
         if (onProgress) onProgress(done, total);
@@ -271,6 +242,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
     const bool haveSessionOut = !options.sessionOut.empty();
 
     if (haveCompare && haveSnapshot) {
+        report.results.enumerationComplete = false;
         report.sourceOk = false;
         FileResult r;
         r.status = Status::ReadError;
@@ -323,7 +295,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
     report.verify.patternRandom = verifyWasRandom;
     report.verify.percentEffective = runLevel.percent;
 
-    // Optional persistent SHA-256 cache (path + size + last-write time).
+    // Optional persistent SHA-256 cache, validated against live file versions.
     std::unique_ptr<hashing::HashCache> cache;
     if (!options.hashCacheFile.empty()) {
         std::wstring cacheErr;
@@ -403,8 +375,8 @@ ScanReport ScanController::run(const ScanOptions& options) {
     const bool sourceFromIndex = haveCompare || haveSnapshot;
     FileIndex sourceIndex(caseSensitive_);
     // Phase 1 resume state: the loaded session, the fresh full destination
-    // index, per-side enumeration error dirs (force stale), rows reused by the
-    // plan (re-saved on --session-out), and the captured-row sink.
+    // index, rows reused by the plan (re-saved on --session-out), and
+    // the captured-row sink.
     session::ScanSession resumeSession;
     uint64_t resumePrevMillis = 0; // wall time accumulated by previous runs
     // Identity preservation (Section 4): when the run re-saves onto the same
@@ -418,8 +390,6 @@ ScanReport ScanController::run(const ScanOptions& options) {
     // and read only from section 2 on. Empty unless a snapshot was loaded.
     std::wstring loadedRoot;
     FileIndex destIndex(caseSensitive_);
-    std::vector<std::wstring> resumeErrA;
-    std::vector<std::wstring> resumeErrB;
     std::vector<session::JournalEntry> sessionReusedEntries;
     BufferedRowSink rowSink;
     // Phase 2 checkpoint state (only when checkpointOn below). The pump thread
@@ -442,18 +412,29 @@ ScanReport ScanController::run(const ScanOptions& options) {
     std::atomic_bool checkpointStop{false};
     std::mutex checkpointMutex;
     std::wstring checkpointError; // first checkpoint failure (reported as note)
+    std::atomic_bool checkpointFailed{false};
     std::thread checkpointThread;
+    const auto notifyCheckpointError = [&](const std::wstring& error, bool duringScan) {
+        if (!options.onCheckpointError) return;
+        if (duringScan) {
+            checkpointFailed.store(true);
+            if (options.cancel) options.cancel->store(true);
+            rowSink.stop();
+            std::vector<session::JournalEntry>().swap(checkpointPending);
+        }
+        options.onCheckpointError(error, duringScan);
+    };
 
     // Moves captured rows into the session files (serialized by
     // checkpointMutex; called from the pump thread and once from the main
     // thread after join). The first call bootstraps via SaveSession, later
-    // ones append. Failures keep the rows queued for the next attempt and are
-    // sticky-reported once; they never fail the scan itself.
+    // ones append. Unmanaged callers keep failed rows queued for retry.
     // `force` persists even with no new rows (context-only rewrite when
     // bootstrapped, empty bootstrap save otherwise): used by the final and
     // cancel paths so a reported save always matches files on disk.
     auto doCheckpoint = [&](session::SessionState state, bool force = false) -> bool {
         std::lock_guard<std::mutex> lock(checkpointMutex);
+        if (checkpointFailed.load()) return false;
         if (checkpointSessionId.empty()) {
             if (keepSessionIdentity) {
                 checkpointSessionId = keepSessionId;
@@ -480,6 +461,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
         ctx.createdAtUnix = checkpointCreatedAt;
         ctx.sourceA = SessionSourceA(haveCompare, loadedRoot, options.source);
         ctx.sourceB = options.destination;
+        ctx.sourceSnapshot = options.compareFrom;
         // Persist the EFFECTIVE mode: Content may have degraded to Size
         // (digest-less snapshot), and journaled rows were produced under it.
         ctx.settings.mode = report.modeUsed;
@@ -498,6 +480,9 @@ ScanReport ScanController::run(const ScanOptions& options) {
                         static_cast<uint64_t>((NowSeconds() - t0) * 1000.0);
         std::wstring werr;
         bool ok = false;
+        const bool periodic = state == session::SessionState::Checkpointed;
+        if (periodic && options.beforePeriodicCheckpoint)
+            options.beforePeriodicCheckpoint(options.sessionOut, checkpointBootstrapped);
         if (!checkpointBootstrapped) {
             ctx.journal = checkpointPending; // copy: kept on failure for retry
             ok = session::SaveSession(options.sessionOut, ctx, werr);
@@ -506,6 +491,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
         }
         if (!ok) {
             if (checkpointError.empty()) checkpointError = werr;
+            notifyCheckpointError(werr, periodic);
             return false;
         }
         checkpointPending.clear();
@@ -518,7 +504,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
     // from the progress callbacks) or when the time interval elapsed. Stops on
     // request or cancellation; the final save is the main thread's job.
     auto pumpMain = [&]() {
-        while (!checkpointStop.load(std::memory_order_relaxed)) {
+        while (!checkpointStop.load(std::memory_order_relaxed) && !checkpointFailed.load()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             if (checkpointStop.load(std::memory_order_relaxed)) break;
             if (options.cancel && options.cancel->load(std::memory_order_relaxed)) break;
@@ -539,7 +525,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
     // Row-count trigger for the progress callbacks (cheap: one atomic load and
     // a flag store; the pump thread does the file I/O).
     auto maybeRequestCheckpoint = [&]() {
-        if (!checkpointOn) return;
+        if (!checkpointOn || checkpointFailed.load()) return;
         const size_t total =
             checkpointTakenTotal.load(std::memory_order_relaxed) + rowSink.size();
         if (session::ShouldCheckpoint(
@@ -554,6 +540,32 @@ ScanReport ScanController::run(const ScanOptions& options) {
     //    output. A plain live-live comparison skips this phase entirely: the
     //    source is enumerated concurrently with the destination below.
     // ---------------------------------------------------------------------
+    std::unordered_set<std::wstring> listingGapKeys;
+    const auto recordGap = [&](const std::wstring& path) {
+        listingGapKeys.insert(pathutil::FoldForCompare(path));
+        report.listingGaps = listingGapKeys.size();
+    };
+    const auto recordListingErrors = [&](const std::wstring& root,
+                                         const std::vector<ScanError>& errors) {
+        for (const ScanError& err : errors) {
+            if (err.subtreeOnly) recordGap(err.path);
+            FileResult r;
+            r.status = (err.winError == 5) ? Status::AccessDenied : Status::ReadError;
+            r.fullPath = pathutil::MakeAbsolute(root, err.path);
+            r.relativePath = err.path;
+            r.errorMessage = err.message;
+            r.isDirectory = true;
+            if (err.lostDevice) {
+                r.errorMessage = L"dispositivo scollegato durante l'operazione (riverificare)";
+            }
+            if (r.status == Status::AccessDenied) {
+                ++report.results.stats.accessDenied;
+            } else {
+                ++report.results.stats.readErrors;
+            }
+            report.results.problems.push_back(std::move(r));
+        }
+    };
     const double t1 = NowSeconds();
     if (haveCompare) {
         std::wstring err;
@@ -627,24 +639,10 @@ ScanReport ScanController::run(const ScanOptions& options) {
         report.results.stats.bytesSource = build.stats.bytes;
         report.secondsEnumerateSource = NowSeconds() - t1;
 
-        // Source enumeration errors become result entries.
-        for (const ScanError& err : build.errors) {
-            FileResult r;
-            r.status = (err.winError == 5) ? Status::AccessDenied : Status::ReadError;
-            r.fullPath = pathutil::MakeAbsolute(options.source, err.path);
-            r.relativePath = err.path;
-            r.errorMessage = err.message;
-            r.isDirectory = true;
-            if (err.lostDevice) {
-                r.errorMessage = L"dispositivo scollegato durante l'operazione (riverificare)";
-            }
-            report.results.problems.push_back(std::move(r));
-            if (r.status == Status::AccessDenied) {
-                ++report.results.stats.accessDenied;
-            } else {
-                ++report.results.stats.readErrors;
-            }
-        }
+        recordListingErrors(options.source, build.errors);
+        if (haveSnapshot && report.listingGaps)
+            report.notes.push_back(L"snapshot non salvato: " +
+                std::to_wstring(report.listingGaps) + L" cartelle non leggibili");
 
         if (options.cancel && options.cancel->load()) {
             report.sourceOk = false;
@@ -774,8 +772,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
                     report.results.stats.destDirs = buildB.build.stats.dirs;
                     report.results.stats.bytesDest = buildB.build.stats.bytes;
                     report.secondsDestinationPass = NowSeconds() - t2;
-                    for (const ScanError& err : buildB.build.errors)
-                        resumeErrB.push_back(err.path);
+                    recordListingErrors(options.destination, buildB.build.errors);
                     if (options.cancel && options.cancel->load()) {
                         report.sourceOk = false;
                         report.destinationOk = false;
@@ -795,12 +792,8 @@ ScanReport ScanController::run(const ScanOptions& options) {
                     report.results.stats.sourceDirs = buildA.build.stats.dirs;
                     report.results.stats.bytesSource = buildA.build.stats.bytes;
                     report.secondsEnumerateSource = NowSeconds() - t1;
-                    for (const ScanError& err : buildA.build.errors)
-                        resumeErrA.push_back(err.path);
+                    recordListingErrors(options.source, buildA.build.errors);
                     if (options.cancel && options.cancel->load()) report.sourceOk = false;
-                    // Enumeration errors above are NOT converted to result rows:
-                    // the remainder pass re-traverses the same directories and
-                    // rediscovers them (converting here would duplicate them).
                     if (report.sourceOk) buildDest();
                 }
             }
@@ -819,7 +812,10 @@ ScanReport ScanController::run(const ScanOptions& options) {
     //    A resume instead re-verifies only the remainder sets through filtered
     //    enumerations and merges the reused journal rows afterwards.
     // ---------------------------------------------------------------------
-    if (haveResume && report.sourceOk && !(options.cancel && options.cancel->load())) {
+    if (haveResume && report.listingGaps)
+        report.notes.push_back(L"resume non disponibile: cartelle non leggibili");
+    if (haveResume && report.sourceOk && report.destinationOk &&
+        !(options.cancel && options.cancel->load())) {
         // Offline resume (--compare): the source device is absent; display
         // roots come from the snapshot, like the offline pass above.
         const std::wstring& resumeSourceRoot = haveCompare ? loadedRoot : options.source;
@@ -829,8 +825,24 @@ ScanReport ScanController::run(const ScanOptions& options) {
         input.currentB = &destIndex;
         input.rootA = resumeSourceRoot;
         input.rootB = options.destination;
-        input.errorDirsA = resumeErrA;
-        input.errorDirsB = resumeErrB;
+        input.cancel = options.cancel;
+        input.validateContent = [&](const session::JournalEntry& saved,
+                                    const FileEntry& a, const FileEntry& b) {
+            if (!saved.hasHashA || !saved.hasHashB) return false;
+            if (sourceFromIndex) {
+                // In offline mode the original A path must never be opened.
+                hashing::Digest digest{};
+                if (!sourceIndex.getHash(a.relativePath, digest) || digest != saved.hashA)
+                    return false;
+            } else if (!hashing::SameFileVersion(
+                           pathutil::MakeAbsolute(options.source, a.relativePath),
+                           a.size, a.lastWriteTime, saved.versionA)) {
+                return false;
+            }
+            return hashing::SameFileVersion(
+                pathutil::MakeAbsolute(options.destination, b.relativePath),
+                b.size, b.lastWriteTime, saved.versionB);
+        };
         session::ResumePlan plan(caseSensitive_);
         std::string planDetail;
         if (!session::PlanResume(input, plan, planDetail)) {
@@ -876,7 +888,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
                 if (checkpointOn) {
                     // Reused rows enter the pending queue so the incremental
                     // final save contains the whole journal.
-                    checkpointPending = std::move(sessionReusedEntries);
+                    checkpointPending = sessionReusedEntries;
                     checkpointStats = plan.reusedStats;
                     checkpointUsed = true;
                     checkpointStop.store(false, std::memory_order_relaxed);
@@ -960,9 +972,42 @@ ScanReport ScanController::run(const ScanOptions& options) {
                 report.destinationOk =
                     cr.destinationStatus == ConcurrentComparer::WorkerStatus::Success;
                 report.results = std::move(cr.results);
-                for (FileResult& p : plan.reusedProblems)
-                    report.results.problems.push_back(std::move(p));
-                report.results.stats += plan.reusedStats;
+                for (const auto& gap : cr.gapDirs) recordGap(gap);
+                if (cr.gapDirs.empty()) {
+                    for (FileResult& p : plan.reusedProblems)
+                        report.results.problems.push_back(std::move(p));
+                    report.results.stats += plan.reusedStats;
+                } else {
+                    std::vector<std::wstring> foldedGaps;
+                    foldedGaps.reserve(cr.gapDirs.size());
+                    for (const auto& gap : cr.gapDirs)
+                        foldedGaps.push_back(pathutil::FoldForCompare(gap));
+                    const auto underGap = [&](const std::wstring& path) {
+                        const auto folded = pathutil::FoldForCompare(path);
+                        for (const auto& g : foldedGaps) {
+                            if (folded == g || (folded.size() > g.size() &&
+                                folded.compare(0, g.size(), g) == 0 && folded[g.size()] == L'\\'))
+                                return true;
+                        }
+                        return false;
+                    };
+                    Stats retained;
+                    report.sessionReused = 0;
+                    for (const auto& entry : sessionReusedEntries) {
+                        if (underGap(entry.relativePath)) continue;
+                        FileEntry a, b;
+                        const bool hasA = sourceIndex.find(entry.relativePath, a);
+                        const bool hasB = destIndex.find(entry.relativePath, b);
+                        session::AccumulateJournalStats(retained, entry, hasA, a.isDirectory,
+                                                        a.size, hasB, b.isDirectory, b.size);
+                        ++report.sessionReused;
+                    }
+                    report.results.stats += retained;
+                    for (auto& p : plan.reusedProblems)
+                        if (!underGap(p.relativePath)) report.results.problems.push_back(std::move(p));
+                    report.notes.push_back(L"resume non disponibile: cartelle non leggibili");
+                    report.results.markIncomplete();
+                }
                 SortResultProblems(report.results, caseSensitive_);
                 report.secondsHashing += compareHashSeconds;
                 report.hashCacheHits += comparer.cacheHits();
@@ -1057,6 +1102,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
         }
         report.destinationOk = cr.destinationStatus == ConcurrentComparer::WorkerStatus::Success;
         report.results = std::move(cr.results);
+        for (const auto& gap : cr.gapDirs) recordGap(gap);
         report.secondsHashing += compareHashSeconds;
         report.hashCacheHits += comparer.cacheHits();
         report.hashingErrors += hashPool.taskErrors();
@@ -1102,6 +1148,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
         }
         sess.sourceA = SessionSourceA(haveCompare, loadedRoot, options.source);
         sess.sourceB = options.destination;
+        sess.sourceSnapshot = options.compareFrom;
         // See doCheckpoint: the journaled rows were produced under the
         // effective mode, which may differ from the requested one.
         sess.settings.mode = report.modeUsed;
@@ -1122,6 +1169,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
     };
 
     if (haveSessionOut && report.sourceOk && report.destinationOk &&
+        report.results.enumerationComplete &&
         !(options.cancel && options.cancel->load())) {
         if (checkpointUsed) {
             // Incremental final: the pump already flushed the prefix; append
@@ -1155,6 +1203,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
                 r.errorMessage = L"salvataggio sessione fallito: " + serr;
                 report.results.problems.push_back(std::move(r));
                 ++report.results.stats.readErrors;
+                notifyCheckpointError(serr, false);
             }
         }
     } else if (haveSessionOut) {
@@ -1163,7 +1212,8 @@ ScanReport ScanController::run(const ScanOptions& options) {
         // no rows by construction, so everything journaled is complete.
         const bool cancelled = options.cancel && options.cancel->load(std::memory_order_relaxed);
         bool interruptedSaved = false;
-        if (cancelled) {
+        if (cancelled && !checkpointFailed.load() &&
+            !(options.skipInterruptedSave && options.skipInterruptedSave->load())) {
             if (checkpointUsed) {
                 // A bootstrapped session is always left marked Interrupted,
                 // even with no new rows (context-only rewrite, journal
@@ -1171,12 +1221,14 @@ ScanReport ScanController::run(const ScanOptions& options) {
                 // data and still refuses, leaving prior checkpoints intact).
                 // Without any persisted checkpoint yet, only actual rows
                 // justify creating session files.
-                if (!checkpointPending.empty() || rowSink.size() > 0 || checkpointBootstrapped)
+                if (!checkpointPending.empty() || rowSink.size() > 0 || checkpointBootstrapped ||
+                    options.saveEmptyInterruptedSession)
                     interruptedSaved =
                         doCheckpoint(session::SessionState::Interrupted, true);
             } else {
                 std::vector<ClassifiedRow> rows = rowSink.take();
-                if (!sessionReusedEntries.empty() || !rows.empty()) {
+                if (!sessionReusedEntries.empty() || !rows.empty() ||
+                    options.saveEmptyInterruptedSession) {
                     session::ScanSession sess =
                         buildFinalSession(session::SessionState::Interrupted);
                     sess.journal = std::move(sessionReusedEntries);
@@ -1184,8 +1236,10 @@ ScanReport ScanController::run(const ScanOptions& options) {
                         sess.journal.push_back(session::ToJournalEntry(row));
                     std::wstring serr;
                     interruptedSaved = session::SaveSession(options.sessionOut, sess, serr);
-                    if (!interruptedSaved)
+                    if (!interruptedSaved) {
                         report.notes.push_back(L"salvataggio interrotto fallito: " + serr);
+                        notifyCheckpointError(serr, false);
+                    }
                 }
             }
         }
@@ -1199,6 +1253,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
     }
     if (checkpointUsed && !checkpointError.empty())
         report.notes.push_back(L"avvisi checkpoint: " + checkpointError);
+    report.checkpointAborted = checkpointFailed.load();
 
     // Publish the slowest-directories tops as plain data (the live profilers
     // hold a mutex and never cross the report boundary). Done before the
@@ -1208,6 +1263,10 @@ ScanReport ScanController::run(const ScanOptions& options) {
     // ---------------------------------------------------------------------
     // 3. Export the problems (non-identical entries) as CSV/JSON (optional).
     // ---------------------------------------------------------------------
+    if (report.checkpointAborted || !report.sourceOk || !report.destinationOk ||
+        (options.cancel && options.cancel->load()))
+        report.results.markIncomplete();
+    report.results.listingGaps = report.listingGaps;
     if (!options.exportPath.empty()) {
         exporting::ExportFormat fmt = options.exportFormat == exporting::ExportFormat::Auto
                                           ? exporting::InferFormat(options.exportPath)

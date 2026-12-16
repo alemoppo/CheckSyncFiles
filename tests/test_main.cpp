@@ -749,6 +749,7 @@ TEST("access denied subdirectory is reported and scan continues", [] {
         if (f) { fputs("s", f); fclose(f); }
     }
 
+    const auto baseline = RunScan(dir + L"\\src", dir + L"\\dst", ScanMode::Presence);
     if (!DenyListAccess(denied)) {
         std::cout << "  (icacls non disponibile, test saltato)\n";
         RestoreAccess(denied);
@@ -760,6 +761,17 @@ TEST("access denied subdirectory is reported and scan continues", [] {
     CHECK_EQ(r.results.stats.accessDenied, 1ull);
     // a.txt at the root still compared: the scan continued past the error.
     CHECK_EQ(r.results.stats.identicalFiles, 4ull);
+    const auto outside = [](const ResultSet& results) {
+        std::set<std::pair<std::wstring, Status>> rows;
+        for (const auto& row : results.problems) {
+            if ((row.status == Status::Missing || row.status == Status::Extra) &&
+                row.relativePath != L"denied" && row.relativePath.rfind(L"denied\\", 0) != 0)
+                rows.emplace(row.relativePath, row.status);
+        }
+        return rows;
+    };
+    CHECK(!outside(baseline.results).empty());
+    CHECK(outside(r.results) == outside(baseline.results));
 });
 
 TEST("stress: 5000 files across 100 directories", [] {
@@ -2380,9 +2392,9 @@ TEST("mft: fallback Win32 error path is relative to the scan root (prefixed once
         [&](const ScanError& e) { errs.push_back(e); },
         [](uint64_t, uint64_t, uint64_t, const std::wstring&) {}, nullptr);
 
-    // The walk completed cleanly for the rest of the tree (the denied dir is a
-    // non-fatal error, never a device loss / unreadable root).
-    CHECK(st == MftEnumerator::SubtreeStatus::Ok);
+    // The other entries are still emitted, but this subtree is incomplete.
+    CHECK(st == MftEnumerator::SubtreeStatus::Unreadable);
+    CHECK_EQ(ef, 2ull);
     CHECK(!errs.empty());
     // At least one non-lostDevice error must point at the denied dir, reported
     // scan-root-relative as "fb\\sub\\denied" -- the prefix applied exactly once.
@@ -3111,11 +3123,17 @@ TEST("export: json escaping and no BOM", [] {
 
     const std::wstring file = MakeTempDir() + L"\\out.json";
     std::wstring err;
+    r.markIncomplete();
+    r.listingGaps = 2;
+    r.stats.suppressedUnderGaps = 4;
     CHECK(WriteJson(file, r, profiling::DirTimingReport{}, 0ull, VerifyInfo{}, err));
     const std::string bytes = ReadFileBytes(file);
 
     CHECK(bytes[0] == '{'); // no BOM, wrapping object
     CHECK(bytes.find("\"problems\":[") != std::string::npos);
+    CHECK(bytes.find("\"complete\":false") != std::string::npos);
+    CHECK(bytes.find("\"listing_gaps\":2") != std::string::npos);
+    CHECK(bytes.find("\"suppressed_under_gaps\":4") != std::string::npos);
     CHECK(bytes.find("CONTENUTO_DIVERSO") != std::string::npos);
     // JSON escaping: quote, backslash, tab.
     CHECK(bytes.find("dir\\\\qu\\\"ote\\\\path\\tfile.bin") != std::string::npos);
@@ -3132,6 +3150,9 @@ TEST("export: json escaping and no BOM", [] {
     const std::string bytes2 = ReadFileBytes(file2);
     CHECK(wellFormed(bytes2));
     CHECK(bytes2.find("\"problems\":[") != std::string::npos);
+    CHECK(bytes2.find("\"complete\":true") != std::string::npos);
+    CHECK(bytes2.find("\"listing_gaps\":0") != std::string::npos);
+    CHECK(bytes2.find("\"suppressed_under_gaps\":0") != std::string::npos);
 });
 
 TEST("snapshot: index round-trip preserves entries, hashes and case policy", [] {
@@ -3414,6 +3435,41 @@ TEST("cache: second run reuses stored hashes without re-reading", [] {
     std::wstring err;
     hashing::HashCache loaded(cache, err);
     CHECK_MSG(loaded.size() > 0, "cache reloaded from disk");
+});
+
+TEST("cache: discard legacy keys and reject CRC errors or trailing bytes", [] {
+    const auto file = MakeTempDir() + L"\\versions.bin";
+    std::wstring err;
+    hashing::HashCache cache(file, err);
+    cache.Store(L"C:\\file", 1, 2, {}, 100, PartialPattern::Edges, FileVersion{3, 4, 5});
+    CHECK(cache.Save(err));
+    const auto valid = ReadFileBytes(file);
+    CHECK(valid.size() > 16);
+    if (valid.size() <= 16) return;
+    for (char version : {1, 2}) {
+        auto legacy = valid;
+        legacy[4] = version;
+        CHECK(WriteFileBytes(file, legacy.data(), legacy.size()));
+        hashing::HashCache ignored(file, err);
+        CHECK(err.empty());
+        CHECK_EQ(ignored.size(), 0u);
+    }
+    for (bool trailingByte : {false, true}) {
+        auto damaged = valid;
+        if (trailingByte) damaged.push_back('\0');
+        else damaged.back() ^= 1;
+        CHECK(WriteFileBytes(file, damaged.data(), damaged.size()));
+        hashing::HashCache rejected(file, err);
+        CHECK(err.find(L"danneggiata") != std::wstring::npos);
+        CHECK_EQ(rejected.size(), 0u);
+    }
+});
+
+TEST("version: missing files and unusable identities never validate", [] {
+    const auto file = MakeTempDir() + L"\\item";
+    CHECK(WriteFileBytes(file, "x", 1));
+    CHECK(!hashing::SameFileVersion(file, 1, 0, {}));
+    CHECK(!hashing::SameFileVersion(file + L".absent", 1, 0, FileVersion{1, 2, 3}));
 });
 
 TEST("cache: persistence round-trip preserves digests and key semantics", [] {
@@ -4799,6 +4855,39 @@ TEST("concurrent comparer: terminal failure keeps its error in the sink", [] {
     CHECK_MSG(found, "the terminal failure's error must be visible in the results");
 });
 
+TEST("safety: a late listing error overrides a backend success flag", [] {
+    struct Partial : IFileEnumerator {
+        bool enumerate(const std::wstring&, const EntryCallback& entry,
+                       const ErrorCallback& error, const ProgressCallback&,
+                       const std::atomic_bool*) override {
+            FileEntry first;
+            first.relativePath = L"seen";
+            entry(std::move(first));
+            error({L"", L"Error while reading directory", ERROR_READ_FAULT});
+            return true; // simulate the old Win32 behaviour after a partial listing
+        }
+    };
+    const auto src = MakeTempDir(), dst = MakeTempDir();
+    CHECK(WriteFileBytes(dst + L"\\keep", "x", 1));
+    bv::ThreadPool pool(0);
+    ConcurrentComparer cmp(false, ScanMode::Size, false, src, dst,
+                           ConcurrentComparer::SourceKind::Live, nullptr);
+    const auto r = cmp.runWithFactories([] { return std::make_unique<Partial>(); },
+                                        MakeWin32Factory, pool);
+    CHECK(r.sourceStatus == ConcurrentComparer::WorkerStatus::Failed);
+    CHECK(!r.results.enumerationComplete);
+    CHECK_EQ(r.results.stats.readErrors, 1ull);
+    CHECK_EQ(r.results.stats.extraFiles + r.results.stats.missingFiles, 0ull);
+
+    Partial backend;
+    bv::FileIndex index;
+    CHECK(!index.build(src, backend).ok);
+    std::wstring err;
+    const auto file = dst + L"\\keep";
+    CHECK(!bv::indexio::WriteSnapshot(file, index, src, err));
+    CHECK(ReadFileBytes(file) == "x");
+});
+
 TEST("concurrent comparer: emitted-then-failed attempt keeps its error in the sink", [] {
     // FailedWithEntries: the attempt emitted entries (too late to fall back), so
     // it is the final outcome and its error describes a real, incomplete scan.
@@ -5126,7 +5215,7 @@ TEST("orchestrator: session-out run saves a loadable session", [] {
     orch.setSessionOut(base);
     CHECK(orch.snapshot().sessionOut == base);
     CHECK(orch.snapshot().checkpointRows == 1000u);
-    CHECK(orch.snapshot().checkpointSecs == 30u);
+    CHECK(orch.snapshot().checkpointSecs == 120u);
     orch.setCheckpointRows(100);
     orch.setCheckpointSecs(0);
     CHECK(orch.snapshot().checkpointRows == 100u);
@@ -5143,6 +5232,231 @@ TEST("orchestrator: session-out run saves a loadable session", [] {
     const bv::session::LoadOutcome o = bv::session::LoadSession(base, loaded);
     CHECK(o.ok);
     CHECK(!loaded.journal.empty());
+});
+
+TEST("orchestrator: pause saves and arms a session with automatic checkpoints off", [] {
+    const std::wstring dir = MakeTempDir();
+    const std::wstring src = dir + L"\\src";
+    const std::wstring dst = dir + L"\\dst";
+    const std::wstring base = dir + L"\\paused";
+    const std::wstring working = dir + L"\\working";
+    fs::create_directories(src);
+    fs::create_directories(dst);
+    CHECK(WriteFileBytes(src + L"\\a.txt", "a", 1));
+    CHECK(WriteFileBytes(dst + L"\\a.txt", "a", 1));
+    CHECK(WriteFileBytes(dir + L"\\occupied.bvj", "keep", 4));
+
+    std::atomic_bool requested{false}, accepted{false}, rejectedExisting{false};
+    bv::ScanOrchestrator orch;
+    orch.setSource(src);
+    orch.setDest(dst);
+    orch.setBackend(bv::EnumeratorBackend::Win32);
+    orch.setProgressCallback([&] {
+        const auto st = orch.snapshot();
+        if (st.canPause && st.progress.phase == bv::ScanPhase::Hashing &&
+            st.progress.files > 0 && !requested.exchange(true)) {
+            rejectedExisting = !orch.requestPause(dir + L"\\occupied.bvss");
+            accepted = orch.requestPause(base + L".BVSS");
+        }
+    });
+    const bv::ScanOrchestrator::Recovery recovery{dir + L"\\auto", working, false};
+    CHECK(orch.startLiveScan(recovery));
+    CHECK_MSG(WaitForRunDone(orch, 10000), "pause did not finish");
+    const auto paused = orch.snapshot();
+    CHECK(rejectedExisting);
+    CHECK(accepted);
+    CHECK(paused.paused);
+    CHECK(paused.useResume);
+    CHECK(paused.resumeFile == base);
+    CHECK(paused.lastSessionSaved);
+    CHECK(std::filesystem::is_empty(working));
+    orch.clearResume();
+    const auto cleared = orch.snapshot();
+    CHECK(!cleared.useResume);
+    CHECK(cleared.source == src);
+    CHECK(cleared.dest == dst);
+
+    bv::session::ScanSession session;
+    const auto loaded = bv::session::LoadSession(base, session);
+    CHECK(loaded.ok);
+    CHECK(!loaded.journalTruncated);
+    CHECK(session.state == bv::session::SessionState::Interrupted);
+    CHECK_EQ(session.journal.size(), 1ull);
+
+    const std::wstring secondBase = dir + L"\\paused-again";
+    bv::ScanOrchestrator reopened;
+    reopened.loadResumeSession(base);
+    CHECK(reopened.snapshot().backend == bv::EnumeratorBackend::Win32);
+    reopened.setProgressCallback([&] {
+        const auto st = reopened.snapshot();
+        if (st.canPause && st.progress.phase == bv::ScanPhase::EnumerateSource &&
+            st.progress.files > 0) {
+            reopened.requestPause(secondBase);
+        }
+    });
+    CHECK(reopened.startLiveScan(recovery));
+    CHECK_MSG(WaitForRunDone(reopened, 10000), "second pause did not finish");
+    CHECK(reopened.snapshot().resumeFile == secondBase);
+    bv::session::ScanSession secondSession;
+    CHECK(bv::session::LoadSession(secondBase, secondSession).ok);
+    CHECK(secondSession.journal == session.journal);
+
+    orch.loadResumeSession(secondBase);
+    orch.setCheckpointRows(0);
+    orch.setCheckpointSecs(0);
+    CHECK(orch.startLiveScan({recovery.folder, working, true}));
+    CHECK_MSG(WaitForRunDone(orch, 10000), "resume did not finish");
+    const auto resumed = orch.snapshot();
+    CHECK(resumed.lastUsedSession);
+    CHECK(resumed.lastSessionSaved);
+    CHECK(!std::filesystem::is_empty(recovery.folder));
+    CHECK(std::filesystem::is_empty(working));
+    CHECK_EQ(resumed.lastSessionReused, 1ull);
+    CHECK_EQ(orch.results().stats.identicalFiles, 1ull);
+
+    const auto oldAutomatic = fs::directory_iterator(recovery.folder)->path();
+    CHECK(orch.startLiveScan({recovery.folder, working, true, false}));
+    CHECK_MSG(WaitForRunDone(orch, 10000), "fresh scan did not finish");
+    CHECK(!fs::exists(oldAutomatic));
+    CHECK(fs::exists(bv::session::ContextPath(secondBase)));
+});
+
+static void CheckPeriodicCheckpointFailure(bool preservePrevious) {
+    const std::wstring dir = MakeTempDir();
+    const std::wstring a = dir + L"\\a";
+    const std::wstring b = dir + L"\\b";
+    // The private journal keeps its own 1000-row threshold even when the
+    // automatic controls are off.
+    const int filesPerDir = preservePrevious ? 1000 : 1;
+    for (const auto& root : {a, b}) {
+        fs::create_directories(root + L"\\child");
+        for (int i = 0; i < filesPerDir; ++i) {
+            const auto leaf = std::to_wstring(i) + L".txt";
+            CHECK(WriteFileBytes(root + L"\\" + leaf, "a", 1));
+            CHECK(WriteFileBytes(root + L"\\child\\" + leaf, "b", 1));
+        }
+    }
+
+    std::atomic_bool heldRoot{false}, heldChild{false}, faultCreated{false};
+    bv::ScanOrchestrator orch;
+    orch.setSource(a);
+    orch.setDest(b);
+    orch.setVerifyPercent(0);
+    orch.setBackend(bv::EnumeratorBackend::Win32);
+    orch.setCheckpointRows(1);
+    orch.setBeforePeriodicCheckpointHook([&](const std::wstring& base, bool hasCheckpoint) {
+        if (hasCheckpoint != preservePrevious) return;
+        std::error_code ec;
+        faultCreated = fs::create_directory(bv::session::ContextPath(base) + L".tmp", ec);
+    });
+    orch.setProgressCallback([&] {
+        const auto st = orch.snapshot();
+        if (!st.canPause || st.progress.phase != bv::ScanPhase::CompareDestination) return;
+        const bool atRoot = st.progress.currentPath.empty();
+        if (atRoot ? heldRoot.exchange(true) : !preservePrevious || heldChild.exchange(true))
+            return;
+
+        // Park one enumerator at each directory boundary. The other side
+        // can finish matching its entries while the checkpoint pump runs.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        const auto context = bv::session::ContextPath(st.activeRecoveryBase);
+        while (std::chrono::steady_clock::now() < deadline) {
+            std::error_code ec;
+            if (orch.snapshot().cancelled ||
+                (atRoot && preservePrevious && fs::exists(context, ec))) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    });
+    const bv::ScanOrchestrator::Recovery recovery{
+        dir + L"\\auto", dir + L"\\working", !preservePrevious};
+    CHECK(orch.startLiveScan(recovery));
+    CHECK_MSG(WaitForRunDone(orch, 15000), "checkpoint abort did not finish");
+    const auto stopped = orch.snapshot();
+    CHECK(faultCreated);
+    CHECK(stopped.checkpointAborted);
+    CHECK(stopped.cancelled);
+    CHECK(!orch.results().enumerationComplete);
+    CHECK(stopped.useResume == preservePrevious);
+    CHECK(!stopped.checkpointWarning.empty());
+    if (!preservePrevious) {
+        CHECK(stopped.resumeFile.empty());
+        CHECK(stopped.statusNote.find(L"Nessun checkpoint valido") != std::wstring::npos);
+        return;
+    }
+
+    bv::session::ScanSession saved;
+    CHECK(bv::session::LoadSession(stopped.resumeFile, saved).ok);
+    CHECK(!saved.journal.empty());
+    orch.setProgressCallback({});
+    orch.setBeforePeriodicCheckpointHook({});
+    CHECK(orch.startLiveScan(recovery));
+    CHECK_MSG(WaitForRunDone(orch, 10000), "resume after checkpoint abort did not finish");
+    CHECK(!orch.snapshot().cancelled);
+    CHECK(orch.snapshot().lastSessionReused > 0);
+    CHECK_EQ(orch.results().stats.identicalFiles, 2ull * filesPerDir);
+}
+
+TEST("scan: periodic failure after a checkpoint aborts and arms recovery", [] {
+    CheckPeriodicCheckpointFailure(true);
+});
+
+TEST("scan: first periodic checkpoint failure aborts without arming recovery", [] {
+    CheckPeriodicCheckpointFailure(false);
+});
+
+TEST("scan: final save failure leaves the completed comparison usable", [] {
+    const std::wstring dir = MakeTempDir();
+    const std::wstring src = dir + L"\\src";
+    const std::wstring dst = dir + L"\\dst";
+    fs::create_directories(src);
+    fs::create_directories(dst);
+    CHECK(WriteFileBytes(src + L"\\a.txt", "a", 1));
+    CHECK(WriteFileBytes(dst + L"\\a.txt", "a", 1));
+    std::atomic_uint warnings{0};
+    bv::ScanOptions options;
+    options.source = src;
+    options.destination = dst;
+    options.mode = bv::ScanMode::Size;
+    options.backend = bv::EnumeratorBackend::Win32;
+    options.sessionOut = dir + L"\\missing-folder\\checkpoint";
+    options.onCheckpointError = [&](const std::wstring& error, bool duringScan) {
+        if (!error.empty() && !duringScan) ++warnings;
+    };
+    bv::ScanController controller(false);
+    const auto report = controller.run(options);
+    CHECK_EQ(warnings.load(), 1u);
+    CHECK(report.sourceOk && report.destinationOk);
+    CHECK(report.results.enumerationComplete);
+    CHECK(!report.checkpointAborted);
+    CHECK_EQ(report.results.stats.identicalFiles, 1ull);
+    CHECK(!report.sessionSaved);
+});
+
+TEST("orchestrator: explicit stop does not publish an interrupted session", [] {
+    const std::wstring dir = MakeTempDir();
+    const std::wstring src = dir + L"\\src";
+    const std::wstring dst = dir + L"\\dst";
+    const std::wstring automatic = dir + L"\\auto";
+    fs::create_directories(src);
+    fs::create_directories(dst);
+    CHECK(WriteFileBytes(src + L"\\a.txt", "a", 1));
+    CHECK(WriteFileBytes(dst + L"\\a.txt", "a", 1));
+
+    bv::ScanOrchestrator orch;
+    orch.setSource(src);
+    orch.setDest(dst);
+    orch.setBackend(bv::EnumeratorBackend::Win32);
+    orch.setCheckpointRows(0);
+    orch.setProgressCallback([&] {
+        const auto st = orch.snapshot();
+        if (st.canPause) orch.stopWithoutSaving();
+    });
+    CHECK(orch.startLiveScan({automatic, dir + L"\\working", true}));
+    CHECK_MSG(WaitForRunDone(orch, 10000), "stop did not finish");
+    CHECK(orch.snapshot().cancelled);
+    CHECK(!orch.snapshot().lastSessionSaved);
+    CHECK(!orch.snapshot().useResume);
+    CHECK(std::filesystem::is_empty(automatic));
 });
 
 TEST("orchestrator: resume run reuses rows and matches the first run", [] {
@@ -5417,6 +5731,44 @@ TEST("mft: ParseRecord unnamed $DATA only", [] {
     CHECK_EQ(result.dataSize, 48u);
 });
 
+TEST("mft: the first unnamed $DATA extent supplies the size via $ATTRIBUTE_LIST", [] {
+    constexpr uint64_t base = 1010, first = 1009, later = 1011;
+    constexpr uint16_t baseSeq = 3;
+    constexpr uint64_t streamSize = 266889152752ull;
+    constexpr uint64_t baseRef = base | (uint64_t{baseSeq} << 48);
+    auto makeRecords = [&](uint16_t listedSeq, uint64_t firstOwner, int64_t firstVcn) {
+        std::vector<uint8_t> list;
+        PushAttrListEntry(list, 0x80, L"", later, 1, 8);
+        PushAttrListEntry(list, 0x80, L"Zone.Identifier", first, 1, 0);
+        PushAttrListEntry(list, 0x80, L"", first, listedSeq, 0);
+        auto b = BuildFileRecord(base, baseSeq, 0x0001, 0);
+        AppendResidentAttr(b, 0x20, L"", list);
+        auto f = BuildFileRecord(first, 1, 0x0001, firstOwner);
+        AppendNonResidentAttr(f, 0x80, L"", firstVcn, 7, 1, streamSize);
+        AppendResidentDataAttr(f, 0x80, L"Zone.Identifier", 26);
+        auto tail = BuildFileRecord(later, 1, 0x0001, baseRef);
+        AppendNonResidentAttr(tail, 0x80, L"", 8, 8, 1, 123);
+        FinishRecord(b);
+        FinishRecord(f);
+        FinishRecord(tail);
+        return std::map<uint64_t, std::vector<uint8_t>>{{base, b}, {first, f}, {later, tail}};
+    };
+
+    const auto live = MftEnumerator::MergeRecordForTest(makeRecords(1, baseRef, 0), base);
+    CHECK(live.hasDataSize);
+    CHECK_EQ(live.dataSize, streamSize);
+    CHECK(!MftEnumerator::MergeRecordForTest(makeRecords(2, baseRef, 0), base).hasDataSize);
+    CHECK(!MftEnumerator::MergeRecordForTest(makeRecords(1, baseRef + 2, 0), base).hasDataSize);
+    CHECK(!MftEnumerator::MergeRecordForTest(makeRecords(1, baseRef, 1), base).hasDataSize);
+});
+
+TEST("mft: a known zero-byte stream is distinct from a missing size", [] {
+    auto record = BuildFileRecordWithData(1012, 1, 0x0001, 0, L"empty.txt", {}, 0);
+    const auto parsed = MftEnumerator::ParseRecordForTest(record);
+    CHECK(parsed.hasDataSize);
+    CHECK_EQ(parsed.dataSize, 0ull);
+});
+
 // Test B: Unnamed $DATA + named ADS => dataSize == 48 (ADS must NOT overwrite)
 TEST("mft: ParseRecord unnamed $DATA + named ADS", [] {
     auto rec = BuildFileRecordWithData(1001, 1, 0x0001, 0, L"test.txt", {L"Zone.Identifier"}, 48);
@@ -5468,6 +5820,7 @@ TEST("mft: ParseRecord non-resident named ADS only dataSize 0", [] {
     auto result = MftEnumerator::ParseRecordForTest(r);
     // dataSize deve rimanere 0 (nessun unnamed $DATA), il named ADS deve essere ignorato.
     CHECK_EQ(result.dataSize, 0u);
+    CHECK(!result.hasDataSize);
 });
 
 // ---------------------------------------------------------------------------
@@ -6171,6 +6524,50 @@ TEST("singleverify: random resolves independently, never literally", [] {
         const auto st = orch.snapshot();
         CHECK(!st.verifyRunning);
     }
+    orch.shutdown();
+});
+
+TEST("verify-selection: interruption keeps completed rows and leaves the rest untouched", [] {
+    const std::wstring dir = MakeTempDir();
+    const std::wstring src = dir + L"\\src";
+    const std::wstring dst = dir + L"\\dst";
+    fs::create_directories(src);
+    fs::create_directories(dst);
+    CHECK(WriteFileBytes(src + L"\\resolved.txt", "a", 1));
+    CHECK(WriteFileBytes(dst + L"\\resolved.txt", "a", 1));
+    CHECK(WriteFileBytes(src + L"\\missing.txt", "b", 1));
+
+    std::promise<void> finished;
+    auto done = finished.get_future();
+    std::atomic_bool published{false};
+    bv::ScanOrchestrator orch;
+    orch.setProgressCallback([&] {
+        const auto st = orch.snapshot();
+        if (st.verifyRunning && st.verifyPath == L"interrupted.txt") orch.stop();
+        if (!st.verifyRunning && st.verifyDone == 2 && !published.exchange(true)) {
+            finished.set_value();
+        }
+    });
+
+    bv::ScanOrchestrator::SingleVerifyParams settings;
+    settings.sourceRoot = src;
+    settings.destRoot = dst;
+    settings.percent = 0;
+    CHECK(orch.requestVerifySelection(settings,
+                                      {L"resolved.txt", L"missing.txt", L"interrupted.txt"}));
+    CHECK(done.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    bv::ScanOrchestrator::VerifyReport report;
+    CHECK(orch.takeVerifyReport(report));
+    CHECK_EQ(report.total, 3ull);
+    CHECK(report.cancelled);
+    CHECK(!report.failed);
+    CHECK_EQ(report.rows.size(), 2ull);
+    CHECK(report.rows[0].relativePath == L"resolved.txt");
+    CHECK(report.rows[0].status == bv::Status::Identical);
+    CHECK(report.rows[1].relativePath == L"missing.txt");
+    CHECK(report.rows[1].status == bv::Status::Missing);
+    CHECK(!orch.snapshot().cancelled);
+    CHECK(!orch.takeVerifyReport(report));
     orch.shutdown();
 });
 

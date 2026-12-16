@@ -30,7 +30,9 @@ uint64_t FreeBytesOnVolume(const std::wstring& path);
 // itself is NOT checked: it may legitimately be the link the operation acts
 // on (per-op explicit semantics). Detection never follows links (attribute
 // query reports the link itself). Returns empty when safe, else a reason.
-std::wstring CheckParentChain(const std::wstring& root, const std::wstring& abs);
+// allowFileParent is only for checking absence on the read-only side.
+std::wstring CheckParentChain(const std::wstring& root, const std::wstring& abs,
+                              bool allowFileParent = false);
 
 } // namespace sync
 } // namespace bv

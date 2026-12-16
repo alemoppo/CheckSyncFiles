@@ -234,6 +234,26 @@ TEST("session: round-trip preserves every significant field", [] {
     CheckSessionEqual(src, loaded);
 });
 
+TEST("session: publishing a copy preserves the offline input and never replaces an existing pair", [] {
+    TempDir tmp;
+    const auto from = tmp.path + L"\\from";
+    const auto to = tmp.path + L"\\to";
+    auto original = MakeRichSession();
+    original.sourceSnapshot = L"C:\\backup\\index.bin";
+    std::wstring error;
+    CHECK(SaveSession(from, original, error));
+    CHECK(CopySession(from, to, error));
+    CHECK(!CopySession(from, to, error));
+
+    ScanSession saved;
+    const auto loaded = LoadSession(to, saved);
+    CHECK(loaded.ok);
+    CHECK(!loaded.journalTruncated);
+    CHECK(saved.sourceSnapshot == original.sourceSnapshot);
+    CHECK(saved.journal == original.journal);
+    CHECK(fs::exists(JournalPath(from)));
+});
+
 TEST("session: NeedsReverify staleness matrix", [] {
     const JournalEntry e = MakeEntry(L"f.txt", Status::Identical, true);
     // Same size + same mtime on both sides: reusable.
@@ -402,9 +422,10 @@ TEST("session: bad magic and future schema are rejected explicitly", [] {
     CHECK(o.error == SessionError::MagicMismatch);
     // Future schema.
     std::string future = ctx;
-    const size_t sp = future.find("\"schema\":1");
+    const std::string schema = "\"schema\":" + std::to_string(kSchemaVersion);
+    const size_t sp = future.find(schema);
     CHECK(sp != std::string::npos);
-    future.replace(sp, 10, "\"schema\":999"); // `"schema":1` is 10 chars
+    future.replace(sp, schema.size(), "\"schema\":999");
     CHECK(WriteRawBytes(ContextPath(base), future.data(), future.size()));
     LoadOutcome o2 = LoadSession(base, loaded);
     CHECK(!o2.ok);
@@ -905,6 +926,29 @@ TEST("session: peek and load agree on a corrupt header", [] {
     CHECK(!o.ok);
     CHECK(po.error == o.error);
     CHECK(po.detail == o.detail);
+});
+
+TEST("session: cannot publish an updated context if the journal cannot be flushed", [] {
+    TempDir tmp;
+    const std::wstring base = tmp.path + L"\\sess";
+    ScanSession saved = MakeRichSession();
+    std::wstring error;
+    CHECK(SaveSession(base, saved, error));
+    const auto contextBefore = ReadRawBytes(ContextPath(base));
+
+    // Let file_size succeed, but prevent reopening with GENERIC_WRITE for
+    // FlushFileBuffers. No rows need writing before the flush in this case.
+    const HANDLE reader = CreateFileW(JournalPath(base).c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                      nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(reader != INVALID_HANDLE_VALUE);
+    ScanSession updated = saved;
+    ++updated.checkpoint.seq;
+    const bool appended = AppendJournal(base, updated, {}, error);
+    CloseHandle(reader);
+    CHECK(!appended);
+    CHECK(error.find(JournalPath(base)) != std::wstring::npos);
+    CHECK(ReadRawBytes(ContextPath(base)) == contextBefore);
+    CHECK(AppendJournal(base, updated, {}, error));
 });
 
 TEST("session: empty append without orphans keeps a coherent trailer", [] {

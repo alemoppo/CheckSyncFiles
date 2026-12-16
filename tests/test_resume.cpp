@@ -24,6 +24,7 @@
 #include "Session/SessionStore.h"
 #include "TestHarness.h"
 #include "TestTree.h"
+#include "Threading/ThreadPool.h"
 
 namespace fs = std::filesystem;
 using namespace bv;
@@ -177,6 +178,10 @@ TEST("resume: identical rows are reused when fingerprints match", [] {
     curB.addEntry(MkEntry(L"a.txt", 100, 1000));
     ScanSession s = MkSession({MkJournal(L"a.txt", Status::Identical, 100, 1000, 100, 1000)});
     ResumeInput in{&s, &curA, &curB, L"A", L"B", {}, {}};
+    // Simulate matching versions without opening the synthetic paths.
+    in.validateContent = [](const JournalEntry&, const FileEntry&, const FileEntry&) {
+        return true;
+    };
     ResumePlan plan(false);
     std::string detail;
     CHECK(PlanResume(in, plan, detail));
@@ -200,6 +205,10 @@ TEST("resume: duplicate journal paths count once, last wins", [] {
                                MkJournal(L"a.txt", Status::ContentMismatch, 100, 1000, 100,
                                          1000)});
     ResumeInput in{&s, &curA, &curB, L"A", L"B", {}, {}};
+    // Simulate matching versions without opening the synthetic paths.
+    in.validateContent = [](const JournalEntry&, const FileEntry&, const FileEntry&) {
+        return true;
+    };
     ResumePlan plan(false);
     std::string detail;
     CHECK(PlanResume(in, plan, detail));
@@ -413,6 +422,108 @@ TEST("resume: errored subtrees force stale, unprovable absence aborts", [] {
 // ---------------------------------------------------------------------------
 // End-to-end: save + resume through ScanController
 // ---------------------------------------------------------------------------
+
+TEST("version: cache and resume reject same-size edits with restored mtime", [] {
+    for (bool replace : {false, true}) {
+        TempDir tmp;
+        ScanOptions opts;
+        opts.source = tmp.path + L"\\src";
+        opts.destination = tmp.path + L"\\dst";
+        opts.mode = ScanMode::Content;
+        opts.backend = EnumeratorBackend::Win32;
+        opts.hashThreads = 1;
+        opts.sessionOut = tmp.path + L"\\checkpoint";
+        opts.checkpointRows = 1;
+        opts.hashCacheFile = tmp.path + L"\\cache";
+        fs::create_directory(opts.source);
+        fs::create_directory(opts.destination);
+        const auto src = opts.source + L"\\item";
+        const auto dst = opts.destination + L"\\item";
+        CHECK(WriteText(src, "AAAA"));
+        CHECK(WriteText(dst, "AAAA"));
+        ScanController controller(false);
+        const auto first = controller.run(opts);
+        CHECK(first.sessionSaved && first.results.stats.identicalFiles == 1);
+        ScanSession interrupted;
+        CHECK(LoadSession(opts.sessionOut, interrupted).ok);
+        interrupted.state = SessionState::Interrupted;
+        std::wstring err;
+        CHECK(SaveSession(tmp.path + L"\\interrupted", interrupted, err));
+        const auto& changed = replace ? dst : src;
+        WIN32_FILE_ATTRIBUTE_DATA original{};
+        CHECK(GetFileAttributesExW(changed.c_str(), GetFileExInfoStandard, &original));
+        if (replace) fs::rename(changed, tmp.path + L"\\old");
+        CHECK(WriteText(changed, "BBBB"));
+        HANDLE h = CreateFileW(changed.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ,
+                               nullptr, OPEN_EXISTING, 0, nullptr);
+        CHECK(h != INVALID_HANDLE_VALUE);
+        CHECK(SetFileTime(h, nullptr, nullptr, &original.ftLastWriteTime));
+        CloseHandle(h);
+        WIN32_FILE_ATTRIBUTE_DATA current{};
+        CHECK(GetFileAttributesExW(changed.c_str(), GetFileExInfoStandard, &current));
+        CHECK(CompareFileTime(&original.ftLastWriteTime, &current.ftLastWriteTime) == 0);
+        opts.checkpointRows = 0;
+        opts.sessionOut.clear();
+        const auto cached = controller.run(opts);
+        CHECK_EQ(cached.results.stats.contentMismatch, 1ull);
+        CHECK(cached.hashCacheHits <= 1u);
+        opts.hashCacheFile.clear();
+        for (auto base : {L"\\checkpoint", L"\\interrupted"}) {
+            opts.resumeFrom = tmp.path + base;
+            const auto resumed = controller.run(opts);
+            CHECK(resumed.usedSession && resumed.sourceOk && resumed.destinationOk);
+            CHECK_EQ(resumed.sessionReused, 0ull);
+            CHECK_EQ(resumed.results.stats.contentMismatch, 1ull);
+        }
+    }
+});
+
+TEST("version: schema 1 session loads and rehashes Content rows without versions", [] {
+    TempDir tmp;
+    ScanOptions opts;
+    opts.source = tmp.path + L"\\a";
+    opts.destination = tmp.path + L"\\b";
+    opts.backend = EnumeratorBackend::Win32;
+    opts.mode = ScanMode::Content;
+    opts.sessionOut = tmp.path + L"\\current";
+    fs::create_directory(opts.source);
+    fs::create_directory(opts.destination);
+    CHECK(WriteText(opts.source + L"\\item", "same"));
+    CHECK(WriteText(opts.destination + L"\\item", "same"));
+    ScanController controller(false);
+    CHECK(controller.run(opts).sessionSaved);
+    ScanSession legacy;
+    CHECK(LoadSession(opts.sessionOut, legacy).ok);
+    CHECK_EQ(legacy.journal.size(), 1u);
+    legacy.schemaVersion = 1;
+    for (auto& row : legacy.journal) {
+        row.versionA = {};
+        row.versionB = {};
+    }
+    std::wstring error;
+    opts.resumeFrom = tmp.path + L"\\legacy";
+    opts.sessionOut.clear();
+    CHECK(SaveSession(opts.resumeFrom, legacy, error));
+    ScanSession loaded;
+    CHECK(LoadSession(opts.resumeFrom, loaded).ok);
+    CHECK_EQ(loaded.schemaVersion, 1u);
+    const auto resumed = controller.run(opts);
+    CHECK(resumed.usedSession && resumed.results.enumerationComplete);
+    CHECK_EQ(resumed.sessionReused, 0u);
+    CHECK_EQ(resumed.results.stats.identicalFiles, 1u);
+});
+
+TEST("version: a snapshot never attaches a newer digest to old enumeration metadata", [] {
+    TempDir tmp;
+    const auto file = tmp.path + L"\\item";
+    CHECK(WriteText(file, "longer"));
+    FileIndex index;
+    index.addEntry(MkEntry(L"item", 1, 123));
+    ThreadPool pool(1);
+    std::atomic<size_t> hits{0};
+    HashSourceIndex(index, tmp.path, pool, nullptr, nullptr, hits, {});
+    CHECK_EQ(index.hashCount(), 0u);
+});
 
 TEST("resume: session-out saves a complete journal of identical trees", [] {
     TempDir tmp;

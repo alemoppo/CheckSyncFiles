@@ -59,6 +59,7 @@ public:
         // Human-readable notices for the user: e.g. "MFT non utilizzabile su 'C:';
         // ripiego su Win32". Empty when nothing noteworthy happened.
         std::vector<std::wstring> notes;
+        std::vector<std::wstring> gapDirs;
     };
 
     using ProgressCallback =
@@ -170,6 +171,7 @@ private:
     struct EnumAttempt {
         EnumAttemptResult result = EnumAttemptResult::FailedEmpty;
         std::vector<ScanError> errors;
+        std::vector<std::wstring> gapDirs;
     };
 
     Result runImpl(std::vector<EnumeratorStep> sourceSteps, std::vector<EnumeratorStep> destSteps,
@@ -178,7 +180,8 @@ private:
     WorkerStatus runEnumWorker(int side, const std::vector<EnumeratorStep>& steps,
                                MatchTable& table, ConcurrentSink& sink,
                                std::vector<ContentCandidate>& candidates, WorkerState& state,
-                               std::vector<std::wstring>& notes);
+                               std::vector<std::wstring>& notes,
+                               std::vector<std::wstring>& gapDirs);
     WorkerStatus runIndexWorker(MatchTable& table, ConcurrentSink& sink,
                                 std::vector<ContentCandidate>& candidates);
     // Runs one enumerator to completion and reports WHY it stopped; emits
@@ -201,7 +204,8 @@ private:
     // survive as permanent results, but the reason is still worth reporting.
     void noteAbandonedErrors(const std::vector<ScanError>& errors,
                              std::vector<std::wstring>& notes);
-    void finalizeMissingExtra(MatchTable& table, ResultSet& out);
+    void finalizeMissingExtra(MatchTable& table, ResultSet& out,
+                              const std::vector<std::wstring>& gapDirs);
     void sortProblems(ResultSet& out);
     // Content mode: hashes pending same-size pairs through the shared pool as
     // soon as a full batch accumulates (overlapping hashing with enumeration),

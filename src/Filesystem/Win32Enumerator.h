@@ -21,9 +21,12 @@ namespace bv {
 //     scan loop forever. Treating every reparse point as a leaf guarantees
 //     termination on any tree, adversarial or not.
 //   - per-directory failures are reported through the error callback and do
-//     not stop the scan
+//     not stop sibling scans, but make the final result false
 class Win32Enumerator : public IFileEnumerator {
 public:
+    explicit Win32Enumerator(bool allowReparseRoot = true)
+        : allowReparseRoot_(allowReparseRoot) {}
+
     bool enumerate(const std::wstring& root,
                    const EntryCallback& onEntry,
                    const ErrorCallback& onError,
@@ -36,6 +39,7 @@ public:
     }
 
 private:
+    bool allowReparseRoot_;
     // Optional slowest-directories sink (null = timing off, behaviour
     // unchanged). `dirPrefix_` is the scan-root-relative prefix of this walk
     // (non-empty only when driven as an MFT fallback subtree).

@@ -194,12 +194,14 @@ SingleVerifyOutcome VerifySingleFile(const SingleVerifyRequest& req) {
             r.status = Status::Missing;
             r.fullPath = pathutil::MakeAbsolute(req.sourceRoot, req.relativePath);
             r.sizeSource = a.size;
+            r.mtimeSource = a.mtime;
             r.srcIsDirectory = a.isDirectory;
             r.srcReparseKind = a.reparseKind;
         } else {
             r.status = Status::Extra;
             r.fullPath = pathutil::MakeAbsolute(req.destRoot, req.relativePath);
             r.sizeDest = b.size;
+            r.mtimeDest = b.mtime;
             r.reparseKind = b.reparseKind;
             r.dstIsDirectory = b.isDirectory;
         }
@@ -244,7 +246,9 @@ SingleVerifyOutcome VerifySingleFile(const SingleVerifyRequest& req) {
     r.relativePath = req.relativePath;
     r.fullPath = pathutil::MakeAbsolute(req.sourceRoot, req.relativePath);
     r.sizeSource = a.size;
+    r.mtimeSource = a.mtime;
     r.sizeDest = b.size;
+    r.mtimeDest = b.mtime;
     r.isDirectory = false;
     if (req.mode == ScanMode::Content && req.verify.percent < 100) {
         const partial::PartialReadPlan plan = partial::ComputePartialReadPlan(

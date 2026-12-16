@@ -68,7 +68,10 @@ bool WriteJson(const std::wstring& filePath, const ResultSet& result,
             return false;
         }
     }
-    out << "\n],\"slowest_dirs\":{";
+    out << "\n],\"complete\":" << (result.enumerationComplete ? "true" : "false")
+        << ",\"listing_gaps\":" << result.listingGaps
+        << ",\"suppressed_under_gaps\":" << result.stats.suppressedUnderGaps
+        << ",\"slowest_dirs\":{";
     WriteDirList(out, "list_a", timing.listA);
     WriteDirList(out, "walk_a", timing.walkA);
     WriteDirList(out, "list_b", timing.listB);

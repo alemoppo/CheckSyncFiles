@@ -14,7 +14,8 @@ void HashOneSide(const std::wstring& absPath, uint64_t expectedSize, uint64_t ex
                  profiling::HashSession* session, profiling::Side side,
                  const std::atomic_bool* cancel, profiling::DirHashTop* dirHash,
                  const partial::PartialReadPlan* plan, int effPercent,
-                 PartialPattern effPattern) {
+                 PartialPattern effPattern, FileVersion* observed) {
+    if (observed) *observed = {};
     if (!valid) {
         status = HashStatus::ReadError;
         return;
@@ -31,14 +32,12 @@ void HashOneSide(const std::wstring& absPath, uint64_t expectedSize, uint64_t ex
     //     -> CloseHandle
     //
     // replaces the previous StatFile/Sha256File/StatFile sequence (which opened
-    // and closed the file three times). The handle keeps the hash handle's
-    // FILE_SHARE_READ | FILE_SHARE_WRITE share mode with NO FILE_SHARE_DELETE,
-    // so a concurrent delete is blocked for the whole T1..T2 window exactly as
-    // it was during the old hashing open.
+    // and closed the file three times). Exclude concurrent writers and
+    // renames for the lifetime of the read and metadata checks.
     const std::wstring win = pathutil::AddLongPathPrefix(absPath);
     HANDLE h = CreateFileW(win.c_str(), GENERIC_READ,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                           OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+                           FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         // Same verdict as the old T1 StatFile() failure: NoAccess.
         status = HashStatus::NoAccess;
@@ -49,7 +48,9 @@ void HashOneSide(const std::wstring& absPath, uint64_t expectedSize, uint64_t ex
     uint64_t sz = 0;
     uint64_t mt = 0;
     const uint64_t t1Start = prof ? profiling::QpcNow() : 0;
-    if (!StatHandle(h, sz, mt)) {
+    FileVersion before;
+    const bool wantVersion = cache || observed;
+    if (!StatHandle(h, sz, mt, wantVersion ? &before : nullptr)) {
         if (prof) session->prof->NoteStatBefore(*session, side, profiling::QpcNow() - t1Start);
         CloseHandle(h);
         status = HashStatus::NoAccess;
@@ -58,18 +59,19 @@ void HashOneSide(const std::wstring& absPath, uint64_t expectedSize, uint64_t ex
     if (prof) session->prof->NoteStatBefore(*session, side, profiling::QpcNow() - t1Start);
     changed = (sz != expectedSize) || (mt != expectedMtime);
 
-    // Cache hit under the CURRENT (size, mtime) key: reuse the digest and
-    // return without hashing and without T2 (identical to the previous flow).
+    // No reliable version or stale enumeration: bypass the cache.
     // The Lookup() wall time is profiled (mutex-protected map) only when a
     // cache exists and profiling is on; otherwise one false branch.
     const bool wantCacheTiming = prof && cache;
     const uint64_t c0 = wantCacheTiming ? profiling::QpcNow() : 0;
     const bool cacheHit =
-        cache && cache->Lookup(absPath, sz, mt, digest, effPercent, effPattern);
+        cache && !changed && before.usable() &&
+        cache->Lookup(absPath, sz, mt, digest, effPercent, effPattern, before);
     if (wantCacheTiming) {
         session->prof->NoteCacheLookup(*session, side, profiling::QpcNow() - c0);
     }
     if (cacheHit) {
+        if (observed) *observed = before;
         CloseHandle(h);
         status = HashStatus::Ok;
         cacheHits.fetch_add(1, std::memory_order_relaxed);
@@ -105,14 +107,18 @@ void HashOneSide(const std::wstring& absPath, uint64_t expectedSize, uint64_t ex
     uint64_t szAfter = 0;
     uint64_t mtAfter = 0;
     const uint64_t t2Start = prof ? profiling::QpcNow() : 0;
-    if (StatHandle(h, szAfter, mtAfter)) {
-        if (prof) session->prof->NoteStatAfter(*session, side, profiling::QpcNow() - t2Start);
-        if (HashMetadataChanged(sz, mt, szAfter, mtAfter)) changed = true;
-    } else if (prof) {
-        session->prof->NoteStatAfter(*session, side, profiling::QpcNow() - t2Start);
-    }
+    FileVersion after;
+    const bool checked = StatHandle(h, szAfter, mtAfter, wantVersion ? &after : nullptr);
+    if (prof) session->prof->NoteStatAfter(*session, side, profiling::QpcNow() - t2Start);
     CloseHandle(h);
-    if (cache) cache->Store(absPath, sz, mt, digest, effPercent, effPattern);
+    if (!checked) {
+        status = HashStatus::ReadError;
+        return;
+    }
+    if (HashMetadataChanged(sz, mt, szAfter, mtAfter) || !(before == after)) changed = true;
+    if (changed || !before.usable()) return;
+    if (observed) *observed = before;
+    if (cache) cache->Store(absPath, sz, mt, digest, effPercent, effPattern, before);
 }
 
 } // namespace hashing

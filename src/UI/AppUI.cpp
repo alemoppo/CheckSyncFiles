@@ -5,9 +5,11 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <iterator>
 #include <limits>
 #include <string>
 #include <system_error>
+#include <unordered_set>
 #include <vector>
 
 #ifdef WIN32_LEAN_AND_MEAN
@@ -19,6 +21,7 @@
 #include <powrprof.h>
 #include <shellapi.h>
 #include <shobjidl.h>
+#include <shlobj.h>
 
 #include <SDL3/SDL.h>
 #include <SDL3_ttf/SDL_ttf.h>
@@ -26,6 +29,7 @@
 #include "Filesystem/PathUtil.h"
 #include "Profiling/HashProfile.h"
 #include "ScanController.h"
+#include "Session/SessionStore.h"
 #include "Sync/SyncConfirm.h"
 #include "Sync/SyncExecutor.h"
 #include "Sync/SyncPlan.h"
@@ -69,11 +73,11 @@ struct Layout {
     SDL_FRect startBtn, snapBtn, exportBtn, caricaBtn;
     // Phase 3: "Salva progressi" checkbox (session capture arming, right of
     // AVVIA) + resume button (right of CARICA SNAP.).
-    SDL_FRect saveProgChk, resumeBtn;
+    SDL_FRect saveProgChk, recoveryFolderBtn, resumeBtn;
     // Sync: global "Sincronizza tutto" A -> B (right of RIPRENDI).
     SDL_FRect syncBtn;
     // Multi-selection bar (above the list).
-    SDL_FRect selAllBtn, selNoneBtn, syncSelABBtn, syncSelBABtn;
+    SDL_FRect selAllBtn, selNoneBtn, selectionActionsBtn;
 };
 
 namespace {
@@ -90,6 +94,54 @@ constexpr int kRowTextX = kMargin + 146;
 constexpr int kCtxRowH = 26;
 constexpr int kCtxPadX = 12;
 constexpr int kCtxPadY = 6;
+
+enum class ActionEntry { File, Directory, Link, Plain };
+
+struct ManualAction {
+    const char* label;
+    Status status;
+    ActionEntry entry;
+    sync::ManualOp op;
+    bool toA = false;
+
+    bool AppliesTo(const FileResult& row) const {
+        if (row.relativePath.empty() || row.incompleteScan) return false;
+        if (status == Status::SizeMismatch) {
+            if (row.status != Status::SizeMismatch && row.status != Status::ContentMismatch &&
+                row.status != Status::ContentMismatchPartial) return false;
+        } else if (row.status != status) {
+            return false;
+        }
+        const bool sideB = (op == sync::ManualOp::DeleteAtDst) ? !toA : toA;
+        const ReparseKind kind = sideB ? row.reparseKind : row.srcReparseKind;
+        if (kind != ReparseKind::None) {
+            return entry == ActionEntry::Link && kind != ReparseKind::Other &&
+                   kind != ReparseKind::Unknown;
+        }
+        const bool isDir = sideB ? row.dstIsDirectory : row.srcIsDirectory;
+        return entry == ActionEntry::Plain ||
+               entry == (isDir ? ActionEntry::Directory : ActionEntry::File);
+    }
+};
+
+constexpr ManualAction kManualActions[] = {
+    {"Copia A -> B", Status::Missing, ActionEntry::File, sync::ManualOp::CopyToDst},
+    {"Crea cartella in B", Status::Missing, ActionEntry::Directory, sync::ManualOp::CreateDirDst},
+    {"Crea link in B", Status::Missing, ActionEntry::Link, sync::ManualOp::CopyToDst},
+    {"Copia B -> A", Status::Extra, ActionEntry::File, sync::ManualOp::CopyToDst, true},
+    {"Crea link in A", Status::Extra, ActionEntry::Link, sync::ManualOp::CopyToDst, true},
+    {"Elimina da B", Status::Extra, ActionEntry::File, sync::ManualOp::DeleteAtDst},
+    {"Elimina cartella da B", Status::Extra, ActionEntry::Directory, sync::ManualOp::DeleteAtDst},
+    {"Elimina link da B", Status::Extra, ActionEntry::Link, sync::ManualOp::DeleteAtDst},
+    {"Sostituisci con A -> B", Status::SizeMismatch, ActionEntry::Plain, sync::ManualOp::ReplaceToDst},
+    {"Sostituisci link con A -> B", Status::SizeMismatch, ActionEntry::Link, sync::ManualOp::ReplaceToDst},
+    {"Sostituisci con B -> A", Status::SizeMismatch, ActionEntry::Plain, sync::ManualOp::ReplaceToDst, true},
+    {"Sostituisci link con B -> A", Status::SizeMismatch, ActionEntry::Link, sync::ManualOp::ReplaceToDst, true},
+};
+
+bool IsVerifiableRow(const FileResult& row) {
+    return !row.relativePath.empty() && !row.isDirectory;
+}
 
 // Pattern toggle geometry (shared by hit-test and draw so the hitbox always
 // matches what is drawn): 90px pitch starting at kMargin + 100.
@@ -133,18 +185,15 @@ uint64_t StepLadder(uint64_t cur, const uint64_t* ladder, size_t n, int dir) {
     return ladder[0];
 }
 
-// Checkpoint row geometry (label + two -/value/+ steppers + hint). The label
-// "Checkpoint: righe" is ~17 chars, so the controls start at +170 to avoid
-// overlapping its tail; everything chains from kCkptX0 (label stays put).
+// Checkpoint row: checkbox and two -/value/+ steppers.
 constexpr int kCkptX0 = kMargin + 170;
 constexpr int kCkptBtnW = 28;
 constexpr int kCkptGap = 6;
-constexpr int kCkptRowsValW = 70;
+constexpr int kCkptRowsValW = 88;
 constexpr int kCkptRowsMinusX = kCkptX0;
 constexpr int kCkptRowsValX = kCkptRowsMinusX + kCkptBtnW + kCkptGap;
 constexpr int kCkptRowsPlusX = kCkptRowsValX + kCkptRowsValW + kCkptGap;
-constexpr int kCkptSecsLblX = kCkptRowsPlusX + kCkptBtnW + 16;
-constexpr int kCkptSecsMinusX = kCkptSecsLblX + 34;
+constexpr int kCkptSecsMinusX = kCkptRowsPlusX + kCkptBtnW + 32;
 constexpr int kCkptSecsValW = 60;
 constexpr int kCkptSecsValX = kCkptSecsMinusX + kCkptBtnW + kCkptGap;
 constexpr int kCkptSecsPlusX = kCkptSecsValX + kCkptSecsValW + kCkptGap;
@@ -203,26 +252,21 @@ Layout ComputeLayout(int W, int H) {
                     static_cast<float>(kBrowseW), static_cast<float>(kFieldH)};
 
     L.startBtn = {static_cast<float>(kMargin), static_cast<float>(L.y5), 120.0f, 30.0f};
-    // "Salva progressi" checkbox: two-line control (16px box on top, label
-    // below) so the full 15px string fits in the 132px footprint instead of
-    // being cut off beside the box. Height 40 reaches yCkpt (y5 + 40), so the
-    // label below the box stays clickable too; the buttons after it keep
-    // their positions.
-    L.saveProgChk = {static_cast<float>(kMargin + 130), static_cast<float>(L.y5), 132.0f,
-                     40.0f};
-    L.snapBtn = {static_cast<float>(kMargin + 272), static_cast<float>(L.y5), 120.0f, 30.0f};
-    L.exportBtn = {static_cast<float>(kMargin + 402), static_cast<float>(L.y5), 120.0f, 30.0f};
-    L.caricaBtn = {static_cast<float>(kMargin + 532), static_cast<float>(L.y5), 150.0f, 30.0f};
-    L.resumeBtn = {static_cast<float>(kMargin + 692), static_cast<float>(L.y5), 130.0f, 30.0f};
-    L.syncBtn = {static_cast<float>(kMargin + 832), static_cast<float>(L.y5), 140.0f, 30.0f};
+    L.saveProgChk = {static_cast<float>(kMargin), static_cast<float>(L.yCkpt), 160.0f,
+                     static_cast<float>(kCkptCtlH)};
+    L.recoveryFolderBtn = {static_cast<float>(kCkptHintX), static_cast<float>(L.yCkpt),
+                           150.0f, static_cast<float>(kCkptCtlH)};
+    L.snapBtn = {static_cast<float>(kMargin + 130), static_cast<float>(L.y5), 120.0f, 30.0f};
+    L.exportBtn = {static_cast<float>(kMargin + 260), static_cast<float>(L.y5), 120.0f, 30.0f};
+    L.caricaBtn = {static_cast<float>(kMargin + 390), static_cast<float>(L.y5), 150.0f, 30.0f};
+    L.resumeBtn = {static_cast<float>(kMargin + 550), static_cast<float>(L.y5), 130.0f, 30.0f};
+    L.syncBtn = {static_cast<float>(kMargin + 690), static_cast<float>(L.y5), 140.0f, 30.0f};
 
     L.selAllBtn = {static_cast<float>(kMargin), static_cast<float>(L.yBar), 190.0f, 24.0f};
     L.selNoneBtn = {static_cast<float>(kMargin + 198), static_cast<float>(L.yBar), 92.0f,
                     24.0f};
-    L.syncSelBABtn = {static_cast<float>(W - kMargin - 160),
-                      static_cast<float>(L.yBar), 160.0f, 24.0f};
-    L.syncSelABBtn = {L.syncSelBABtn.x - 6.0f - 160.0f, static_cast<float>(L.yBar),
-                      160.0f, 24.0f};
+    L.selectionActionsBtn = {static_cast<float>(std::max(kMargin + 298, W - kMargin - 180)),
+                             static_cast<float>(L.yBar), 180.0f, 24.0f};
     return L;
 }
 
@@ -777,6 +821,37 @@ RGBA StatusColor(bv::Status st) {
 }
 
 // Modal folder-picker using the modern Windows IFileOpenDialog (COM).
+constexpr wchar_t kRecoverySettings[] = L"Software\\CheckSyncFiles";
+constexpr wchar_t kRecoveryFolderValue[] = L"RecoveryFolder";
+
+std::wstring DefaultRecoveryFolder() {
+    PWSTR local = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) {
+        std::wstring path = (std::filesystem::path(local) / L"CheckSyncFiles" / L"tmp").wstring();
+        CoTaskMemFree(local);
+        return path;
+    }
+    std::error_code ec;
+    const auto temp = std::filesystem::temp_directory_path(ec);
+    return ec ? std::wstring{} : (temp / L"CheckSyncFiles" / L"tmp").wstring();
+}
+
+std::wstring LoadRecoveryFolder(const std::wstring& fallback) {
+    DWORD bytes = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, kRecoverySettings, kRecoveryFolderValue,
+                     RRF_RT_REG_SZ, nullptr, nullptr, &bytes) != ERROR_SUCCESS ||
+        bytes <= sizeof(wchar_t)) {
+        return fallback;
+    }
+    std::wstring folder(bytes / sizeof(wchar_t), L'\0');
+    if (RegGetValueW(HKEY_CURRENT_USER, kRecoverySettings, kRecoveryFolderValue,
+                     RRF_RT_REG_SZ, nullptr, folder.data(), &bytes) != ERROR_SUCCESS) {
+        return fallback;
+    }
+    folder.resize(wcslen(folder.c_str()));
+    return folder.empty() ? fallback : folder;
+}
+
 bool BrowseFolder(std::wstring& out) {
     HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return false;
@@ -809,7 +884,7 @@ bool BrowseFolder(std::wstring& out) {
 }
 
 // Modal save-file dialog using the modern Windows IFileSaveDialog (COM).
-bool BrowseSaveFile(std::wstring& out, const wchar_t* defName) {
+bool BrowseSaveFile(std::wstring& out, const wchar_t* defName, bool sessionFile = false) {
     HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return false;
 
@@ -818,6 +893,14 @@ bool BrowseSaveFile(std::wstring& out, const wchar_t* defName) {
     hr = CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER,
                           IID_IFileSaveDialog, reinterpret_cast<void**>(&pfd));
     if (SUCCEEDED(hr)) {
+        if (sessionFile) {
+            const COMDLG_FILTERSPEC filter{L"Sessione BVSS (*.bvss)", L"*.bvss"};
+            pfd->SetFileTypes(1, &filter);
+            pfd->SetDefaultExtension(L"bvss");
+            DWORD options = 0;
+            if (SUCCEEDED(pfd->GetOptions(&options)))
+                pfd->SetOptions(options & ~FOS_OVERWRITEPROMPT);
+        }
         pfd->SetFileName(defName);
         if (SUCCEEDED(pfd->Show(nullptr))) {
             IShellItem* psi = nullptr;
@@ -838,7 +921,8 @@ bool BrowseSaveFile(std::wstring& out, const wchar_t* defName) {
 }
 
 // Modal open-file dialog (modern Windows IFileOpenDialog, COM).
-bool BrowseOpenFile(std::wstring& out, const wchar_t* filterName, const wchar_t* filterSpec) {
+bool BrowseOpenFile(std::wstring& out, const wchar_t* filterName, const wchar_t* filterSpec,
+                    const std::wstring& initialFolder = {}) {
     HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return false;
 
@@ -852,6 +936,13 @@ bool BrowseOpenFile(std::wstring& out, const wchar_t* filterName, const wchar_t*
         pfd->SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST);
         COMDLG_FILTERSPEC filter{filterName, filterSpec};
         pfd->SetFileTypes(1, &filter);
+        IShellItem* folder = nullptr;
+        if (!initialFolder.empty() &&
+            SUCCEEDED(SHCreateItemFromParsingName(initialFolder.c_str(), nullptr,
+                                                  IID_PPV_ARGS(&folder)))) {
+            pfd->SetDefaultFolder(folder);
+            folder->Release();
+        }
         if (SUCCEEDED(pfd->Show(nullptr))) {
             IShellItem* psi = nullptr;
             if (SUCCEEDED(pfd->GetResult(&psi))) {
@@ -893,20 +984,27 @@ int AppUI::run() {
     // The orchestrator notifies us on progress; the flag triggers a repaint.
     orch_.setProgressCallback([this] { dirty_.store(true); });
 
+    const auto windowVisible = [this] {
+        constexpr auto notVisible = SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN | SDL_WINDOW_OCCLUDED;
+        return (SDL_GetWindowFlags(window_) & notVisible) == 0;
+    };
+    bool wasVisible = false;
     while (!quit_) {
         processEvents();
+        if (quit_) break;
 
-        // The indeterminate progress bar animates continuously while running,
-        // so keep repainting during a scan. Otherwise only repaint on demand
-        // (state changes set dirty_) so an idle window costs ~0% GPU.
-        bv::ScanOrchestrator::UiSnapshot st = orch_.snapshot();
-        if (st.running) dirty_.store(true);
-        // Hover tooltips appear after a short delay even when the mouse is
-        // perfectly still: keep polling while one is pending.
-        if (tipPending_) dirty_.store(true);
-        if (dirty_.load()) {
+        // Consume pending updates before reading the snapshot so notifications
+        // arriving during this iteration still wake the next one.
+        const bool changed = dirty_.exchange(false);
+        const auto st = orch_.snapshot();
+        if (changed) updateUi(st);
+
+        // Report handling can show a dialog and pump window events, so read
+        // visibility afterwards. Force a fresh frame on the first visible tick.
+        const bool visible = windowVisible();
+        if (visible && (changed || !wasVisible || st.running || tipPending_))
             render(st);
-        }
+        wasVisible = visible;
         SDL_Delay(10);
     }
 
@@ -943,6 +1041,8 @@ bool AppUI::init() {
     const std::string fontPath = FindFont();
     fontBody_ = OpenFont(fontPath.c_str(), 15.0f);
     fontBold_ = OpenFont(fontPath.c_str(), 17.0f);
+    defaultRecoveryFolder_ = DefaultRecoveryFolder();
+    recoveryFolder_ = LoadRecoveryFolder(defaultRecoveryFolder_);
     return true;
 }
 
@@ -964,9 +1064,7 @@ bool AppUI::hit(int mx, int my, const SDL_FRect& r) const {
 }
 
 int AppUI::TipControlIdAt(const Layout& L, int mx, int my) const {
-    // Action-button row in tooltip order: 1..7, 0 = no control. Same hit
-    // rectangles as the drawing code, so the tooltip can never point at a
-    // control that is not under the cursor.
+    // Same hit rectangles as drawing and click handling.
     if (hit(mx, my, L.startBtn)) return 1;
     if (hit(mx, my, L.saveProgChk)) return 2;
     if (hit(mx, my, L.snapBtn)) return 3;
@@ -974,6 +1072,7 @@ int AppUI::TipControlIdAt(const Layout& L, int mx, int my) const {
     if (hit(mx, my, L.caricaBtn)) return 5;
     if (hit(mx, my, L.resumeBtn)) return 6;
     if (hit(mx, my, L.syncBtn)) return 7;
+    if (hit(mx, my, L.recoveryFolderBtn)) return 8;
     return 0;
 }
 
@@ -984,6 +1083,10 @@ void AppUI::processEvents() {
             case SDL_EVENT_QUIT:
                 quit_ = true;
                 orch_.stop(); // let the worker wind down before the join
+                break;
+            case SDL_EVENT_WINDOW_EXPOSED:
+            case SDL_EVENT_WINDOW_RESTORED:
+                dirty_ = true;
                 break;
             case SDL_EVENT_WINDOW_RESIZED:
                 winW_ = ev.window.data1;
@@ -1023,6 +1126,8 @@ void AppUI::processEvents() {
                     }
                     dirty_ = true;
                 }
+                // Recover a release that happened outside the window or in a dialog.
+                if (!(ev.motion.state & SDL_BUTTON_LMASK)) fieldDrag_ = false;
                 if (fieldDrag_) { // drag extends the field selection (anchor held)
                     const bv::ScanOrchestrator::UiSnapshot dgs = orch_.snapshot();
                     const Layout dgl = ComputeLayout(winW_, winH_);
@@ -1042,6 +1147,7 @@ void AppUI::processEvents() {
                 if (ev.button.button == SDL_BUTTON_RIGHT) {
                     OnRightClick(static_cast<int>(ev.button.x), static_cast<int>(ev.button.y));
                 } else if (ev.button.button == SDL_BUTTON_LEFT) {
+                    fieldDrag_ = false; // only a new press inside a field can start a drag
                     // M4: repaint so a click-suppressed tooltip disappears.
                     dirty_ = true;
                     if (ctxOpen_) {
@@ -1053,6 +1159,7 @@ void AppUI::processEvents() {
                 }
                 break;
             case SDL_EVENT_MOUSE_BUTTON_UP:
+                if (ev.button.button == SDL_BUTTON_LEFT) fieldDrag_ = false;
                 scrollbarDragging_ = false;
                 hDragging_ = false;
                 sliderDragging_ = false;
@@ -1062,8 +1169,10 @@ void AppUI::processEvents() {
                 mouseInside_ = true;
                 dirty_ = true;
                 break;
-            case SDL_EVENT_WINDOW_MOUSE_LEAVE:
             case SDL_EVENT_WINDOW_FOCUS_LOST:
+                fieldDrag_ = false;
+                [[fallthrough]];
+            case SDL_EVENT_WINDOW_MOUSE_LEAVE:
                 // M4: cursor outside the window (or window unfocused, e.g.
                 // alt-tab): drop hover/tooltip state so nothing stays pending
                 // or drawn, and stop the busy tooltip repaint.
@@ -1264,7 +1373,7 @@ void AppUI::OnMouseDown(int mx, int my) {
     // Phase 4: checkpoint interval steppers (only while a session is armed
     // and no scan is running; 0 = that trigger off).
     {
-        const bool enabled = !st.sessionOut.empty() && !running;
+        const bool enabled = saveProgress_ && !running;
         const SDL_FRect rRowsMinus{static_cast<float>(kCkptRowsMinusX),
                                    static_cast<float>(L.yCkpt), static_cast<float>(kCkptBtnW),
                                    static_cast<float>(kCkptCtlH)};
@@ -1295,26 +1404,38 @@ void AppUI::OnMouseDown(int mx, int my) {
         }
     }
 
-    // INTERROMPI stops a scan and a sync alike (stop() raises every cancel).
-    if (hit(mx, my, L.startBtn) && (running || st.syncRunning)) {
-        orch_.stop();
+    if (hit(mx, my, L.startBtn)) {
+        if (st.pauseSaving) return;
+        if (st.canPause) {
+            using Kind = CtxMenuItem::Kind;
+            CloseContextMenu();
+            ctxItems_.push_back({"Pausa e salva…", {}, Kind::PauseSave});
+            ctxItems_.push_back({"Interrompi senza salvare", {}, Kind::StopScan});
+            ctxItems_.push_back({"Continua scansione", {}, Kind::ContinueScan});
+            ShowContextMenu(static_cast<int>(L.startBtn.x),
+                            static_cast<int>(L.startBtn.y + L.startBtn.h));
+        } else if (running || st.syncRunning || st.verifyRunning) {
+            orch_.stop();
+        } else {
+            startScanFromUi();
+        }
         dirty_.store(true);
-    }
-    if (hit(mx, my, L.startBtn) && !running) {
-        startScanFromUi();
-        dirty_.store(true);
+        return;
     }
     if (hit(mx, my, L.snapBtn) && !running) {
         std::wstring file;
         if (BrowseSaveFile(file, L"backup_index.bin")) {
-            orch_.startSnapshotScan(file); // sets the note if no source is set
+            if (orch_.startSnapshotScan(file)) resultsReadySeen_ = false;
         }
         dirty_.store(true);
     }
-    if (hit(mx, my, L.exportBtn) && !running) {
+    if (hit(mx, my, L.exportBtn) && !running && !st.verifyRunning && !st.syncRunning) {
         std::wstring file;
         if (BrowseSaveFile(file, L"risultati.csv")) {
-            orch_.exportCsv(file);
+            syncResultsCache(orch_.snapshot());
+            PollVerifyReport();
+            PollSyncReport();
+            orch_.exportCsv(file, &uiResults_);
         }
         dirty_.store(true);
     }
@@ -1323,14 +1444,19 @@ void AppUI::OnMouseDown(int mx, int my) {
         dirty_.store(true);
     }
     if (hit(mx, my, L.saveProgChk) && !running) {
-        onArmSession();
+        saveProgress_ = !saveProgress_;
+        dirty_.store(true);
+    }
+    if (hit(mx, my, L.recoveryFolderBtn) && !running) {
+        onChangeRecoveryFolder();
         dirty_.store(true);
     }
     if (hit(mx, my, L.resumeBtn) && !running) {
         onLoadResumeSession();
         dirty_.store(true);
     }
-    if (hit(mx, my, L.syncBtn) && !running && !st.verifyRunning && !st.syncRunning) {
+    if (hit(mx, my, L.syncBtn) && !running && !st.verifyRunning && !st.syncRunning &&
+        !st.checkpointAborted) {
         onSyncAll();
         dirty_.store(true);
     }
@@ -1358,11 +1484,7 @@ void AppUI::OnMouseDown(int mx, int my) {
         }
     }
 
-    // Multi-selection bar above the list: select all visible, clear, or sync
-    // the checked rows in either direction. M6: while a scan runs selection
-    // is locked (existing checks stay, nothing changes). M9: group sync stays
-    // clickable while merely unavailable (Offline/NoResults), so the click
-    // still surfaces the reason in onSyncSelection; only Busy is inert.
+    // Multi-selection bar above the list.
     {
         const bool listSelectable = !st.running && filter_ != kFilterTimings &&
                                     filter_ != kFilterIdentical &&
@@ -1377,15 +1499,11 @@ void AppUI::OnMouseDown(int mx, int my) {
             dirty_.store(true);
             return;
         }
-        if (GroupSyncBlock(st) != SyncBlock::Busy && !rowSel_.selected().empty()) {
-            if (hit(mx, my, L.syncSelABBtn)) {
-                onSyncSelection(/*toA=*/false);
-                return;
-            }
-            if (hit(mx, my, L.syncSelBABtn)) {
-                onSyncSelection(/*toA=*/true);
-                return;
-            }
+        if (GroupSyncBlock(st) != SyncBlock::Busy && !rowSel_.selected().empty() &&
+            hit(mx, my, L.selectionActionsBtn)) {
+            OpenSelectionMenu(static_cast<int>(L.selectionActionsBtn.x),
+                              static_cast<int>(L.selectionActionsBtn.y + L.selectionActionsBtn.h));
+            return;
         }
     }
 
@@ -1510,6 +1628,16 @@ void AppUI::OnMouseDown(int mx, int my) {
 void AppUI::OnRightClick(int mx, int my) {
     CloseContextMenu();
     const Layout L = ComputeLayout(winW_, winH_);
+    if (hit(mx, my, L.resumeBtn)) {
+        const auto st = orch_.snapshot();
+        if (!st.running && st.useResume) {
+            using Kind = CtxMenuItem::Kind;
+            ctxItems_.push_back({"Scegli un altro file…", {}, Kind::ChooseResume});
+            ctxItems_.push_back({"Annulla ripresa", {}, Kind::ClearResume});
+        }
+        ShowContextMenu(mx, my);
+        return;
+    }
     // Same list area as DrawResultsList, excluding the scrollbar strip.
     constexpr int scrollbarW = 12;
     const int listRight = winW_ - kMargin - scrollbarW;
@@ -1517,7 +1645,7 @@ void AppUI::OnRightClick(int mx, int my) {
         dirty_ = true;
         return;
     }
-    if (filter_ == kFilterIdentical || filteredCache_.empty()) {
+    if (filter_ == kFilterIdentical || filter_ == kFilterTimings || filteredCache_.empty()) {
         dirty_ = true;
         return;
     }
@@ -1536,93 +1664,17 @@ void AppUI::OnRightClick(int mx, int my) {
         return;
     }
 
-    // "Riscansiona": single-file re-verification. File rows of live results
-    // only: directories are excluded for now, offline results have no live A
-    // side to verify against, and nothing is offered while a scan or another
-    // single verification is already running.
     const bv::ScanOrchestrator::UiSnapshot vs = orch_.snapshot();
-    const bool idleOps = !vs.running && !vs.verifyRunning && !vs.syncRunning &&
-                         !resultsSourceRoot_.empty() && !resultsDestRoot_.empty();
-    if (!p.isDirectory && !resultsOffline_ && idleOps) {
-        CtxMenuItem item;
-        item.labelUtf8 = "Riscansiona";
-        item.isRescan = true;
-        item.relPath = p.relativePath;
-        ctxItems_.push_back(std::move(item));
+    if (CanVerify(vs) && IsVerifiableRow(p)) {
+        ctxItems_.push_back({"Riscansiona", p.relativePath, CtxMenuItem::Kind::Verify});
     }
 
-    // Sync actions on the clicked row only (live results, idle engine).
-    // Labels mirror the manual-operation matrix; unsupported links and error
-    // rows offer nothing. Copy/replace labels always follow the SOURCE side
-    // kind of that direction (a single reparseKind cannot describe both).
-    if (!resultsOffline_ && idleOps) {
-        const auto kindFor = [&](bool toA) {
-            return toA ? p.reparseKind : p.srcReparseKind;
-        };
-        const auto linkOkFor = [&](bool toA) {
-            const bv::ReparseKind k = kindFor(toA);
-            return k != bv::ReparseKind::None && k != bv::ReparseKind::Other &&
-                   k != bv::ReparseKind::Unknown;
-        };
-        const auto isLinkFor = [&](bool toA) {
-            return kindFor(toA) != bv::ReparseKind::None;
-        };
-        const auto syncItem = [&](const char* label, bv::sync::ManualOp op, bool toA) {
-            CtxMenuItem item;
-            item.labelUtf8 = label;
-            item.isSync = true;
-            item.syncOp = op;
-            item.syncToA = toA;
-            item.relPath = p.relativePath;
-            ctxItems_.push_back(std::move(item));
-        };
-        // One replace/copy item per direction, labelled by that direction's
-        // source kind; an unsupported source silences only its direction.
-        const auto replaceItems = [&](const char* fileAB, const char* fileBA,
-                                      const char* linkAB, const char* linkBA) {
-            using bv::sync::ManualOp;
-            if (!isLinkFor(false) || linkOkFor(false)) {
-                syncItem(isLinkFor(false) ? linkAB : fileAB, ManualOp::ReplaceToDst,
-                         false);
+    if (GroupSyncBlock(vs) == SyncBlock::None && uiResults_.enumerationComplete) {
+        for (size_t i = 0; i < std::size(kManualActions); ++i) {
+            if (kManualActions[i].AppliesTo(p)) {
+                ctxItems_.push_back({kManualActions[i].label, p.relativePath,
+                                     CtxMenuItem::Kind::ManualSync, false, i});
             }
-            if (!isLinkFor(true) || linkOkFor(true)) {
-                syncItem(isLinkFor(true) ? linkBA : fileBA, ManualOp::ReplaceToDst,
-                         true);
-            }
-        };
-        using bv::sync::ManualOp;
-        switch (p.status) {
-            case bv::Status::Missing:
-                if (isLinkFor(false) && !linkOkFor(false)) break;
-                if (isLinkFor(false)) {
-                    syncItem("Crea link in B", ManualOp::CopyToDst, false);
-                } else if (p.srcIsDirectory) {
-                    syncItem("Crea cartella in B", ManualOp::CreateDirDst, false);
-                } else {
-                    syncItem("Copia A -> B", ManualOp::CopyToDst, false);
-                }
-                break;
-            case bv::Status::Extra:
-                if (isLinkFor(true) && !linkOkFor(true)) break;
-                if (isLinkFor(true)) {
-                    syncItem("Crea link in A", ManualOp::CopyToDst, true);
-                    syncItem("Elimina link da B", ManualOp::DeleteAtDst, false);
-                } else if (p.dstIsDirectory) {
-                    syncItem("Elimina cartella da B", ManualOp::DeleteAtDst, false);
-                } else {
-                    syncItem("Copia B -> A", ManualOp::CopyToDst, true);
-                    syncItem("Elimina da B", ManualOp::DeleteAtDst, false);
-                }
-                break;
-            case bv::Status::SizeMismatch:
-            case bv::Status::ContentMismatch:
-            case bv::Status::ContentMismatchPartial:
-                replaceItems("Sostituisci con A -> B", "Sostituisci con B -> A",
-                             "Sostituisci link con A -> B",
-                             "Sostituisci link con B -> A");
-                break;
-            default:
-                break; // error rows and identicals: nothing to sync
         }
     }
 
@@ -1644,6 +1696,49 @@ void AppUI::OnRightClick(int mx, int my) {
     if (existsSide(resultsDestRoot_, p.relativePath, cand) && IsExplorerSafePath(cand)) {
         ctxItems_.push_back({"Apri B in Esplora risorse", cand});
     }
+    ShowContextMenu(mx, my);
+}
+
+void AppUI::OpenSelectionMenu(int mx, int my) {
+    CloseContextMenu();
+    const auto st = orch_.snapshot();
+    const auto rows = SelectedRows();
+    if (rows.empty()) return;
+
+    using Kind = CtxMenuItem::Kind;
+    if (CanVerify(st)) {
+        const auto count = std::count_if(rows.begin(), rows.end(), [](const FileResult* row) {
+            return IsVerifiableRow(*row);
+        });
+        if (count > 0) {
+            ctxItems_.push_back({"Riscansiona selezionati (" + std::to_string(count) + ")",
+                                 {}, Kind::Verify, true});
+        }
+    }
+
+    const SyncBlock block = GroupSyncBlock(st);
+    if (block == SyncBlock::None && uiResults_.enumerationComplete) {
+        ctxItems_.push_back({"Sincronizza A -> B", {}, Kind::DirectionalSync, true});
+        ctxItems_.push_back({"Sincronizza B -> A", {}, Kind::DirectionalSync, true, 0, true});
+        for (size_t i = 0; i < std::size(kManualActions); ++i) {
+            const auto& action = kManualActions[i];
+            const auto count = std::count_if(rows.begin(), rows.end(), [&](const FileResult* row) {
+                return action.AppliesTo(*row);
+            });
+            if (count > 0) {
+                ctxItems_.push_back({std::string(action.label) + " (" + std::to_string(count) + ")",
+                                     {}, Kind::ManualSync, true, i});
+            }
+        }
+    }
+    if (ctxItems_.empty()) {
+        localNote_ = SyncBlockNote(block);
+        if (localNote_.empty()) localNote_ = L"Nessuna azione disponibile per la selezione.";
+    }
+    ShowContextMenu(mx, my);
+}
+
+void AppUI::ShowContextMenu(int mx, int my) {
     if (ctxItems_.empty()) {
         dirty_ = true;
         return;
@@ -1659,7 +1754,9 @@ void AppUI::OnRightClick(int mx, int my) {
         }
     }
     ctxW_ = maxTw + 2 * kCtxPadX;
-    ctxH_ = static_cast<int>(ctxItems_.size()) * kCtxRowH + 2 * kCtxPadY;
+    const int count = static_cast<int>(ctxItems_.size());
+    ctxRowH_ = std::clamp((winH_ - 8 - 2 * kCtxPadY) / count, 18, kCtxRowH);
+    ctxH_ = count * ctxRowH_ + 2 * kCtxPadY;
     ctxX_ = std::clamp(mx, 4, std::max(4, winW_ - ctxW_ - 4));
     ctxY_ = std::clamp(my, 4, std::max(4, winH_ - ctxH_ - 4));
     ctxOpen_ = true;
@@ -1669,87 +1766,169 @@ void AppUI::OnRightClick(int mx, int my) {
 void AppUI::OnContextMenuClick(int mx, int my) {
     size_t hitIdx = ctxItems_.size();
     for (size_t i = 0; i < ctxItems_.size(); ++i) {
-        const int iy = ctxY_ + kCtxPadY + static_cast<int>(i) * kCtxRowH;
-        if (mx >= ctxX_ && mx < ctxX_ + ctxW_ && my >= iy && my < iy + kCtxRowH) {
+        const int iy = ctxY_ + kCtxPadY + static_cast<int>(i) * ctxRowH_;
+        if (mx >= ctxX_ && mx < ctxX_ + ctxW_ && my >= iy && my < iy + ctxRowH_) {
             hitIdx = i;
             break;
         }
     }
-    const bool rescan =
-        hitIdx < ctxItems_.size() && ctxItems_[hitIdx].isRescan;
-    const bool syncAct =
-        hitIdx < ctxItems_.size() && ctxItems_[hitIdx].isSync;
-    std::wstring target;
-    std::wstring rel;
-    CtxMenuItem syncItem;
-    if (hitIdx < ctxItems_.size()) {
-        target = ctxItems_[hitIdx].targetPath;
-        rel = ctxItems_[hitIdx].relPath;
-        if (syncAct) syncItem = ctxItems_[hitIdx];
-    }
+    CtxMenuItem item;
+    if (hitIdx < ctxItems_.size()) item = std::move(ctxItems_[hitIdx]);
     CloseContextMenu();
-    if (rescan) {
-        // Drain any previous outcome first so two rapid rescans cannot leave
-        // a stale result behind, then forward with settings frozen now.
-        PollSingleVerify();
-        RequestSingleVerify(rel);
-    } else if (syncAct) {
-        PollSyncReport(); // drain a previous report before starting
-        RequestSyncAction(syncItem);
-    } else if (!target.empty()) {
-        // Re-check: the file may have vanished between menu and click.
-        std::error_code ec;
-        if (std::filesystem::exists(target, ec) && !ec) OpenInExplorer(target);
+    using Kind = CtxMenuItem::Kind;
+    if (item.kind == Kind::Verify || item.kind == Kind::ManualSync ||
+        item.kind == Kind::DirectionalSync) {
+        PollVerifyReport();
+        PollSyncReport();
+    }
+    switch (item.kind) {
+        case Kind::Verify: RequestVerify(item); break;
+        case Kind::ManualSync: RequestSyncAction(item); break;
+        case Kind::DirectionalSync: onSyncSelection(item.toA); break;
+        case Kind::PauseSave: onPauseSave(); break;
+        case Kind::StopScan:
+            orch_.stopWithoutSaving();
+            break;
+        case Kind::ContinueScan: break;
+        case Kind::ChooseResume: chooseResumeSession(); break;
+        case Kind::ClearResume:
+            if (!orch_.snapshot().running) orch_.clearResume();
+            break;
+        case Kind::Explorer: {
+            std::error_code ec;
+            if (!item.path.empty() && std::filesystem::exists(item.path, ec) && !ec) {
+                OpenInExplorer(item.path);
+            }
+            break;
+        }
     }
     dirty_ = true;
 }
 
-void AppUI::RequestSingleVerify(const std::wstring& rel) {
-    if (rel.empty() || resultsOffline_) return;
-    bv::ScanOrchestrator::UiSnapshot st = orch_.snapshot();
-    if (st.running || st.verifyRunning || st.syncRunning) return;
+bool AppUI::CanVerify(const bv::ScanOrchestrator::UiSnapshot& st) const {
+    return st.resultsReady && resultsReadySeen_ && !resultsOffline_ && !st.running &&
+           !st.verifyRunning && !st.syncRunning && !resultsSourceRoot_.empty() &&
+           !resultsDestRoot_.empty();
+}
+
+void AppUI::RequestVerify(const CtxMenuItem& item) {
+    const auto st = orch_.snapshot();
+    if (!CanVerify(st)) return;
+
+    std::vector<std::wstring> paths;
+    size_t skipped = 0;
+    if (item.selection) {
+        for (const FileResult* row : SelectedRows()) {
+            if (IsVerifiableRow(*row)) paths.push_back(row->relativePath);
+            else ++skipped;
+        }
+    } else {
+        for (const FileResult& row : uiResults_.problems) {
+            if (row.relativePath == item.path && IsVerifiableRow(row)) {
+                paths.push_back(row.relativePath);
+                break;
+            }
+        }
+    }
+    if (paths.empty()) {
+        localNote_ = L"Nessun file da riscansionare.";
+        return;
+    }
+
     bv::ScanOrchestrator::SingleVerifyParams params;
-    params.relativePath = rel;
     params.sourceRoot = resultsSourceRoot_; // frozen with the displayed rows
     params.destRoot = resultsDestRoot_;
     params.percent = st.verifyPercent; // current GUI settings, not the run's
     params.pattern = st.verifyPattern;
-    orch_.requestSingleVerify(params); // false = lost a race, ignore
-    dirty_.store(true);
+    if (orch_.requestVerifySelection(params, std::move(paths))) {
+        verifySelection_ = item.selection;
+        verifySkipped_ = skipped;
+        localNote_.clear();
+    } else {
+        localNote_ = L"Impossibile avviare la riscansione.";
+    }
 }
 
-void AppUI::PollSingleVerify() {
-    bv::SingleVerifyOutcome out;
-    if (!orch_.takeSingleVerifyResult(out)) return;
-    if (out.cancelled) {
-        dirty_.store(true);
-        return;
-    }
-    // Full new result (or Identical removal): fix the row, the counters and
-    // the filtered view. Scroll clamping happens every frame in the list
-    // draw; a vanished current filter entry simply disappears from view.
-    if (bv::ApplySingleResult(uiResults_, out.result)) {
+void AppUI::PollVerifyReport() {
+    bv::ScanOrchestrator::VerifyReport report;
+    if (!orch_.takeVerifyReport(report)) return;
+    const bool updated = !report.rows.empty() &&
+        (verifySelection_ ? bv::ApplySingleResults(uiResults_, report.rows) > 0
+                          : bv::ApplySingleResult(uiResults_, report.rows.front()));
+    if (updated) {
         rebuildFilteredCache();
+        PruneRowSelection();
     }
-    PruneRowSelection();
+    if (verifySelection_ || report.cancelled || report.failed) {
+        size_t resolved = 0, errors = 0;
+        for (const FileResult& row : report.rows) {
+            switch (row.status) {
+                case Status::Identical:
+                case Status::IdenticalPartial: ++resolved; break;
+                case Status::ReadError:
+                case Status::AccessDenied:
+                case Status::ChangedDuringScan: ++errors; break;
+                default: break;
+            }
+        }
+        const size_t checked = report.rows.size();
+        localNote_ = L"Riscansione: " + std::to_wstring(checked) + L" verificate, " +
+                     std::to_wstring(resolved) + L" senza differenze rilevate, " +
+                     std::to_wstring(checked - resolved - errors) + L" ancora diverse, " +
+                     std::to_wstring(errors) + L" con errori, " +
+                     std::to_wstring(verifySkipped_) + L" saltate.";
+        if (report.cancelled || report.failed) {
+            localNote_ += report.failed ? L" Errore interno." : L" Interrotta.";
+            localNote_ += L" Non verificate: " + std::to_wstring(report.total - checked) + L".";
+        }
+        if (verifySelection_) {
+            MessageBoxW(nullptr, localNote_.c_str(), L"Riscansione selezionati",
+                        report.failed || errors > 0 ? MB_ICONWARNING : MB_ICONINFORMATION);
+        }
+    }
     dirty_.store(true);
 }
 
 void AppUI::RequestSyncAction(const CtxMenuItem& item) {
-    const FileResult* found = nullptr;
-    for (const FileResult& r : uiResults_.problems) {
-        if (r.relativePath == item.relPath) {
-            found = &r;
-            break;
-        }
+    localNote_ = SyncBlockNote(GroupSyncBlock(orch_.snapshot()));
+    if (!localNote_.empty()) return;
+    if (!uiResults_.enumerationComplete) {
+        localNote_ = L"Scansione incompleta: ripetere il confronto.";
+        return;
     }
-    if (!found) {
-        localNote_ = L"Riga non piu presente nei risultati.";
-        dirty_.store(true);
+    const ManualAction& action = kManualActions[item.manualAction];
+    if (item.selection) {
+        const auto rows = SelectedRows();
+        std::vector<const FileResult*> compatible;
+        std::vector<std::string> skipped;
+        for (const FileResult* row : rows) {
+            if (action.AppliesTo(*row)) {
+                compatible.push_back(row);
+            } else {
+                skipped.push_back(pathutil::ToUtf8(row->relativePath) +
+                                  ": azione non applicabile");
+            }
+        }
+        auto plan = sync::BuildManualSelectionPlan(compatible, action.op, resultsSourceRoot_,
+                                                   resultsDestRoot_, action.toA);
+        plan.skipped.insert(plan.skipped.end(), std::make_move_iterator(skipped.begin()),
+                            std::make_move_iterator(skipped.end()));
+        const std::wstring title = pathutil::FromUtf8(action.label);
+        ConfirmGroupSync(plan, title + L" (" + std::to_wstring(rows.size()) +
+                               L" righe selezionate).", title);
+        return;
+    }
+
+    const auto found = std::find_if(uiResults_.problems.begin(), uiResults_.problems.end(),
+                                    [&](const FileResult& row) {
+        return row.relativePath == item.path && action.AppliesTo(row);
+    });
+    if (found == uiResults_.problems.end()) {
+        localNote_ = L"Azione non più disponibile per questa riga.";
         return;
     }
     bv::sync::SyncPlan plan = bv::sync::BuildSingleActionPlan(
-        *found, item.syncOp, resultsSourceRoot_, resultsDestRoot_, item.syncToA);
+        *found, action.op, resultsSourceRoot_, resultsDestRoot_, action.toA);
     if (plan.actions.empty()) {
         localNote_ = plan.skipped.empty()
                          ? L"Azione non eseguibile su questa riga."
@@ -1757,15 +1936,14 @@ void AppUI::RequestSyncAction(const CtxMenuItem& item) {
         dirty_.store(true);
         return;
     }
-    // Recursive directory deletes always confirm (the blast radius is a
-    // whole subtree, unlike a single file).
-    if (item.syncOp == bv::sync::ManualOp::DeleteAtDst &&
+    // Single-row deletes can only remove an empty directory.
+    if (action.op == bv::sync::ManualOp::DeleteAtDst &&
         plan.actions[0].op == bv::sync::SyncOp::DirDelete) {
-        std::wstring rel = item.relPath;
+        std::wstring rel = item.path;
         if (rel.size() > 60) rel = L"..." + rel.substr(rel.size() - 57);
         const std::wstring q =
-            L"Eliminare ricorsivamente la cartella in B:\n" + rel +
-            L"\n\nIl contenuto viene eliminato senza backup. Procedere?";
+            L"Eliminare la cartella in B:\n" + rel +
+            L"\n\nLa cartella verrà eliminata solo se vuota. Procedere?";
         if (MessageBoxW(nullptr, q.c_str(), L"Elimina cartella",
                         MB_OKCANCEL | MB_ICONWARNING) != IDOK) {
             dirty_.store(true);
@@ -1773,6 +1951,7 @@ void AppUI::RequestSyncAction(const CtxMenuItem& item) {
         }
     }
     syncWasGlobal_ = false;
+    syncPlanSkipped_ = plan.skipped.size();
     localNote_.clear();
     if (!orch_.requestSync(plan)) {
         localNote_ = L"Attendi il termine dell'operazione in corso.";
@@ -1781,6 +1960,7 @@ void AppUI::RequestSyncAction(const CtxMenuItem& item) {
 }
 
 void AppUI::onSyncAll() {
+    PollSyncReport();
     if (resultsOffline_) {
         localNote_ = L"Sincronizzazione non disponibile: i risultati vengono da uno "
                      L"snapshot (lato A non live).";
@@ -1793,7 +1973,7 @@ void AppUI::onSyncAll() {
         dirty_.store(true);
         return;
     }
-    if (!st.resultsReady || !st.sourceOk || !st.destinationOk ||
+    if (!st.resultsReady || !resultsReadySeen_ || !st.sourceOk || !st.destinationOk ||
         resultsSourceRoot_.empty() || resultsDestRoot_.empty()) {
         localNote_ = L"Serve un confronto completato tra cartelle live.";
         dirty_.store(true);
@@ -1820,6 +2000,7 @@ void AppUI::onSyncAll() {
         return;
     }
     syncWasGlobal_ = true;
+    syncPlanSkipped_ = plan.skipped.size();
     localNote_.clear();
     if (!orch_.requestSync(plan)) {
         localNote_ = L"Attendi il termine dell'operazione in corso.";
@@ -1847,6 +2028,16 @@ void AppUI::onSyncSelection(bool toA) {
     }
     const bv::sync::SyncPlan plan = bv::sync::BuildSelectionPlan(
         uiResults_, rels, resultsSourceRoot_, resultsDestRoot_, toA);
+    const std::wstring heading =
+        L"Sincronizza selezionati (" + std::to_wstring(rels.size()) + L" righe): rendi " +
+        (toA ? L"A uguale a B." : L"B uguale ad A.");
+    const std::wstring title =
+        toA ? L"Sincronizza selezionati (B -> A)" : L"Sincronizza selezionati (A -> B)";
+    ConfirmGroupSync(plan, heading, title);
+}
+
+void AppUI::ConfirmGroupSync(const sync::SyncPlan& plan, const std::wstring& heading,
+                             const std::wstring& title) {
     if (plan.actions.empty()) {
         localNote_ = plan.skipped.empty()
                          ? L"Nessuna azione eseguibile sulle righe selezionate."
@@ -1854,11 +2045,6 @@ void AppUI::onSyncSelection(bool toA) {
         dirty_.store(true);
         return;
     }
-    const std::wstring heading =
-        L"Sincronizza selezionati (" + std::to_wstring(rels.size()) + L" righe): rendi " +
-        (toA ? L"A uguale a B." : L"B uguale ad A.");
-    const std::wstring title =
-        toA ? L"Sincronizza selezionati (B -> A)" : L"Sincronizza selezionati (A -> B)";
     if (MessageBoxW(nullptr, sync::SyncConfirmText(plan, heading).c_str(), title.c_str(),
                     MB_OKCANCEL | MB_ICONWARNING) != IDOK) {
         dirty_.store(true);
@@ -1866,6 +2052,7 @@ void AppUI::onSyncSelection(bool toA) {
     }
     // Group runs always show the final report, like "Sincronizza tutto".
     syncWasGlobal_ = true;
+    syncPlanSkipped_ = plan.skipped.size();
     localNote_.clear();
     if (!orch_.requestSync(plan)) {
         localNote_ = L"Attendi il termine dell'operazione in corso.";
@@ -1878,7 +2065,7 @@ SyncBlock AppUI::GroupSyncBlock(const bv::ScanOrchestrator::UiSnapshot& st) cons
     // the click inert instead of surfacing an Offline/NoResults note.
     return ClassifyGroupSync(
         resultsOffline_, st.running, st.verifyRunning, st.syncRunning,
-        st.resultsReady, st.sourceOk, st.destinationOk,
+        st.resultsReady && resultsReadySeen_, st.sourceOk, st.destinationOk,
         !resultsSourceRoot_.empty() && !resultsDestRoot_.empty());
 }
 
@@ -1891,9 +2078,15 @@ void AppUI::PollSyncReport() {
     // M2: collect the converged rows first, then apply them all with ONE
     // batch call instead of rescanning uiResults_.problems per item.
     std::vector<FileResult> freshRows;
-    freshRows.reserve(rep.items.size());
+    freshRows.reserve(rep.doneCount);
+    std::unordered_set<std::wstring> unfinished;
+    for (const auto& item : rep.items) {
+        if (!item.ok || item.cancelled) unfinished.insert(item.relativePath);
+    }
     for (const bv::sync::SyncActionResult& it : rep.items) {
         if (it.ok && !it.cancelled) {
+            // A replace can require a delete followed by a write at the same path.
+            if (!unfinished.insert(it.relativePath).second) continue;
             // The action converged this path to Identical: retire the row
             // through the shared batch updater (no row = e.g. an ancestor dir
             // with no row of its own: nothing to do).
@@ -1924,7 +2117,7 @@ void AppUI::PollSyncReport() {
     PruneRowSelection();
     localNote_ = L"Sincronizzazione: " + std::to_wstring(rep.doneCount) + L" completate, " +
                  std::to_wstring(failed) + L" fallite, " +
-                 std::to_wstring(rep.skippedCount) + L" saltate.";
+                 std::to_wstring(rep.skippedCount + syncPlanSkipped_) + L" saltate.";
     if (rep.diskFullAbort) localNote_ += L" Disco pieno.";
     if (rep.cancelled && !rep.diskFullAbort) localNote_ += L" Interrotta.";
     if (syncWasGlobal_ || failed > 0) {
@@ -1951,12 +2144,12 @@ void AppUI::DrawContextMenu() {
     FillRect(renderer_, ctxX_, ctxY_, ctxW_, ctxH_, kField);
     DrawRect(renderer_, ctxX_, ctxY_, ctxW_, ctxH_, kBorder);
     for (size_t i = 0; i < ctxItems_.size(); ++i) {
-        const int iy = ctxY_ + kCtxPadY + static_cast<int>(i) * kCtxRowH;
+        const int iy = ctxY_ + kCtxPadY + static_cast<int>(i) * ctxRowH_;
         const bool hover = fmx >= ctxX_ && fmx < ctxX_ + ctxW_ &&
-                           fmy >= iy && fmy < iy + kCtxRowH;
-        if (hover) FillRect(renderer_, ctxX_ + 1, iy, ctxW_ - 2, kCtxRowH, kAccent);
+                           fmy >= iy && fmy < iy + ctxRowH_;
+        if (hover) FillRect(renderer_, ctxX_ + 1, iy, ctxW_ - 2, ctxRowH_, kAccent);
         DrawTextVCenter(renderer_, fontBody_, ctxItems_[i].labelUtf8,
-                        ctxX_ + kCtxPadX, iy, kCtxRowH, kTextHi);
+                        ctxX_ + kCtxPadX, iy, ctxRowH_, kTextHi);
     }
 }
 
@@ -2146,12 +2339,19 @@ void AppUI::OnTextInput(const char* text) {
     dirty_.store(true);
 }
 
-void AppUI::startScanFromUi() {
-    // startLiveScan ignores invalid inputs (no source/destination), mirroring
-    // the previous behaviour of silently doing nothing on an empty AVVIA click.
-    localNote_.clear();
-    ClearRowSelection(); // old rows may disappear when the new results arrive
-    orch_.startLiveScan();
+void AppUI::startScanFromUi(bool resumeLoaded) {
+    if (defaultRecoveryFolder_.empty()) {
+        localNote_ = L"Cartella di lavoro per il salvataggio dei progressi non disponibile.";
+        dirty_.store(true);
+        return;
+    }
+    const auto working = std::filesystem::path(defaultRecoveryFolder_) / L"Working";
+    if (orch_.startLiveScan({recoveryFolder_, working.wstring(), saveProgress_, resumeLoaded})) {
+        resultsReadySeen_ = false;
+        localNote_.clear();
+        ClearRowSelection();
+        CloseContextMenu();
+    }
 }
 
 // Toggle the offline comparison mode: load a snapshot (the source field is
@@ -2182,45 +2382,47 @@ void AppUI::onLoadSnapshot() {
     dirty_.store(true);
 }
 
-void AppUI::onArmSession() {
-    if (orch_.snapshot().running) return;
-
-    if (!orch_.snapshot().sessionOut.empty()) {
-        // Second click: disarm session capture.
-        orch_.clearSessionOut();
-        dirty_.store(true);
-        return;
-    }
-
+void AppUI::onPauseSave() {
+    const auto st = orch_.snapshot();
+    if (!st.canPause) return;
     std::wstring file;
-    const std::wstring defBase =
-        bv::pathutil::MakeSessionBaseNameNow(orch_.snapshot().source);
-    if (!BrowseSaveFile(file, defBase.c_str())) {
-        return; // user cancelled the dialog
-    }
+    const auto name = pathutil::MakeSessionBaseNameNow(st.source) + L".bvss";
+    if (!BrowseSaveFile(file, name.c_str(), true)) return;
+    if (orch_.requestPause(std::move(file))) localNote_.clear();
+}
 
-    orch_.setSessionOut(file);
-    dirty_.store(true);
+void AppUI::onChangeRecoveryFolder() {
+    std::wstring folder;
+    if (!BrowseFolder(folder)) return;
+    const auto bytes = static_cast<DWORD>((folder.size() + 1) * sizeof(wchar_t));
+    const LSTATUS saved = RegSetKeyValueW(HKEY_CURRENT_USER, kRecoverySettings,
+                                           kRecoveryFolderValue, REG_SZ, folder.c_str(), bytes);
+    recoveryFolder_ = std::move(folder);
+    localNote_ = L"Cartella dei checkpoint: " + recoveryFolder_;
+    if (saved != ERROR_SUCCESS) localNote_ += L" (valida solo fino alla chiusura del programma).";
 }
 
 void AppUI::onLoadResumeSession() {
     if (orch_.snapshot().running) return;
 
     if (orch_.snapshot().useResume) {
-        // Second click: back to a plain live comparison.
-        orch_.clearResume();
-        dirty_.store(true);
+        startScanFromUi(true);
         return;
     }
+    chooseResumeSession();
+}
 
-    if (orch_.snapshot().sourceFocus || orch_.snapshot().destFocus) {
+void AppUI::chooseResumeSession() {
+    const auto st = orch_.snapshot();
+    if (st.running) return;
+    if (st.sourceFocus || st.destFocus) {
         orch_.setSourceFocus(false);
         orch_.setDestFocus(false);
         SDL_StopTextInput(window_);
     }
 
     std::wstring file;
-    if (!BrowseOpenFile(file, L"Sessione BVSS (*.bvss)", L"*.bvss")) {
+    if (!BrowseOpenFile(file, L"Sessione BVSS (*.bvss)", L"*.bvss", recoveryFolder_)) {
         return; // user cancelled the dialog
     }
 
@@ -2294,6 +2496,19 @@ std::vector<std::wstring> AppUI::SelectedRelPaths() const {
     return rowSel_.SelectedRelPaths(uiResults_.problems);
 }
 
+std::vector<const FileResult*> AppUI::SelectedRows() const {
+    auto remaining = rowSel_.selected();
+    std::vector<const FileResult*> rows;
+    rows.reserve(remaining.size());
+    for (const FileResult& row : uiResults_.problems) {
+        if (remaining.empty()) break;
+        if (remaining.erase(pathutil::FoldForCompare(row.relativePath)) != 0) {
+            rows.push_back(&row);
+        }
+    }
+    return rows;
+}
+
 void AppUI::syncResultsCache(const bv::ScanOrchestrator::UiSnapshot& st) {
     if (st.resultsReady && !resultsReadySeen_) {
         // M1a: invalidate the filtered cache BEFORE swapping in the new
@@ -2307,8 +2522,8 @@ void AppUI::syncResultsCache(const bv::ScanOrchestrator::UiSnapshot& st) {
         allVisibleSelected_ = false;
         anyVisibleSelected_ = false;
         uiResults_ = orch_.results();
-        resultsSourceRoot_ = st.source;
-        resultsDestRoot_ = st.dest;
+        resultsSourceRoot_ = st.resultsSource;
+        resultsDestRoot_ = st.resultsDest;
         resultsOffline_ = st.lastUsedSnapshot;
         // Same hook: the timings belong to this run, so a new run always
         // replaces them (never stale, empty when the run timed nothing).
@@ -2385,15 +2600,9 @@ std::vector<const bv::FileResult*> AppUI::FilteredRows() const {
     return rows;
 }
 
-void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
-    SDL_SetRenderDrawColor(renderer_, kBg.r, kBg.g, kBg.b, kBg.a);
-    SDL_RenderClear(renderer_);
-
+void AppUI::updateUi(const bv::ScanOrchestrator::UiSnapshot& st) {
     syncResultsCache(st);
-    // Fold in a finished single-file re-verification, if any. Same frame,
-    // same main thread: no race with the list draw below.
-    PollSingleVerify();
-    // Fold in a finished sync report: retire converged rows, show the summary.
+    PollVerifyReport();
     PollSyncReport();
 
     // Standby-after-run: fire once per successfully completed scan. Cancelled
@@ -2402,33 +2611,35 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
     if (!st.resultsReady) {
         standbyDone_ = false;
     } else if (standbyAfterRun_ && !standbyDone_ && st.sourceOk && st.destinationOk &&
+               uiResults_.enumerationComplete &&
                !st.cancelled) {
         standbyDone_ = true;
         SuspendOnce();
     }
 
-    const Layout L = ComputeLayout(winW_, winH_);
-
-    const bool running = st.running;
-    const ScanProgress& progress = st.progress;
-    const unsigned int threadCountUsed = st.threadCountUsed;
-    const std::wstring& statusNote = st.statusNote;
-
-    // Live clock / byte rate for the running operation, drawn on the dedicated
-    // footer row (metricsY) so it never collides with the status line.
-    std::wstring footerMetrics;
-
-    // Arm the live clock on the first frame that observes the run, and reset it
-    // as soon as the run ends so a later run starts from zero again.
-    if (running) {
+    // Keep the live clock up to date even if frames are skipped.
+    if (st.running) {
         if (!runStarted_) {
             runStarted_ = true;
             runStartTicks_ = SDL_GetTicks();
             lastLiveBytes_ = 0;
         }
+        if (st.progress.bytes > 0) lastLiveBytes_ = st.progress.bytes;
     } else {
         runStarted_ = false;
     }
+}
+
+void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
+    SDL_SetRenderDrawColor(renderer_, kBg.r, kBg.g, kBg.b, kBg.a);
+    SDL_RenderClear(renderer_);
+
+    const Layout L = ComputeLayout(winW_, winH_);
+    const bool running = st.running;
+    const ScanProgress& progress = st.progress;
+    const unsigned int threadCountUsed = st.threadCountUsed;
+    const std::wstring& statusNote = st.statusNote;
+    std::wstring footerMetrics;
 
     // Title
     DrawText(renderer_, fontBold_, "Backup Verifier — Verifica backup (sola lettura)",
@@ -2568,11 +2779,26 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
                         kVerifyPlusX + kVerifyBtnW + 8, L.y3b, 26, kTextLo);
     }
 
-    // Phase 4: checkpoint interval steppers (session armed only; 0 = off).
+    // Automatic checkpoint settings. The scan freezes them at start.
     {
-        const bool enabled = !st.sessionOut.empty() && !running;
+        const bool enabled = saveProgress_ && !running;
         const RGBA labCol = enabled ? kTextHi : kTextLo;
-        DrawTextVCenter(renderer_, fontBody_, "Checkpoint: righe", kMargin, L.yCkpt, 26, labCol);
+        const int bx = static_cast<int>(L.saveProgChk.x) + 4;
+        const int by = L.yCkpt + 3;
+        constexpr int box = 16;
+        const int mix = static_cast<int>(mx), miy = static_cast<int>(my);
+        const bool overCheck = !running && hit(mix, miy, L.saveProgChk);
+        FillRect(renderer_, bx, by, box, box, running ? kCheckDisFill : kField);
+        DrawRect(renderer_, bx, by, box, box,
+                 overCheck ? kAccentHover : (running ? kCheckDisBorder : kBorder));
+        if (saveProgress_) {
+            const auto ink = running ? kTextLo : kTextHi;
+            SDL_SetRenderDrawColor(renderer_, ink.r, ink.g, ink.b, ink.a);
+            SDL_RenderLine(renderer_, bx + 3, by + 3, bx + box - 3, by + box - 3);
+            SDL_RenderLine(renderer_, bx + 3, by + box - 3, bx + box - 3, by + 3);
+        }
+        DrawTextVCenter(renderer_, fontBody_, "Salva progressi", bx + box + 8,
+                        L.yCkpt, kCkptCtlH, running ? kTextLo : kTextHi);
         const auto stepper = [&](int x, const char* glyph, const SDL_FRect& r) {
             const bool hov = enabled && hit(static_cast<int>(mx), static_cast<int>(my), r);
             if (enabled)
@@ -2604,12 +2830,17 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
             DrawTextCenterIn(renderer_, fontBody_, text, x, L.yCkpt, w, kCkptCtlH, labCol);
         };
         valueBox(kCkptRowsValX, kCkptRowsValW,
-                 st.checkpointRows == 0 ? "off" : std::to_string(st.checkpointRows));
-        DrawTextVCenter(renderer_, fontBody_, "sec", kCkptSecsLblX, L.yCkpt, 26, labCol);
+                 st.checkpointRows == 0 ? "off" : std::to_string(st.checkpointRows) + " voci");
         valueBox(kCkptSecsValX, kCkptSecsValW,
-                 st.checkpointSecs == 0 ? "off" : std::to_string(st.checkpointSecs) + "s");
-        DrawTextVCenter(renderer_, fontBody_, "(off = solo salvataggio finale)", kCkptHintX,
-                        L.yCkpt, 26, kTextLo);
+                 st.checkpointSecs == 0 ? "off" : std::to_string(st.checkpointSecs) + " s");
+        const auto& folder = L.recoveryFolderBtn;
+        const int fx = static_cast<int>(folder.x), fw = static_cast<int>(folder.w);
+        if (!running)
+            DrawToggle(renderer_, fontBody_, "Cambia cartella…", fx, L.yCkpt, fw, kCkptCtlH,
+                       false, hit(mix, miy, folder));
+        else
+            DrawToggleDisabled(renderer_, fontBody_, "Cambia cartella…", fx, L.yCkpt, fw,
+                               kCkptCtlH);
     }
 
     // Hash worker count, display only: live while hashing, last run otherwise.
@@ -2629,25 +2860,29 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
         }
         if (!thrInfo.empty()) {
             DrawText(renderer_, fontBody_, ToUtf8(thrInfo),
-                     static_cast<int>(L.resumeBtn.x + L.resumeBtn.w + 8), L.y5 + 4, kTextLo);
+                     static_cast<int>(L.syncBtn.x + L.syncBtn.w + 8), L.y5 + 4, kTextLo);
         }
     }
 
-    // ---- Button AVVIA / INTERROMPI (single toggle; INTERROMPI also stops a sync) ----
-    const bool stoppable = running || st.syncRunning;
+    // ---- Button AVVIA / PAUSA / INTERROMPI ----
+    const bool stoppable = running || st.syncRunning || st.verifyRunning;
     const bool overStart = hit(static_cast<int>(mx), static_cast<int>(my), L.startBtn);
-    const RGBA startFill = stoppable ? (overStart ? kBadHover : kBad)
-                                     : (overStart ? kAccentHover : kAccent);
+    const RGBA startFill = st.pauseSaving ? kPanel
+        : stoppable && !st.canPause ? (overStart ? kBadHover : kBad)
+                                   : (overStart ? kAccentHover : kAccent);
     FillRect(renderer_, static_cast<int>(L.startBtn.x), static_cast<int>(L.startBtn.y),
              static_cast<int>(L.startBtn.w), static_cast<int>(L.startBtn.h), startFill);
     DrawRect(renderer_, static_cast<int>(L.startBtn.x), static_cast<int>(L.startBtn.y),
              static_cast<int>(L.startBtn.w), static_cast<int>(L.startBtn.h), kBorder);
-    DrawTextCenterIn(renderer_, fontBold_, stoppable ? "INTERROMPI" : "AVVIA",
+    const char* startLabel = st.pauseSaving ? "SALVATAGGIO"
+        : st.canPause ? "PAUSA" : stoppable ? "INTERROMPI" : "AVVIA";
+    DrawTextCenterIn(renderer_, fontBold_, startLabel,
                      static_cast<int>(L.startBtn.x), static_cast<int>(L.startBtn.y),
                      static_cast<int>(L.startBtn.w), static_cast<int>(L.startBtn.h), kTextHi);
     const bool overSnap = !running && hit(static_cast<int>(mx), static_cast<int>(my), L.snapBtn);
     const bool overExport =
-        !running && hit(static_cast<int>(mx), static_cast<int>(my), L.exportBtn);
+        !running && !st.verifyRunning && !st.syncRunning &&
+        hit(static_cast<int>(mx), static_cast<int>(my), L.exportBtn);
     FillRect(renderer_, static_cast<int>(L.snapBtn.x), static_cast<int>(L.snapBtn.y),
              static_cast<int>(L.snapBtn.w), static_cast<int>(L.snapBtn.h),
              overSnap ? kAccentHover : kPanel);
@@ -2681,50 +2916,7 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
                          kTextHi);
     }
 
-    // ---- Checkbox "Salva progressi" (arm session capture) ----
-    // Toggle semantics mirror the old SESSIONE button: checked while armed,
-    // inert during a scan. M5: while running the whole control reads as
-    // disabled (faded well/edge, no hover accent, dimmed label and X) and the
-    // label never changes: it is always "Salva progressi" (the armed session
-    // file name lives in the tooltip instead of replacing the label).
-    const bool armedSession = !st.sessionOut.empty();
-    const bool overSaveChk = !running && hit(static_cast<int>(mx), static_cast<int>(my),
-                                             L.saveProgChk);
-    {
-        const int bx = static_cast<int>(L.saveProgChk.x) + 6;
-        const int by = static_cast<int>(L.saveProgChk.y) + 1; // box high, label below
-        constexpr int kBox = 16;
-        if (running) {
-            FillRect(renderer_, bx, by, kBox, kBox, kCheckDisFill);
-            DrawRect(renderer_, bx, by, kBox, kBox, kCheckDisBorder);
-            if (armedSession) {
-                // Armed but locked by the running scan: dimmed X, same mark.
-                SDL_SetRenderDrawColor(renderer_, kTextLo.r, kTextLo.g, kTextLo.b, kTextLo.a);
-                SDL_RenderLine(renderer_, static_cast<float>(bx + 3), static_cast<float>(by + 3),
-                               static_cast<float>(bx + kBox - 3),
-                               static_cast<float>(by + kBox - 3));
-                SDL_RenderLine(renderer_, static_cast<float>(bx + 3),
-                               static_cast<float>(by + kBox - 3),
-                               static_cast<float>(bx + kBox - 3), static_cast<float>(by + 3));
-            }
-        } else {
-            FillRect(renderer_, bx, by, kBox, kBox, armedSession ? kAccent : kField);
-            DrawRect(renderer_, bx, by, kBox, kBox, overSaveChk ? kAccentHover : kBorder);
-            if (armedSession) {
-                SDL_SetRenderDrawColor(renderer_, kTextHi.r, kTextHi.g, kTextHi.b, kTextHi.a);
-                SDL_RenderLine(renderer_, static_cast<float>(bx + 3), static_cast<float>(by + 3),
-                               static_cast<float>(bx + kBox - 3),
-                               static_cast<float>(by + kBox - 3));
-                SDL_RenderLine(renderer_, static_cast<float>(bx + 3),
-                               static_cast<float>(by + kBox - 3),
-                               static_cast<float>(bx + kBox - 3), static_cast<float>(by + 3));
-            }
-        }
-        // Second line under the box: 107px at 15px, fits the 132px control.
-        DrawText(renderer_, fontBody_, "Salva progressi", bx, by + kBox + 1,
-                 running ? kTextLo : kTextHi);
-    }
-    // ---- Button RIPRENDI (arm resume) ----
+    // ---- Button RIPRENDI ----
     const bool overResume = !running && hit(static_cast<int>(mx), static_cast<int>(my),
                                             L.resumeBtn);
     FillRect(renderer_, static_cast<int>(L.resumeBtn.x), static_cast<int>(L.resumeBtn.y),
@@ -2732,18 +2924,13 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
              overResume ? kAccentHover : (st.useResume ? kAccent : kPanel));
     DrawRect(renderer_, static_cast<int>(L.resumeBtn.x), static_cast<int>(L.resumeBtn.y),
              static_cast<int>(L.resumeBtn.w), static_cast<int>(L.resumeBtn.h), kBorder);
-    {
-        std::wstring resLab = st.useResume ? BaseName(st.resumeFile) : L"RIPRENDI";
-        if (resLab.size() > 12) resLab = L"..." + resLab.substr(resLab.size() - 9);
-        DrawTextCenterIn(renderer_, fontBold_, ToUtf8(resLab),
-                         static_cast<int>(L.resumeBtn.x), static_cast<int>(L.resumeBtn.y),
-                         static_cast<int>(L.resumeBtn.w), static_cast<int>(L.resumeBtn.h),
-                         kTextHi);
-    }
+    DrawTextCenterIn(renderer_, fontBold_, "RIPRENDI",
+                     static_cast<int>(L.resumeBtn.x), static_cast<int>(L.resumeBtn.y),
+                     static_cast<int>(L.resumeBtn.w), static_cast<int>(L.resumeBtn.h), kTextHi);
 
     // ---- Button SINCRONIZZA (global A -> B sync; idle with results only) ----
-    const bool syncIdle =
-        !running && !st.verifyRunning && !st.syncRunning && st.resultsReady;
+    const bool syncIdle = !running && !st.verifyRunning && !st.syncRunning &&
+                          st.resultsReady && !st.checkpointAborted;
     const bool overSync =
         syncIdle && hit(static_cast<int>(mx), static_cast<int>(my), L.syncBtn);
     FillRect(renderer_, static_cast<int>(L.syncBtn.x), static_cast<int>(L.syncBtn.y),
@@ -2759,7 +2946,9 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
     std::wstring status = L"Pronto. Specificare sorgente e destinazione.";
     // Scan, verify and sync never run together (every entry point refuses
     // the others), so the three states are exclusive here.
-    if (st.syncRunning) {
+    if (st.pauseSaving) {
+        status = L"Salvataggio dei progressi in corso…";
+    } else if (st.syncRunning) {
         std::wstring shortC = st.syncCurrent;
         if (shortC.size() > 60) shortC = L"..." + shortC.substr(shortC.size() - 57);
         status = L"Sincronizzazione " + std::to_wstring(st.syncDone) + L"/" +
@@ -2767,7 +2956,8 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
     } else if (st.verifyRunning) {
         std::wstring shortP = st.verifyPath;
         if (shortP.size() > 60) shortP = L"..." + shortP.substr(shortP.size() - 57);
-        status = L"Riscansione di " + shortP + L" in corso...";
+        status = L"Riscansione " + std::to_wstring(st.verifyDone) + L"/" +
+                 std::to_wstring(st.verifyTotal) + L"  [" + shortP + L"]";
     } else if (running) {
         switch (progress.phase) {
             case ScanPhase::EnumerateSource:
@@ -2791,7 +2981,6 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
             status += L"  [" + shortP + L"]";
         }
         if (runStarted_) {
-            if (progress.bytes > 0) lastLiveBytes_ = progress.bytes;
             const double elapsed = (SDL_GetTicks() - runStartTicks_) / 1000.0;
             footerMetrics = L"Tempo: " + FormatHms(elapsed);
             const uint64_t items = progress.files + progress.dirs;
@@ -2802,9 +2991,14 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
                 footerMetrics += L"   " + FormatRateW(lastLiveBytes_, elapsed);
             }
         }
+    } else if (st.paused) {
+        status = L"Scansione in pausa. Premi RIPRENDI per continuare.";
+    } else if (st.checkpointAborted) {
+        status = L"Scansione interrotta per errore di checkpoint.";
     } else if (st.resultsReady && st.cancelled) {
         status = L"Scansione interrotta dall'utente.";
-    } else if (st.resultsReady && (!st.sourceOk || !st.destinationOk)) {
+    } else if (st.resultsReady && (!st.sourceOk || !st.destinationOk ||
+                                   !uiResults_.enumerationComplete)) {
         // A side failed or was only partially scanned: the run is NOT complete,
         // so it must never be presented as a successful comparison.
         status = L"Scansione incompleta: una o entrambe le radici non sono state "
@@ -2824,7 +3018,8 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
     }
     // Run-level partial banner (like the offline note above): percent and
     // pattern EFFECTIVELY used, shown only when the read was really partial.
-    if (st.resultsReady && st.verify.percentEffective < 100) {
+    if (st.resultsReady && !st.paused && !st.checkpointAborted &&
+        st.verify.percentEffective < 100) {
         status += L"   —  Verifica parziale " +
                   std::to_wstring(st.verify.percentEffective) + L"% (" +
                   VerifyPatternName(st.verify.pattern) + L")" +
@@ -2833,20 +3028,22 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
     }
     // Armed session/resume indicators while idle (post-run outcomes already
     // arrive through statusNote from the orchestrator).
-    if (!running && !st.verifyRunning && !st.resultsReady) {
-        if (st.useResume) status += L"   —  Ripresa da " + BaseName(st.resumeFile) + L".";
-        if (!st.sessionOut.empty())
-            status += L"   —  Sessione verso " + BaseName(st.sessionOut) + L".";
-    }
-    if (!statusNote.empty()) {
-        status += (status == L"Pronto. Specificare sorgente e destinazione." ? L"" : L"   —  ") +
-                  statusNote;
+    if (!running && !st.verifyRunning && !st.paused && st.useResume)
+        status += L"   —  Ripresa da " + BaseName(st.resumeFile) + L".";
+    if (!statusNote.empty() && (!running || statusNote != st.checkpointWarning)) {
+        if (st.checkpointAborted) status = statusNote;
+        else if (st.paused) status = statusNote + L" — Premi RIPRENDI per continuare.";
+        else status += (status == L"Pronto. Specificare sorgente e destinazione." ? L"" : L"   —  ") +
+                       statusNote;
     }
     if (!localNote_.empty()) {
         status += (status == L"Pronto. Specificare sorgente e destinazione." ? L"" : L"   —  ") +
                   localNote_;
     }
-    DrawText(renderer_, fontBody_, ToUtf8(status), kMargin, L.y6, kTextHi);
+    const bool checkpointError = !st.checkpointWarning.empty();
+    if (checkpointError && running) status = st.checkpointWarning + L" — " + status;
+    DrawText(renderer_, fontBody_, ToUtf8(status), kMargin, L.y6,
+             checkpointError ? kWarn : kTextHi);
 
     // ---- Standby-after-run checkbox (footer row above counters, right end) ----
     {
@@ -2877,10 +3074,10 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
     const int barW = winW_ - 2 * kMargin;
     FillRect(renderer_, kMargin, L.y7, barW, 14, kPanel);
     DrawRect(renderer_, kMargin, L.y7, barW, 14, kBorder);
-    if (st.syncRunning && st.syncTotal > 0) {
-        // Determinate: the plan size is known up front.
-        const int fillW =
-            static_cast<int>(barW * st.syncDone / std::max<size_t>(st.syncTotal, 1));
+    if (st.syncRunning || st.verifyRunning) {
+        const size_t done = st.syncRunning ? st.syncDone : st.verifyDone;
+        const size_t total = st.syncRunning ? st.syncTotal : st.verifyTotal;
+        const int fillW = static_cast<int>(barW * done / std::max<size_t>(total, 1));
         FillRect(renderer_, kMargin, L.y7 + 1, std::max(0, fillW - 2), 12, kAccent);
     } else if (running) {
         const Uint64 ticks = SDL_GetTicks();
@@ -2888,7 +3085,7 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
         const int seg = static_cast<int>(barW * 0.25f);
         const int x = kMargin + static_cast<int>(frac * (barW - seg));
         FillRect(renderer_, x, L.y7 + 1, seg, 12, kAccent);
-    } else if (st.resultsReady) {
+    } else if (st.resultsReady && !st.cancelled && !st.paused) {
         FillRect(renderer_, kMargin, L.y7 + 1, barW, 12, kOk);
     }
 
@@ -2907,17 +3104,14 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
 
     // ---- Selection / group-action bar ----
     {
-        // M6: selection is locked while a scan runs; group sync uses the
-        // shared blocker predicate (None = usable).
+        // Selection is locked while a scan runs.
         const bool selEnabled = !st.running;
-        const SyncBlock groupBlock = GroupSyncBlock(st);
         const bool listSelectable = filter_ != kFilterTimings &&
                                     filter_ != kFilterIdentical &&
                                     !filteredCache_.empty();
         const bool allSel = listSelectable && AllVisibleRowsSelected();
         const bool someSel = listSelectable && AnyVisibleRowSelected();
         const bool anySel = !rowSel_.selected().empty();
-        const bool groupReady = groupBlock == SyncBlock::None;
         const int mix = static_cast<int>(mx), miy = static_cast<int>(my);
 
         // "Select all visible" checkbox (tri-state: all / some / none).
@@ -2969,37 +3163,20 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
         }
 
         const int countX = static_cast<int>(L.selNoneBtn.x + L.selNoneBtn.w) + 14;
-        if (countX + 120 < static_cast<int>(L.syncSelABBtn.x)) {
+        if (countX + 120 < static_cast<int>(L.selectionActionsBtn.x)) {
             DrawTextVCenter(renderer_, fontBody_,
                             std::to_string(rowSel_.selected().size()) + " selezionati",
                             countX, L.yBar, 24, kTextLo);
         }
 
-        const bool canGroup = groupReady && anySel;
-        const char* abLabel = "Sincronizza A -> B";
-        const char* baLabel = "Sincronizza B -> A";
-        if (canGroup) {
-            DrawToggle(renderer_, fontBody_, abLabel, static_cast<int>(L.syncSelABBtn.x),
-                       static_cast<int>(L.syncSelABBtn.y),
-                       static_cast<int>(L.syncSelABBtn.w),
-                       static_cast<int>(L.syncSelABBtn.h), true,
-                       hit(mix, miy, L.syncSelABBtn));
-            DrawToggle(renderer_, fontBody_, baLabel, static_cast<int>(L.syncSelBABtn.x),
-                       static_cast<int>(L.syncSelBABtn.y),
-                       static_cast<int>(L.syncSelBABtn.w),
-                       static_cast<int>(L.syncSelBABtn.h), true,
-                       hit(mix, miy, L.syncSelBABtn));
+        const SDL_FRect& actions = L.selectionActionsBtn;
+        const char* label = "Azioni sui selezionati";
+        const int x = static_cast<int>(actions.x), y = static_cast<int>(actions.y);
+        const int w = static_cast<int>(actions.w), h = static_cast<int>(actions.h);
+        if (anySel && GroupSyncBlock(st) != SyncBlock::Busy) {
+            DrawToggle(renderer_, fontBody_, label, x, y, w, h, false, hit(mix, miy, actions));
         } else {
-            DrawToggleDisabled(renderer_, fontBody_, abLabel,
-                               static_cast<int>(L.syncSelABBtn.x),
-                               static_cast<int>(L.syncSelABBtn.y),
-                               static_cast<int>(L.syncSelABBtn.w),
-                               static_cast<int>(L.syncSelABBtn.h));
-            DrawToggleDisabled(renderer_, fontBody_, baLabel,
-                               static_cast<int>(L.syncSelBABtn.x),
-                               static_cast<int>(L.syncSelBABtn.y),
-                               static_cast<int>(L.syncSelBABtn.w),
-                               static_cast<int>(L.syncSelBABtn.h));
+            DrawToggleDisabled(renderer_, fontBody_, label, x, y, w, h);
         }
     }
 
@@ -3046,25 +3223,25 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
             std::string tipText;
             switch (tipHoverId_) {
                 case 1:
-                    tipText = stoppable
-                                  ? "Ferma la scansione o la sincronizzazione in corso."
-                                  : "Avvia una nuova scansione A vs B; durante la scansione "
-                                    "diventa INTERROMPI (ferma anche la sincronizzazione in "
-                                    "corso).";
+                    tipText = st.pauseSaving ? "Attendi il completamento del salvataggio."
+                              : st.canPause ? "Scegli se salvare i progressi o interrompere la scansione."
+                              : stoppable
+                                  ? "Ferma l'operazione in corso."
+                                  : "Avvia una nuova scansione A vs B.";
                     break;
                 case 2:
-                    // M4: two texts — un-armed explains the action; armed
-                    // names the session file it is writing to.
-                    tipText = armedSession
-                                  ? "Salvataggio dei progressi attivo nel file " +
-                                        ToUtf8(BaseName(st.sessionOut)) +
-                                        ". Riclicca per disattivarlo."
-                                  : "Attiva il salvataggio dei progressi della scansione su file, "
-                                    "per riprenderla dopo con RIPRENDI.";
+                    tipText = saveProgress_
+                        ? "Checkpoint automatici attivi. Con entrambe le soglie su off si salva solo alla fine."
+                        : "Checkpoint automatici disattivati. Pausa e salva resta disponibile.";
+                    if (saveProgress_ && !st.activeRecoveryBase.empty() &&
+                        (st.checkpointRows > 0 || st.checkpointSecs > 0)) {
+                        tipText = "Checkpoint di questa scansione: " +
+                                  ToUtf8(session::ContextPath(st.activeRecoveryBase));
+                    }
                     break;
                 case 3:
-                    tipText = "Salva i risultati correnti in un file snapshot (.bvss), "
-                              "ricaricabile dopo per il confronto offline.";
+                    tipText = "Salva un indice della sorgente (.bin), ricaricabile dopo per "
+                              "il confronto offline. Le sessioni di ripresa usano .bvss e .bvj.";
                     break;
                 case 4:
                     tipText = "Esporta la lista dei risultati in CSV (apribile in Excel).";
@@ -3074,12 +3251,17 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
                               "live (modalità offline); riclicca per scaricarlo.";
                     break;
                 case 6:
-                    tipText = "Carica un file di sessione salvato e riprendi la scansione "
-                              "dall'ultimo checkpoint.";
+                    tipText = st.useResume
+                        ? "Riprendi da " + ToUtf8(BaseName(st.resumeFile)) +
+                          ". Click destro: scegli un altro file o annulla la ripresa."
+                        : "Scegli un file di sessione da riprendere.";
                     break;
                 case 7:
                     tipText = "Rende B identico ad A per tutti i risultati (copia i "
                               "mancanti, elimina gli extra, sostituisce i differenti).";
+                    break;
+                case 8:
+                    tipText = "Cartella dei checkpoint automatici: " + ToUtf8(recoveryFolder_);
                     break;
             }
             DrawTooltip(renderer_, fontBody_, tipText, static_cast<int>(mx),
@@ -3090,7 +3272,6 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
     DrawContextMenu();
 
     SDL_RenderPresent(renderer_);
-    dirty_.store(false);
 }
 
 void AppUI::DrawTimings(int yList, int listBottom, const bv::ScanOrchestrator::UiSnapshot& st) {

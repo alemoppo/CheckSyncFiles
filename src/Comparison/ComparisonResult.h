@@ -34,6 +34,8 @@ struct FileResult {
     std::wstring fullPath;      // percorso assoluto (sourceRoot o destRoot + relativePath)
     uint64_t sizeSource = 0;
     uint64_t sizeDest = 0;
+    uint64_t mtimeSource = 0; // FILETIME captured by the scan, zero if unavailable
+    uint64_t mtimeDest = 0;
     std::wstring errorMessage; // for ReadError / AccessDenied / ChangedDuringScan
     bool isDirectory = false;
     ReparseKind reparseKind = ReparseKind::None; // DESTINATION-side link nature
@@ -44,6 +46,7 @@ struct FileResult {
     bool srcIsDirectory = false;
     ReparseKind srcReparseKind = ReparseKind::None;
     bool dstIsDirectory = false; // destination-side type (matched + Extra rows)
+    bool incompleteScan = false; // keep the guard when a manual action takes just one row
 
     // Digests captured during content verification (Content mode). Both are set
     // for ContentMismatch; on a read error only the verifying side may have one.
@@ -85,6 +88,7 @@ struct Stats {
     uint64_t readErrors = 0;
     uint64_t accessDenied = 0;
     uint64_t changedDuringScan = 0; // modified between enumeration and verification
+    uint64_t suppressedUnderGaps = 0; // unmatched entries whose absence is unproven
 
     uint64_t bytesSource = 0; // sum of source file sizes
     uint64_t bytesDest = 0;   // sum of destination file sizes
@@ -107,6 +111,7 @@ struct Stats {
         readErrors += add.readErrors;
         accessDenied += add.accessDenied;
         changedDuringScan += add.changedDuringScan;
+        suppressedUnderGaps += add.suppressedUnderGaps;
         bytesSource += add.bytesSource;
         bytesDest += add.bytesDest;
         return *this;
@@ -132,6 +137,15 @@ struct VerifyInfo {
 struct ResultSet {
     Stats stats;
     std::vector<FileResult> problems;
+    // Matched discrepancies may remain visible after a failed listing.
+    // They must not authorize any sync from this comparison.
+    bool enumerationComplete = true;
+    size_t listingGaps = 0;
+
+    void markIncomplete() {
+        enumerationComplete = false;
+        for (auto& row : problems) row.incompleteScan = true;
+    }
 };
 
 } // namespace bv

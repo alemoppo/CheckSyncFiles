@@ -11,6 +11,7 @@
 #include "Filesystem/PathUtil.h"
 #include "Session/SessionJson.h"
 #include "Session/SessionLogic.h"
+#include "Util/Crc32.h"
 
 namespace bv {
 namespace session {
@@ -36,30 +37,10 @@ std::wstring PrevPath(const std::wstring& base) { return base + kContextSuffix +
 // CRC32
 // ---------------------------------------------------------------------------
 
-namespace {
-uint32_t kCrcTable[256];
-bool kCrcTableReady = false;
-void EnsureCrcTable() {
-    if (kCrcTableReady) return;
-    for (uint32_t i = 0; i < 256; ++i) {
-        uint32_t c = i;
-        for (int k = 0; k < 8; ++k) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-        kCrcTable[i] = c;
-    }
-    kCrcTableReady = true;
-}
-} // namespace
-
-uint32_t Crc32Init() {
-    EnsureCrcTable();
-    return 0xFFFFFFFFu;
-}
+uint32_t Crc32Init() { return 0xFFFFFFFFu; }
 
 uint32_t Crc32Update(uint32_t crc, const void* data, size_t n) {
-    EnsureCrcTable();
-    const uint8_t* p = static_cast<const uint8_t*>(data);
-    for (size_t i = 0; i < n; ++i) crc = kCrcTable[(crc ^ p[i]) & 0xFF] ^ (crc >> 8);
-    return crc;
+    return crc32::Update(crc, data, n);
 }
 
 uint32_t Crc32Final(uint32_t crc) { return crc ^ 0xFFFFFFFFu; }
@@ -162,6 +143,8 @@ void EncodePayload(const JournalEntry& e, std::string& payload) {
     if (e.hasHashA) flags |= 0x01;
     if (e.hasHashB) flags |= 0x02;
     if (e.isDirectory) flags |= 0x04;
+    if (e.versionA.usable()) flags |= 0x08;
+    if (e.versionB.usable()) flags |= 0x10;
     payload.push_back(static_cast<char>(flags));
     payload.push_back(static_cast<char>(static_cast<uint8_t>(e.verifiedPattern)));
     PutU32(payload, static_cast<uint32_t>(static_cast<int32_t>(e.verifiedPercent)));
@@ -171,6 +154,13 @@ void EncodePayload(const JournalEntry& e, std::string& payload) {
     PutU64(payload, e.sizeB);
     PutU64(payload, e.mtimeB);
     if (e.hasHashB) payload.append(reinterpret_cast<const char*>(e.hashB.data()), 32);
+    const auto putVersion = [&](const FileVersion& v) {
+        PutU32(payload, v.volume);
+        PutU64(payload, v.fileId);
+        PutU64(payload, v.changeTime);
+    };
+    if (flags & 0x08) putVersion(e.versionA);
+    if (flags & 0x10) putVersion(e.versionB);
 }
 
 bool DecodePayload(const char* data, size_t n, JournalEntry& out) {
@@ -190,11 +180,16 @@ bool DecodePayload(const char* data, size_t n, JournalEntry& out) {
     out.hasHashA = (flags & 0x01) != 0;
     out.hasHashB = (flags & 0x02) != 0;
     out.isDirectory = (flags & 0x04) != 0;
-    if (flags & ~0x07) return false; // unknown flags: reject (forward-compat hook)
+    if (flags & ~0x1F) return false; // unknown flags: reject (forward-compat hook)
     if (!r.u64(out.sizeA) || !r.u64(out.mtimeA)) return false;
     if (out.hasHashA && !r.take(out.hashA.data(), 32)) return false;
     if (!r.u64(out.sizeB) || !r.u64(out.mtimeB)) return false;
     if (out.hasHashB && !r.take(out.hashB.data(), 32)) return false;
+    const auto readVersion = [&](FileVersion& v) {
+        return r.u32(v.volume) && r.u64(v.fileId) && r.u64(v.changeTime) && v.usable();
+    };
+    if ((flags & 0x08) && !readVersion(out.versionA)) return false;
+    if ((flags & 0x10) && !readVersion(out.versionB)) return false;
     if (r.left != 0) return false; // trailing bytes: reject
     if (!out.hasHashA) out.hashA.fill(0);
     if (!out.hasHashB) out.hashB.fill(0);
@@ -231,20 +226,29 @@ bool ReadAll(const std::wstring& path, std::string& out, std::wstring& error) {
     return true;
 }
 
-// Best-effort OS-level flush so a power loss right after a checkpoint is less
-// likely to lose the tmp file before the rename. Failure is non-fatal (the
-// rename still happens; process-crash safety never depended on this).
-void FlushToDisk(const std::wstring& path) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+// Ask Windows to persist the file before publishing its name.
+bool FlushToDisk(const std::wstring& path, std::wstring& error) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return;
-    FlushFileBuffers(h);
-    CloseHandle(h);
+    DWORD code;
+    if (h == INVALID_HANDLE_VALUE) {
+        code = GetLastError();
+    } else {
+        const bool ok = FlushFileBuffers(h) != FALSE;
+        code = ok ? ERROR_SUCCESS : GetLastError();
+        CloseHandle(h);
+        if (ok) return true;
+    }
+    error = L"scrittura su disco non confermata (codice Windows " + std::to_wstring(code) +
+            L"): " + path;
+    return false;
 }
 
 bool WriteAtomic(const std::wstring& finalPath, const std::string& bytes,
-                 bool keepPrev, std::wstring& error) {
-    const std::wstring tmp = finalPath + L".tmp";
+                 bool keepPrev, std::wstring& error, bool exclusive = false) {
+    const std::wstring tmp = exclusive
+        ? finalPath + L"." + pathutil::FromUtf8(GenerateSessionId()) + L".tmp"
+        : finalPath + L".tmp";
     {
         std::ofstream f(fs::path(tmp), std::ios::binary | std::ios::trunc);
         if (!f) {
@@ -252,13 +256,24 @@ bool WriteAtomic(const std::wstring& finalPath, const std::string& bytes,
             return false;
         }
         f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-        f.flush();
+        f.close();
         if (!f) {
             error = L"write failed: " + tmp;
+            if (exclusive) DeleteFileW(tmp.c_str());
             return false;
         }
     }
-    FlushToDisk(tmp);
+    if (!FlushToDisk(tmp, error)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    if (exclusive) {
+        if (MoveFileExW(tmp.c_str(), finalPath.c_str(), MOVEFILE_WRITE_THROUGH))
+            return true;
+        DeleteFileW(tmp.c_str());
+        error = L"impossibile pubblicare il file: " + finalPath;
+        return false;
+    }
     std::error_code ec;
     if (keepPrev && fs::exists(finalPath, ec)) {
         fs::rename(finalPath, finalPath + kPrevSuffix, ec);
@@ -418,6 +433,8 @@ std::string BuildContext(const ScanSession& s, const std::string& journalName,
     o["createdAt"] = Value::Int((int64_t)s.createdAtUnix);
     o["sourceA"] = Value::String(pathutil::ToUtf8(s.sourceA));
     o["sourceB"] = Value::String(pathutil::ToUtf8(s.sourceB));
+    if (!s.sourceSnapshot.empty())
+        o["sourceSnapshot"] = Value::String(pathutil::ToUtf8(s.sourceSnapshot));
     Value set = Value::MakeObject();
     (*set.obj)["mode"] = Value::String(ModeToStr(s.settings.mode));
     (*set.obj)["caseSensitive"] = Value::Bool(s.settings.caseSensitive);
@@ -541,6 +558,14 @@ bool ParseContext(const std::string& text, ScanSession& out, SessionError& error
     }
     s.sourceA = pathutil::FromUtf8(sA->str);
     s.sourceB = pathutil::FromUtf8(sB->str);
+    if (const Value* snapshot = root.find("sourceSnapshot")) {
+        if (snapshot->type != Value::Type::String) {
+            error = SessionError::CorruptHeader;
+            detail = "invalid sourceSnapshot";
+            return false;
+        }
+        s.sourceSnapshot = pathutil::FromUtf8(snapshot->str);
+    }
     const Value* set = root.find("settings");
     if (!set || set->type != Value::Type::Object) {
         error = SessionError::CorruptHeader;
@@ -735,7 +760,9 @@ bool ReadTrailer(const std::wstring& basePath, uint64_t& records, uint64_t& byte
 std::wstring StripSessionSuffix(std::wstring path) {
     constexpr wchar_t kSuffix[] = L".bvss";
     constexpr size_t kLen = sizeof(kSuffix) / sizeof(wchar_t) - 1;
-    if (path.size() > kLen && path.compare(path.size() - kLen, kLen, kSuffix) == 0)
+    if (path.size() > kLen &&
+        CompareStringOrdinal(path.data() + path.size() - kLen, static_cast<int>(kLen),
+                             kSuffix, static_cast<int>(kLen), TRUE) == CSTR_EQUAL)
         path.resize(path.size() - kLen);
     return path;
 }
@@ -748,6 +775,46 @@ bool SaveSession(const std::wstring& basePath, const ScanSession& session, std::
     const std::string ctx = BuildContext(session, JournalFileName(basePath),
                                          session.journal.size(), journal.size(), crc);
     return WriteAtomic(ContextPath(basePath), ctx, true, error);
+}
+
+bool CopySession(const std::wstring& from, const std::wstring& to, std::wstring& error) {
+    ScanSession context;
+    uint64_t records = 0, bytes = 0;
+    uint32_t crc = 0;
+    LoadOutcome outcome;
+    if (!LoadContextOnly(from, context, records, bytes, crc, outcome) ||
+        outcome.fellBackToPrev) {
+        error = L"contesto del checkpoint non disponibile";
+        return false;
+    }
+    const std::wstring journal = JournalPath(to);
+    const std::wstring tmp = journal + L"." + pathutil::FromUtf8(GenerateSessionId()) + L".tmp";
+    if (!CopyFileW(JournalPath(from).c_str(), tmp.c_str(), TRUE)) {
+        error = L"impossibile copiare il journal in: " + journal;
+        return false;
+    }
+    std::error_code ec;
+    if (fs::file_size(fs::path(tmp), ec) != bytes || ec) {
+        DeleteFileW(tmp.c_str());
+        error = L"dimensione del journal copiato non valida: " + journal;
+        return false;
+    }
+    if (!FlushToDisk(tmp, error)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    if (!MoveFileExW(tmp.c_str(), journal.c_str(), MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp.c_str());
+        error = L"impossibile pubblicare il journal (verificare spazio e nome): " + journal;
+        return false;
+    }
+    const auto text = BuildContext(context, JournalFileName(to), records, bytes, crc);
+    if (!WriteAtomic(ContextPath(to), text, false, error, true)) {
+        DeleteFileW(journal.c_str());
+        return false;
+    }
+    error.clear();
+    return true;
 }
 
 bool AppendJournal(const std::wstring& basePath, const ScanSession& contextSession,
@@ -765,10 +832,11 @@ bool AppendJournal(const std::wstring& basePath, const ScanSession& contextSessi
     const std::wstring jpath = JournalPath(basePath);
     std::error_code ec;
     const uint64_t actualSize = fs::file_size(fs::path(jpath), ec);
+    const bool missing = ec == std::errc::no_such_file_or_directory;
     if (ec) {
         // A missing journal is coherent only when nothing was ever declared.
-        if (declRecords != 0 || declBytes != 0 || !addition.empty()) {
-            error = L"append: journal file missing";
+        if (!missing || declRecords != 0 || declBytes != 0 || !addition.empty()) {
+            error = L"impossibile verificare il journal: " + jpath;
             return false;
         }
     } else if (actualSize < declBytes) {
@@ -816,13 +884,13 @@ bool AppendJournal(const std::wstring& basePath, const ScanSession& contextSessi
             return false;
         }
         f.write(addition.data(), static_cast<std::streamsize>(addition.size()));
-        f.flush();
+        f.close();
         if (!f) {
             error = L"journal append failed: " + jpath;
             return false;
         }
     }
-    FlushToDisk(jpath);
+    if (!missing && !FlushToDisk(jpath, error)) return false;
     // Continue the stored CRC without re-reading the old bytes: Final ^
     // 0xFFFFFFFF restores the internal CRC state (see the CRC32 test).
     const uint64_t newRecords = declRecords + entries.size();

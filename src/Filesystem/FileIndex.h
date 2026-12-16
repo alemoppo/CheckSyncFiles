@@ -44,7 +44,7 @@ public:
     explicit FileIndex(bool caseSensitive = false) : caseSensitive_(caseSensitive) {}
 
     // Enumerates `root` and inserts every entry. Errors are collected and the
-    // build continues; `ok` is false only if the root itself was unusable.
+    // build continues; `ok` requires a complete listing.
     // `onProgress` (optional) is forwarded to the enumerator. `cancel` (optional)
     // short-circuits the build when *cancel becomes true.
     BuildResult build(const std::wstring& root, IFileEnumerator& enumerator,
@@ -73,6 +73,7 @@ public:
 
     size_t size() const { return map_.size(); }
     bool empty() const { return map_.empty(); }
+    bool complete() const { return complete_; }
     bool isCaseSensitive() const { return caseSensitive_; }
 
     // Number of addEntry() calls that hit an already-present folded key and were
@@ -91,6 +92,7 @@ private:
     HashMap hashes_;
     BuildStats stats_;
     bool caseSensitive_;
+    bool complete_ = true;
     size_t collisionCount_ = 0;
 };
 

@@ -11,6 +11,17 @@ namespace {
 
 constexpr uint32_t kWinErrorAccessDenied = 5; // ERROR_ACCESS_DENIED
 
+bool UnderGap(const std::wstring& rel, const std::vector<std::wstring>& gaps) {
+    if (gaps.empty()) return false;
+    const auto key = pathutil::FoldForCompare(rel);
+    for (const auto& folded : gaps) {
+        if (key == folded || (key.size() > folded.size() &&
+            key.compare(0, folded.size(), folded) == 0 && key[folded.size()] == L'\\'))
+            return true;
+    }
+    return false;
+}
+
 } // namespace
 
 bool FileComparator::run(const std::wstring& destRoot,
@@ -19,7 +30,13 @@ bool FileComparator::run(const std::wstring& destRoot,
                          const IFileEnumerator::ProgressCallback& onProgress,
                          const std::atomic_bool* cancel) {
     std::vector<std::wstring> extraFolded; // every extra path (files + dirs), folded
+    std::vector<std::wstring> gaps;
+    bool unknownExtent = false;
 
+    if (!source_.complete()) {
+        out.markIncomplete();
+        return false;
+    }
     destRoot_ = destRoot;
     const bool destOk = destEnumerator.enumerate(
         destRoot,
@@ -43,6 +60,7 @@ bool FileComparator::run(const std::wstring& destRoot,
                 r.fullPath = pathutil::MakeAbsolute(destRoot_, e.relativePath);
                 r.relativePath = std::move(e.relativePath);
                 r.sizeDest = e.size;
+                r.mtimeDest = e.lastWriteTime;
                 r.isDirectory = e.isDirectory;
                 r.reparseKind = e.reparseKind;
                 r.dstIsDirectory = e.isDirectory; // source absent
@@ -57,6 +75,10 @@ bool FileComparator::run(const std::wstring& destRoot,
             return true;
         },
          [&](const ScanError& err) {
+            out.enumerationComplete = false;
+            if (err.subtreeOnly && !err.lostDevice)
+                gaps.push_back(pathutil::FoldForCompare(err.path));
+            else unknownExtent = true;
             FileResult r;
             r.isDirectory = true; // errors occur on directories we cannot read
             r.fullPath = pathutil::MakeAbsolute(destRoot_, err.path);
@@ -71,14 +93,27 @@ bool FileComparator::run(const std::wstring& destRoot,
             }
             out.problems.push_back(std::move(r));
         },
-        onProgress);
+        onProgress, cancel);
 
-    if (!destOk) {
-        // Root error: already recorded through the error callback; reporting
-        // the whole source as "missing" would be misleading.
+    if (unknownExtent || (cancel && cancel->load()) || (!destOk && gaps.empty())) {
+        out.markIncomplete();
+        // Extra rows are provisional until both listings are complete.
+        out.problems.erase(std::remove_if(out.problems.begin(), out.problems.end(),
+            [](const FileResult& r) { return r.status == Status::Extra; }), out.problems.end());
+        out.stats.extraFiles = out.stats.extraDirs = 0;
         return false;
     }
 
+    if (!gaps.empty()) {
+        out.problems.erase(std::remove_if(out.problems.begin(), out.problems.end(),
+            [&](const FileResult& r) {
+                if (r.status != Status::Extra || !UnderGap(r.relativePath, gaps)) return false;
+                if (r.isDirectory) --out.stats.extraDirs;
+                else --out.stats.extraFiles;
+                ++out.stats.suppressedUnderGaps;
+                return true;
+            }), out.problems.end());
+    }
     // Only report an extra directory if it has no extra descendant: if the
     // whole subtree is extra, its children are reported individually and a
     // "directory missing" line would just be noise. Empty extra dirs matter.
@@ -99,7 +134,8 @@ bool FileComparator::run(const std::wstring& destRoot,
         out.problems = std::move(filtered);
     }
 
-    recordMissing(out);
+    recordMissing(out, gaps);
+    if (!gaps.empty()) out.markIncomplete();
     return true;
 }
 
@@ -140,7 +176,9 @@ void FileComparator::classifyMatched(FileEntry& src, FileEntry& dst, ResultSet& 
         r.fullPath = pathutil::MakeAbsolute(destRoot_, dst.relativePath);
         r.relativePath = std::move(dst.relativePath);
         r.sizeSource = src.size;
+        r.mtimeSource = src.lastWriteTime;
         r.sizeDest = dst.size;
+        r.mtimeDest = dst.lastWriteTime;
         r.isDirectory = srcDir;
         r.srcIsDirectory = srcDir;
         r.srcReparseKind = ReparseKind::None; // links never reach here
@@ -163,7 +201,9 @@ void FileComparator::classifyMatched(FileEntry& src, FileEntry& dst, ResultSet& 
                 r.fullPath = pathutil::MakeAbsolute(destRoot_, dst.relativePath);
                 r.relativePath = std::move(dst.relativePath);
                 r.sizeSource = src.size;
+                r.mtimeSource = src.lastWriteTime;
                 r.sizeDest = dst.size;
+                r.mtimeDest = dst.lastWriteTime;
                 r.isDirectory = src.isDirectory; // file-file here, always false
                 r.srcIsDirectory = false; // file-file here (dirs/links above)
                 r.srcReparseKind = ReparseKind::None;
@@ -189,7 +229,9 @@ void FileComparator::classifyMatched(FileEntry& src, FileEntry& dst, ResultSet& 
                 r.fullPath = pathutil::MakeAbsolute(destRoot_, dst.relativePath);
                 r.relativePath = dst.relativePath;
                 r.sizeSource = src.size;
+                r.mtimeSource = src.lastWriteTime;
                 r.sizeDest = dst.size;
+                r.mtimeDest = dst.lastWriteTime;
                 r.isDirectory = src.isDirectory; // file-file here, always false
                 r.srcIsDirectory = false; // file-file here (dirs/links above)
                 r.srcReparseKind = ReparseKind::None;
@@ -210,7 +252,7 @@ void FileComparator::runHashing(
                  onProgress, cache, cacheHits_, nullptr, nullptr, verify);
 }
 
-void FileComparator::recordMissing(ResultSet& out) {
+void FileComparator::recordMissing(ResultSet& out, const std::vector<std::wstring>& gaps) {
     struct Item {
         std::wstring key;
         const FileEntry* entry;
@@ -219,6 +261,10 @@ void FileComparator::recordMissing(ResultSet& out) {
     std::vector<Item> items;
     items.reserve(source_.size());
     for (const auto& kv : source_.entries()) {
+        if (UnderGap(kv.second.relativePath, gaps)) {
+            ++out.stats.suppressedUnderGaps;
+            continue;
+        }
         items.push_back({kv.first, &kv.second});
     }
     std::sort(items.begin(), items.end(),
@@ -239,6 +285,7 @@ void FileComparator::recordMissing(ResultSet& out) {
             r.fullPath = pathutil::MakeAbsolute(sourceRoot_, e.relativePath);
             r.relativePath = e.relativePath;
             r.sizeSource = e.size;
+            r.mtimeSource = e.lastWriteTime;
             r.isDirectory = false;
             r.reparseKind = e.reparseKind;
             r.srcIsDirectory = e.isDirectory;
@@ -257,6 +304,7 @@ void FileComparator::recordMissing(ResultSet& out) {
         r.relativePath = it.entry->relativePath;
         r.isDirectory = true;
         r.reparseKind = it.entry->reparseKind;
+        r.mtimeSource = it.entry->lastWriteTime;
         r.srcIsDirectory = true;
         r.srcReparseKind = it.entry->reparseKind; // destination absent
         out.problems.push_back(std::move(r));

@@ -267,24 +267,26 @@ and -/+ keys from 1% (0% = Size only) and a run-level banner when the read was a
 
 ### Persistent hash cache
 
-`--hash-cache <file>` activates a SHA-256 cache with key `(absolute path, size, last modification,
-actual percentage and pattern)`: if the file is unchanged the digest is reused and the file **is not re-read**.
-The cache is an optional optimization: it never changes a verdict (the key is calculated on the current
-file before lookup). A corrupted cache file is ignored with a warning, never blocking.
+`--hash-cache <file>` reuses SHA-256 digests with a key that includes the absolute path,
+size, last-write time, effective verification level and the current file version
+(volume serial, file ID and Windows change time). If the version is unavailable,
+the file is read without a cache hit. Cache format v3 includes a checksum.
+Older caches are ignored and rebuilt, and corrupt caches produce a warning.
 
 ### Advanced errors
 
-- **File modified during scan** (`ChangedDuringScan`): before hashing size/timestamp are checked against
-  the value recorded at enumeration; if they change the file is reported without a false verdict (neither
-  "Identical" nor "ContentMismatch").
+- **File modified during scan** (`ChangedDuringScan`): hashing checks enumeration
+  metadata against the open file and rechecks it after reading. Content hashing
+  opens regular files with read sharing only. A conflicting writer can produce an
+  access error, and observed changes invalidate the verdict.
 - **Device disconnected** (NAS/USB during operation): Win32 disconnection errors (59, 64, 67, 995, 1167,
   1222, 1231, 1236) abort enumeration and are reported for re-verification; `ACCESS_DENIED` (SMB ACL) is
   not considered a disconnection.
 
 ## 8. Known limitations
 
-- Reparse point directories (junction/symlink) not followed and reported as single entry;
-  their contents are not explored.
+- A directory junction or symlink chosen as a scan root is read through Win32.
+  Directory reparse points found below the root are reported as single entries.
 - An error on a directory (e.g. access denied) prevents seeing its children:
   the directory is reported with `ReadError`/`AccessDenied` and children are not counted.
 - Raw MFT reading requires an **elevated** process (admin / `SeBackup`); without it the MFT backend
@@ -329,18 +331,20 @@ cmake --build build_gui
 GUI executable: `build_gui/src/bv_gui.exe`. At startup the GUI must find the SDL DLLs: add
 `C:\msys64\mingw64\bin` to PATH or copy them next to the `.exe`.
 
-The GUI runs the scan on a separate thread, shows progress, progress bar, AVVIA / INTERROMPI / SNAPSHOT /
-ESPORTA CSV / **CARICA SNAP.** (offline comparison), the **"Salva progressi"** checkbox (session
-capture arming, right of AVVIA) and hover tooltips explaining each action button, the filterable
+The GUI runs the scan on a separate thread, shows progress, progress bar, AVVIA / PAUSA / SNAPSHOT /
+ESPORTA CSV / **CARICA SNAP.** (offline comparison), the **"Salva progressi"** checkpoint settings
+and hover tooltips explaining each action button, the filterable
 problems list (All / Identical /
 Missing / Extra / Size / Content / Errors / **Timelines**) with scroll (mouse wheel +
 draggable sidebar scrollbar: drag the thumb or click on the track) and the choice of the **enumeration
 backend** (Auto / Win32 / MFT). Every result row carries a checkbox in the fixed left gutter;
 shift-click on a checkbox selects the whole range from the last clicked row to that one. The
 selection bar above the list has a tri-state "Seleziona visibili" checkbox, "Deseleziona", the
-selected-row count and the group actions "Sincronizza A -> B" / "Sincronizza B -> A", which apply
-the usual per-row sync semantics only to the checked rows (with the same confirmation and final
-report as the global sync). The comparison mode is chosen only from the verification slider
+selected-row count and the "Azioni sui selezionati" menu. It includes directional sync, the
+applicable per-row sync commands and "Riscansiona selezionati". The latter rechecks selected files
+with the current verification settings, skips directory rows and keeps completed results if
+interrupted. The menu includes selections from other filters. The comparison mode is chosen only
+from the verification slider
 (0% = Size, 1-99% = Partial Content, 100% = Full Content): Presence and case-sensitive remain available
 only from CLI. The Timelines view shows the slowest directories of the run (A/B selector,
 Enumeration + Hash panels with "Top-N estimated" note for hash, global hash cache hit count;
@@ -358,19 +362,31 @@ re-running the full scan. In offline comparison the source does not exist: sourc
 registered paths from the snapshot. The SNAPSHOT button captures the source index into a binary file;
 EXPORT CSV saves non-identical entries of the last scan (native Windows save dialogs). LOAD SNAP.
 opens a selection dialog and verifies **only the destination** against the snapshot (the source is not
-read): a second click or choosing a source with Browse returns to online mode. The "Salva progressi"
-checkbox (right of AVVIA) arms saving a resumable session (`<base>.bvss` + `<base>.bvj`, default name
-derived from the source) at the end of the next runs, with periodic checkpoints every 1000 rows / 30 s
-while armed; the label is always "Salva progressi": when armed the box stays checked and the
-session file name is shown in its tooltip instead of replacing the label; during a scan the
-control is drawn disabled (dimmed box and X, no hover) and cannot be toggled; unchecking disarms it.
-RIPRENDI arms resuming a previous session (open dialog for a `.bvss` file): unchanged files are reused
-and only the rest is re-verified; empty source/destination fields are pre-filled from the session
-(explicitly typed roots always win), and the footer shows cumulative time since the first run. Snapshot and
-resume arming are mutually exclusive. Cancelling a run with the checkbox armed still saves whatever was
-finalized (`Interrupted` state), resumable later. Below the buttons, the Checkpoint row tunes the
-periodic flush while a session is armed (rows and seconds steppers cycling fixed ladders;
-0 = that trigger off, both 0 = save at the end only; defaults 1000 rows / 30 s). The "Standby
+read): a second click or choosing a source with Browse returns to online mode.
+
+**Salva progressi** is enabled by default. Checkpoints are written to `%LOCALAPPDATA%\CheckSyncFiles\tmp`
+when either threshold is reached (default **1000 entries** or **120 s**). A zero threshold disables
+that trigger; setting both to zero leaves only the final automatic save. **Cambia cartella…**
+saves a different location for future automatic checkpoints. Starting a comparison removes older
+app-managed temporary checkpoints from those folders while keeping the checkpoint being resumed.
+Use **Pausa e salva** to keep a permanent copy. Checkpoints must be outside both compared trees.
+If a periodic checkpoint write fails, the GUI stops the comparison and reports the cause and
+path. It arms **RIPRENDI** with the last usable checkpoint, if any. The interrupted results
+cannot be used for sync or trigger standby. A failure during the final save still leaves the
+completed results usable. Keep the `.bvss` context and matching `.bvj` journal together.
+
+During a comparison, **PAUSA → Pausa e salva** opens the save dialog, even if automatic checkpoints
+are off. Cancelling the dialog leaves the comparison running. After saving, the GUI confirms that
+the PC can be switched off and **RIPRENDI** starts from that session without another file dialog.
+**Interrompi senza salvare** stops without writing a final checkpoint; existing automatic checkpoints
+remain available. After reopening the GUI, **RIPRENDI** lets you select a `.bvss`; pressing **RIPRENDI**
+again starts it. Right-click **RIPRENDI** while a session is armed to choose another file or
+clear the pending resume. Cancelling the file picker leaves the previous session armed.
+Unchanged entries can be reused; unfinished or changed entries are checked again.
+**AVVIA** starts a fresh comparison. A resumed offline comparison still requires its original input
+snapshot.
+
+The "Standby
 alla fine" checkbox (status row, right end; toggling allowed even mid-run) puts the PC to sleep
 once when a scan completes successfully (cancelled/incomplete runs never suspend; the checkbox
 stays as set for the next runs). It also fires after a clean synchronization (at least one
@@ -381,7 +397,7 @@ action completed, none failed, not interrupted).
 The right-click menu also offers per-row sync actions (live results only, never
 with a snapshot): "Copia A -> B" / "Copia B -> A", "Sostituisci con A -> B" /
 "Sostituisci con B -> A" (files and links), "Elimina da B", "Crea cartella in
-B", "Crea link in B", "Elimina cartella/link da B" (recursive deletes ask for
+B", "Crea link in B", "Elimina cartella/link da B" (directory deletes ask for
 confirmation). The SINCRONIZZA button makes B equal to A: it builds a plan
 (create dirs -> delete files/links -> delete dirs deepest first -> copy/replace
 files -> create/replace links), shows a summary with counts, estimated
@@ -392,25 +408,41 @@ continue; user cancel and disk-full stop the plan (completed actions stay, no
 rollback, no backup: destructive steps run only after your confirmation).
 Successful actions retire their row through the same updater as "Riscansiona".
 
-Group sync ("Sincronizza A -> B" / "Sincronizza B -> A" in the selection bar)
+Group sync ("Sincronizza A -> B" / "Sincronizza B -> A" in "Azioni sui selezionati")
 applies exactly the same per-row matrix to the checked rows only. Ancestor
-directory cleanup still considers every row of the result set, so a directory
-shared with an unselected row is never scheduled for deletion; if a selected
-Extra row lives next to unselected Extra content, the guarded recursive delete
-removes only the selected entries and preserves the rest.
+directory cleanup considers every row of the result set. Each file and link
+requires its own action. Cleanup only removes empty directories, deepest
+first, and preserves directories still present on the source side.
+Explicit group commands (for example "Copia A -> B" or "Elimina da B") show the number of applicable
+selected rows. Confirmation lists incompatible rows as skipped, and the command does not schedule
+ancestor directory cleanup.
+
+A listing error on either side makes the comparison incomplete and blocks
+synchronization. When Win32 can identify the unreadable subtrees, the live
+comparison keeps matched results and Missing/Extra outside those subtrees.
+Unmatched entries within the subtrees are excluded and counted. JSON exports
+include `complete`, `listing_gaps` and `suppressed_under_gaps`.
+A failed source listing cannot be saved as a snapshot. Restore access and
+repeat the comparison before synchronizing.
 
 Links are tree elements, never followed: file/dir symlinks and junctions are
 compared by (kind, target) — absolute targets inside their own root compare
 equal when mirrored and are rebased on write — created, replaced and deleted as
 units. Other/unknown reparse tags are reported as read errors and never synced.
-File/dir type changes are handled by both sides (e.g. file over a directory:
-the directory is cleared first, then the file is written). Copies overwrite the
-destination directly by design (no temp file: an interrupted copy may truncate
-it, and the next comparison re-detects it for a retry), timestamps/attributes
-are preserved, every path is validated to stay inside its root including all
-intermediate components (a junction in the way refuses the operation instead of
-writing outside), and guarded recursive deletes only remove listed extra
-content (shared directories abort safely).
+The executor checks both paths against the scan before each action, including
+expected absence, type, file size and available last-write times. It rejects
+reparse points at a root or along the path below it. Copies use a unique
+`.bvtmp_` sibling and require space for the whole new file. The old regular
+file stays in place until the copy passes validation and the rename succeeds.
+Full content mismatches also trigger SHA-256 checks on the staged copy and
+the old destination before replacement.
+
+Keep both trees idle during synchronization. Entries without full hashes
+(including Extra files) can change undetected if size and timestamp are
+preserved. Path checks cannot exclude every concurrent rename. Type changes
+and link replacements may remove an old entry before creating its replacement.
+There is no transaction across actions. After an interruption or failure,
+repeat the scan. Leftover `.bvtmp_*` files in the destination can appear as Extra.
 
 ### With Visual Studio / MSVC and CMake (Windows 11)
 
@@ -435,8 +467,19 @@ bv_cli --source <path> --dest <path> [--mode presence|size|content]
         [--snapshot-out <file>] [--compare <snapshot>] [--hash-cache <file>]
         [--session-out <base>] [--resume <base>]
         [--checkpoint-rows <N>] [--checkpoint-secs <N>]
-        [--export <file>] [--export-format csv|json] [--help]
+         [--export <file>] [--export-format csv|json] [--help]
 ```
+
+Exit codes: `0` for a completed run (comparison differences are reported in the results),
+`1` for invalid command-line arguments, `2` for an incomplete scan and `3` for failure to
+write a requested export, snapshot or session after a completed scan.
+
+Sessions use schema 2 to record file versions for Content verification.
+Schema 1 sessions still load, and Content verdicts without the required
+version evidence are reverified when resumed. If the initial enumeration
+is incomplete, the resume stops. If an unreadable subtree is found only
+during the second pass, earlier rows outside that subtree can still be reused
+and the final comparison stays incomplete.
 
 During a long scan with `--session-out`, `--checkpoint-rows N` and/or
 `--checkpoint-secs N` flush finalized rows to the session files periodically,

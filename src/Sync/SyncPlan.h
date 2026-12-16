@@ -34,9 +34,6 @@ struct SyncPlan {
     Summary summary;
     // Human-readable "skipped: reason" lines for the confirm dialog.
     std::vector<std::string> skipped;
-    // Folded relative paths of every Extra row: the guarded recursive delete
-    // may only remove entries listed here (plus dirs that become empty).
-    std::vector<std::wstring> extraFoldedRels;
 };
 
 // "Sincronizza tutto": render destRoot equal to sourceRoot.
@@ -53,7 +50,7 @@ SyncPlan BuildSelectionPlan(const ResultSet& results,
                             const std::wstring& rootA, const std::wstring& rootB,
                             bool toA);
 
-// Single-row manual operations (context menu): the plan holds one action.
+// Manual operations shared by a result row and the selection menu.
 // DeleteOp removes whatever the row describes at the DEST side; CreateDirOp
 // is for Missing-dir rows (dir must exist at the SOURCE side).
 enum class ManualOp {
@@ -66,6 +63,11 @@ enum class ManualOp {
 SyncPlan BuildSingleActionPlan(const FileResult& row, ManualOp op,
                                const std::wstring& rootA, const std::wstring& rootB,
                                bool toA);
+
+// Applies one explicit operation, without scheduling ancestor cleanup.
+SyncPlan BuildManualSelectionPlan(const std::vector<const FileResult*>& rows,
+                                  ManualOp op, const std::wstring& rootA,
+                                  const std::wstring& rootB, bool toA);
 
 } // namespace sync
 } // namespace bv

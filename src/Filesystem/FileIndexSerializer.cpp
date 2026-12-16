@@ -93,6 +93,10 @@ struct Reader {
 
 bool WriteSnapshot(const std::wstring& filePath, const FileIndex& index,
                    const std::wstring& sourceRoot, std::wstring& error) {
+    if (!index.complete()) {
+        error = L"snapshot rifiutato: enumerazione incompleta";
+        return false;
+    }
     Writer w(filePath);
     if (!w.out) {
         error = L"impossibile creare lo snapshot: " + filePath;

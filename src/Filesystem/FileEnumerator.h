@@ -19,6 +19,7 @@ struct ScanError {
     // scanning. The enumerator stops afterwards: continuing would only produce
     // more noise. The caller should surface this and let the user re-attach.
     bool lostDevice = false;
+    bool subtreeOnly = false; // only this non-root directory's listing is unknown
 };
 
 // Interface implemented by all enumeration back-ends:
@@ -41,7 +42,7 @@ public:
     // Enumerates every file and directory under `root` in depth-first order.
     // Directories themselves are reported as entries (with isDirectory=true).
     // Returns true on success or early abort requested by the callback;
-    // false if the root itself could not be accessed.
+    // false if any part of the tree could not be enumerated.
     //
     // `onProgress` (optional) is invoked periodically with running totals to
     // drive a progress bar; a default no-op is used when omitted.

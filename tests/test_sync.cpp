@@ -15,6 +15,8 @@
 #include "Comparison/SingleVerify.h"
 #include "Filesystem/PathUtil.h"
 #include "Filesystem/ReparsePoint.h"
+#include "Filesystem/Win32Enumerator.h"
+#include "Hashing/Sha256.h"
 #include "ScanOrchestrator.h"
 #include "Sync/SyncConfirm.h"
 #include "Sync/SyncExecutor.h"
@@ -80,7 +82,300 @@ std::string ReadAll(const std::wstring& path) {
 
 } // namespace
 
+TEST("safety: partial Win32 listings cannot authorize a full or selected sync", [] {
+    const auto a = MakeTempDir(), b = MakeTempDir(), work = MakeTempDir();
+    for (const auto& root : {a, b}) {
+        CHECK(fs::create_directory(root + L"\\private"));
+        CHECK(WriteFileBytes(root + L"\\private\\keep", "original", 8));
+    }
+    // A matched discrepancy survives even when unmatched rows are suppressed.
+    CHECK(WriteFileBytes(a + L"\\known", "new", 3));
+    CHECK(WriteFileBytes(b + L"\\known", "before", 6));
+    CHECK(fs::create_directory(a + L"\\ok"));
+    CHECK(fs::create_directory(b + L"\\ok"));
+    CHECK(WriteFileBytes(a + L"\\ok\\only_a", "a", 1));
+    CHECK(WriteFileBytes(b + L"\\ok\\only_b", "b", 1));
+    ScanOptions opts;
+    opts.source = a;
+    opts.destination = b;
+    opts.mode = ScanMode::Size;
+    opts.backend = EnumeratorBackend::Win32;
+    opts.sessionOut = work + L"\\base";
+    ScanController controller(false);
+    CHECK(controller.run(opts).sessionSaved);
+    opts.resumeFrom = opts.sessionOut;
+    opts.sessionOut.clear();
+    for (bool denyA : {true, false}) {
+        const auto dir = (denyA ? a : b) + L"\\private";
+        ScopeGuard restore{[&] { RestoreAccess(dir); }};
+        if (!DenyListAccess(dir, L"(RD)")) {
+            std::cout << "  (icacls unavailable, skipped)\n";
+            return;
+        }
+        for (bool resume : {false, true}) {
+            auto scan = opts;
+            if (!resume) {
+                scan.resumeFrom.clear();
+                scan.sessionOut = work + L"\\gap-session";
+            }
+            const auto r = controller.run(scan);
+            if (!resume) {
+                CHECK(r.sourceOk && r.destinationOk);
+                CHECK(!r.results.enumerationComplete);
+                CHECK(r.listingGaps > 0);
+                CHECK_EQ(r.results.stats.missingFiles, 1ull);
+                CHECK_EQ(r.results.stats.extraFiles, 1ull);
+                CHECK(r.results.stats.suppressedUnderGaps >= 1);
+                CHECK(!r.sessionSaved);
+                bool sawA = false, sawB = false;
+                for (const auto& row : r.results.problems) {
+                    if (row.relativePath == L"ok\\only_a") sawA = row.status == Status::Missing;
+                    if (row.relativePath == L"ok\\only_b") sawB = row.status == Status::Extra;
+                    CHECK((row.status != Status::Missing && row.status != Status::Extra) ||
+                          row.relativePath.find(L"private\\") != 0);
+                    CHECK(row.incompleteScan);
+                }
+                CHECK(sawA && sawB);
+            } else {
+                CHECK(denyA ? !r.sourceOk : !r.destinationOk);
+            }
+            CHECK(r.results.stats.accessDenied > 0);
+            CHECK(BuildSyncPlan(r.results, a, b).actions.empty());
+            for (const auto& row : r.results.problems) {
+                if (row.relativePath == L"known")
+                    CHECK(BuildSingleActionPlan(row, ManualOp::ReplaceToDst, a, b, false)
+                              .actions.empty());
+            }
+            for (bool reverse : {true, false})
+                CHECK(BuildSelectionPlan(r.results, {L"known", L"private\\keep"},
+                                         a, b, reverse).actions.empty());
+        }
+        if (denyA) {
+            ScanOptions snapshot;
+            snapshot.source = a;
+            snapshot.backend = EnumeratorBackend::Win32;
+            snapshot.snapshotOut = work + L"\\partial.bin";
+            CHECK(!controller.run(snapshot).snapshotWritten);
+            CHECK(!fs::exists(snapshot.snapshotOut));
+        }
+    }
+});
+
+TEST("sync: both Windows disk-full codes request a plan abort", [] {
+    CHECK(IsDiskFullCode(ERROR_DISK_FULL));
+    CHECK(IsDiskFullCode(ERROR_HANDLE_DISK_FULL));
+    CHECK(!IsDiskFullCode(ERROR_ACCESS_DENIED));
+    CHECK(!IsDiskFullCode(ERROR_SUCCESS));
+});
+
+TEST("safety: junction root can be scanned but cannot be synchronized", [] {
+    const auto work = MakeTempDir(), target = MakeTempDir(), dest = MakeTempDir();
+    const auto link = work + L"\\root";
+    CHECK(WriteFileBytes(target + L"\\item", "a", 1));
+    std::wstring err;
+    if (!CreateLink(link, target, ReparseKind::Junction, err)) {
+        std::cout << "  (junction unavailable, skipped)\n";
+        return;
+    }
+    ScanController controller(false);
+    for (auto backend : {EnumeratorBackend::Win32, EnumeratorBackend::Auto}) {
+        ScanOptions opts;
+        opts.source = target;
+        opts.destination = dest;
+        opts.backend = backend;
+        opts.mode = ScanMode::Size;
+        const auto direct = controller.run(opts);
+        opts.source = link;
+        const auto linked = controller.run(opts);
+        CHECK(linked.sourceOk && linked.destinationOk && linked.results.enumerationComplete);
+        CHECK_EQ(direct.results.stats.missingFiles, 1ull);
+        CHECK_EQ(linked.results.stats.missingFiles, direct.results.stats.missingFiles);
+        CHECK_EQ(linked.results.problems.size(), 1u);
+        const auto plan = BuildSyncPlan(linked.results, link, dest);
+        CHECK_EQ(plan.actions.size(), 1u);
+        const auto synced = ExecutePlan(plan, nullptr);
+        CHECK_EQ(synced.doneCount, 0u);
+        CHECK_EQ(synced.failedCount, 1u);
+        if (!synced.items.empty())
+            CHECK(synced.items.front().message.find(L"radice reparse point") != std::wstring::npos);
+        CHECK(!fs::exists(dest + L"\\item"));
+    }
+});
+
+TEST("safety: changed Extra survives explicit deletion and parent cleanup", [] {
+    const auto a = MakeTempDir(), b = MakeTempDir();
+    CHECK(fs::create_directory(b + L"\\sub"));
+    const auto file = b + L"\\sub\\item";
+    CHECK(WriteFileBytes(file, "old", 3));
+    const auto scan = RunScan(a, b, ScanMode::Size);
+    CHECK_EQ(scan.results.stats.extraFiles, 1ull);
+    CHECK(WriteFileBytes(file, "NEW", 3));
+    BumpMtimeMinutes(file, 10);
+    const auto rep = ExecutePlan(BuildSyncPlan(scan.results, a, b), nullptr);
+    CHECK(rep.failedCount > 0);
+    CHECK(ReadAll(file) == "NEW");
+});
+
+TEST("safety: copy refuses a new destination and stale source or destination", [] {
+    for (int scenario : {0, 1, 2}) {
+        const auto a = MakeTempDir(), b = MakeTempDir();
+        const auto src = a + L"\\item", dst = b + L"\\item";
+        CHECK(WriteFileBytes(src, "AAA", 3));
+        if (scenario) CHECK(WriteFileBytes(dst, "BBB", 3));
+        const auto scan = RunScan(a, b, ScanMode::Content);
+        const auto plan = BuildSelectionPlan(scan.results, {L"item"}, a, b, false);
+        CHECK_EQ(plan.actions.size(), 1ull);
+        const auto& changed = scenario == 1 ? src : dst;
+        CHECK(WriteFileBytes(changed, "NEW", 3));
+        BumpMtimeMinutes(changed, 5);
+        CHECK_EQ(ExecutePlan(plan, nullptr).failedCount, 1ull);
+        CHECK(ReadAll(dst) == (scenario == 1 ? "BBB" : "NEW"));
+    }
+});
+
+TEST("safety: a reappeared source blocks reverse manual deletion", [] {
+    const auto a = MakeTempDir(), b = MakeTempDir();
+    CHECK(WriteFileBytes(a + L"\\only", "keep", 4));
+    const auto scan = RunScan(a, b, ScanMode::Size);
+    CHECK_EQ(scan.results.problems.size(), 1ull);
+    if (scan.results.problems.empty()) return;
+    const auto plan = BuildSingleActionPlan(scan.results.problems.front(),
+                                             ManualOp::DeleteAtDst, a, b, true);
+    CHECK(WriteFileBytes(b + L"\\only", "new", 3));
+    CHECK_EQ(ExecutePlan(plan, nullptr).failedCount, 1ull);
+    CHECK(ReadAll(a + L"\\only") == "keep");
+});
+
+TEST("safety: replacing a hard-linked file leaves its other name intact", [] {
+    const auto a = MakeTempDir(), b = MakeTempDir(), outside = MakeTempDir();
+    CHECK(WriteFileBytes(a + L"\\item", "replacement", 11));
+    const auto dst = b + L"\\item", alias = outside + L"\\alias";
+    CHECK(WriteFileBytes(dst, "old", 3));
+    if (!CreateHardLinkW(alias.c_str(), dst.c_str(), nullptr)) {
+        std::cout << "  (hard links unavailable, skipped)\n";
+        return;
+    }
+    const auto scan = RunScan(a, b, ScanMode::Size);
+    CHECK_EQ(ExecutePlan(BuildSyncPlan(scan.results, a, b), nullptr).failedCount, 0ull);
+    CHECK(ReadAll(dst) == "replacement");
+    CHECK(ReadAll(alias) == "old");
+});
+
+TEST("safety: full content verification catches edits with restored mtime", [] {
+    for (bool changeSource : {true, false}) {
+        const auto a = MakeTempDir(), b = MakeTempDir();
+        const auto src = a + L"\\item", dst = b + L"\\item";
+        CHECK(WriteFileBytes(src, "AAA", 3));
+        CHECK(WriteFileBytes(dst, "BBB", 3));
+        const auto scan = RunScan(a, b, ScanMode::Content);
+        CHECK_EQ(scan.results.stats.contentMismatch, 1ull);
+        const auto& changed = changeSource ? src : dst;
+        const auto time = fs::last_write_time(changed);
+        CHECK(WriteFileBytes(changed, "NEW", 3));
+        fs::last_write_time(changed, time);
+        const auto rep = ExecutePlan(BuildSyncPlan(scan.results, a, b), nullptr);
+        CHECK_EQ(rep.failedCount, 1ull);
+        CHECK(ReadAll(dst) == (changeSource ? "BBB" : "NEW"));
+        for (const auto& entry : fs::directory_iterator(b)) CHECK(entry.path() == dst);
+    }
+});
+
+TEST("safety: sharing violation at publish preserves the old file and cleans staging", [] {
+    const auto a = MakeTempDir(), b = MakeTempDir();
+    const auto dst = b + L"\\item";
+    CHECK(WriteFileBytes(a + L"\\item", "replacement", 11));
+    CHECK(WriteFileBytes(dst, "old", 3));
+    CHECK(SetFileAttributesW(dst.c_str(), FILE_ATTRIBUTE_READONLY));
+    const auto scan = RunScan(a, b, ScanMode::Size);
+    HANDLE hold = CreateFileW(dst.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(hold != INVALID_HANDLE_VALUE);
+    if (hold == INVALID_HANDLE_VALUE) return;
+    const auto rep = ExecutePlan(BuildSyncPlan(scan.results, a, b), nullptr);
+    CloseHandle(hold);
+    CHECK_EQ(rep.failedCount, 1ull);
+    CHECK(ReadAll(dst) == "old");
+    CHECK((GetFileAttributesW(dst.c_str()) & FILE_ATTRIBUTE_READONLY) != 0);
+    for (const auto& entry : fs::directory_iterator(b)) CHECK(entry.path() == dst);
+    // The original implementation supports replacing a read-only file.
+    // Retry after unlocking, using the same still-current scan.
+    CHECK_EQ(ExecutePlan(BuildSyncPlan(scan.results, a, b), nullptr).failedCount, 0ull);
+    CHECK(ReadAll(dst) == "replacement");
+});
+
+TEST("safety: deletion never retries a recreated child during ancestor cleanup", [] {
+    const auto a = MakeTempDir(), b = MakeTempDir();
+    CHECK(fs::create_directory(b + L"\\dir"));
+    const auto file = b + L"\\dir\\item";
+    CHECK(WriteFileBytes(file, "old", 3));
+    const auto scan = RunScan(a, b, ScanMode::Size);
+    const auto plan = BuildSyncPlan(scan.results, a, b);
+    bool recreated = false;
+    const auto rep = ExecutePlan(plan, nullptr, [&](size_t, size_t, const std::wstring& rel) {
+        if (rel == L"dir") {
+            CHECK(!fs::exists(file));
+            recreated = WriteFileBytes(file, "recreated", 9);
+        }
+    });
+    CHECK(recreated);
+    CHECK_EQ(rep.skippedCount, 1ull);
+    CHECK(ReadAll(file) == "recreated");
+});
+
+TEST("safety: a junction replacing a parent or a leaf blocks writes", [] {
+    for (bool parent : {false, true}) {
+        const auto a = MakeTempDir(), b = MakeTempDir(), outside = MakeTempDir();
+        CHECK(fs::create_directory(a + L"\\dir"));
+        CHECK(fs::create_directory(b + L"\\dir"));
+        CHECK(WriteFileBytes(a + L"\\dir\\item", "copy", 4));
+        CHECK(WriteFileBytes(outside + L"\\item", "keep", 4));
+        const auto scan = RunScan(a, b, ScanMode::Size);
+        const auto link = b + (parent ? L"\\dir" : L"\\dir\\item");
+        if (parent) fs::rename(link, b + L"\\original");
+        std::wstring err;
+        CHECK(CreateLink(link, outside, ReparseKind::Junction, err));
+        const auto rep = ExecutePlan(BuildSyncPlan(scan.results, a, b), nullptr);
+        CHECK_EQ(rep.failedCount, 1ull);
+        CHECK(GetReparseKind(link, true) == ReparseKind::Junction);
+        CHECK(ReadAll(outside + L"\\item") == "keep");
+    }
+});
+
+TEST("safety: a queued directory replaced by a junction is never enumerated", [] {
+    const auto root = MakeTempDir(), outside = MakeTempDir();
+    CHECK(fs::create_directory(root + L"\\pending"));
+    CHECK(WriteFileBytes(outside + L"\\private", "x", 1));
+    std::vector<ScanError> errors;
+    bool followed = false;
+    Win32Enumerator enumerator;
+    const bool ok = enumerator.enumerate(root, [&](FileEntry&& e) {
+        if (e.relativePath == L"pending") {
+            fs::rename(root + L"\\pending", root + L"\\old");
+            std::wstring err;
+            CHECK(CreateLink(root + L"\\pending", outside, ReparseKind::Junction, err));
+        }
+        if (e.relativePath == L"pending\\private") followed = true;
+        return true;
+    }, [&](const ScanError& e) { errors.push_back(e); });
+    CHECK(!ok);
+    CHECK(!followed);
+    CHECK(!errors.empty() && errors.front().path == L"pending");
+});
+
+TEST("safety: a missing source root never validates an Extra deletion", [] {
+    const auto a = MakeTempDir(), b = MakeTempDir();
+    CHECK(fs::create_directory(a + L"\\src"));
+    CHECK(WriteFileBytes(b + L"\\item", "keep", 4));
+    const auto scan = RunScan(a + L"\\src", b, ScanMode::Size);
+    const auto plan = BuildSyncPlan(scan.results, a + L"\\src", b);
+    fs::rename(a + L"\\src", a + L"\\moved");
+    CHECK_EQ(ExecutePlan(plan, nullptr).failedCount, 1ull);
+    CHECK(ReadAll(b + L"\\item") == "keep");
+});
+
 TEST("sync-path: canonical rel resolves, attacks rejected", [] {
+    CHECK(ResolveWithinRoot(L"C:\\root", L"file:stream").empty());
+    CHECK(ResolveWithinRoot(L"C:\\root", std::wstring(L"item\0tail", 9)).empty());
     CHECK(ResolveWithinRoot(L"C:\\A", L"sub\\f.txt") == L"C:\\A\\sub\\f.txt");
     CHECK(ResolveWithinRoot(L"C:\\A", L"a/b") == L"C:\\A\\a\\b");
     CHECK(ResolveWithinRoot(L"C:\\A", L"") == L"");
@@ -100,7 +395,7 @@ TEST("sync-plan: mixed rows produce ordered actions and skips", [] {
     ResultSet rs;
     rs.problems.push_back(MakeRow(Status::Missing, L"new.txt", false, 100));
     rs.problems.push_back(MakeRow(Status::Missing, L"emptydir", true));
-    rs.problems.push_back(MakeRow(Status::Extra, L"old.txt"));
+    rs.problems.push_back(MakeRow(Status::Extra, L"old.txt", false, 0, 5));
     rs.problems.push_back(MakeRow(Status::Extra, L"exdir", true));
     rs.problems.push_back(MakeRow(Status::SizeMismatch, L"chg.txt", false, 50, 60));
     rs.problems.push_back(MakeMismatchRow(L"j", true, ReparseKind::Junction, true,
@@ -178,7 +473,7 @@ TEST("sync-plan: selection ancestors respect source claims in both directions", 
     // A -> B: the unselected Missing row proves "mix" exists on the source
     // side, so deleting dir/drop.txt must not schedule the parent dir.
     ResultSet ab;
-    ab.problems.push_back(MakeRow(Status::Extra, L"mix\\drop.txt"));
+    ab.problems.push_back(MakeRow(Status::Extra, L"mix\\drop.txt", false, 0, 1));
     ab.problems.push_back(MakeRow(Status::Missing, L"mix\\keep.txt", false, 1));
     const SyncPlan pab =
         BuildSelectionPlan(ab, {L"mix\\drop.txt"}, L"C:\\A", L"C:\\B", /*toA=*/false);
@@ -204,7 +499,7 @@ TEST("sync-exec: selection plan preserves unselected extras in a shared dir", []
     CHECK(WriteFileBytes(a + L"\\only_a.txt", "a", 1));
 
     ResultSet rs;
-    rs.problems.push_back(MakeRow(Status::Extra, L"dir\\drop.txt"));
+    rs.problems.push_back(MakeRow(Status::Extra, L"dir\\drop.txt", false, 0, 1));
     rs.problems.push_back(MakeRow(Status::Extra, L"dir\\keep.txt"));
     rs.problems.push_back(MakeRow(Status::Missing, L"only_a.txt", false, 1));
     const SyncPlan plan =
@@ -235,7 +530,7 @@ TEST("sync-e2e: selective A->B delete keeps an unselected identical sibling", []
     CHECK(WriteFileBytes(b + L"\\dir\\drop.txt", "x", 1));
 
     ResultSet rs;
-    rs.problems.push_back(MakeRow(Status::Extra, L"dir\\drop.txt"));
+    rs.problems.push_back(MakeRow(Status::Extra, L"dir\\drop.txt", false, 0, 1));
     // No row for dir\\identical.txt: identical files are counters, not problems.
     const SyncPlan plan =
         BuildSelectionPlan(rs, {L"dir\\drop.txt"}, a, b, /*toA=*/false);
@@ -368,12 +663,27 @@ TEST("sync-plan: selection matching and source claims are case-insensitive", [] 
     // The ancestor delete would be scheduled for "mix", but the unselected
     // Missing row (differently cased) claims it on the source side.
     ResultSet rs2;
-    rs2.problems.push_back(MakeRow(Status::Extra, L"mix\\drop.txt"));
+    rs2.problems.push_back(MakeRow(Status::Extra, L"mix\\drop.txt", false, 0, 1));
     rs2.problems.push_back(MakeRow(Status::Missing, L"MIX\\keep.txt", false, 1));
     const SyncPlan p2 =
         BuildSelectionPlan(rs2, {L"mix\\drop.txt"}, L"C:\\A", L"C:\\B", /*toA=*/false);
     CHECK_EQ(p2.actions.size(), 1ull);
     CHECK(p2.actions[0].op == SyncOp::FileDelete);
+});
+
+TEST("sync-plan: explicit group deletion skips incompatible rows without ancestor cleanup", [] {
+    const FileResult first = MakeRow(Status::Extra, L"one\\a.txt");
+    const FileResult second = MakeRow(Status::Extra, L"two\\b.txt");
+    const FileResult missing = MakeRow(Status::Missing, L"missing.txt");
+    const SyncPlan plan = BuildManualSelectionPlan({&first, &second, &missing},
+                                                   ManualOp::DeleteAtDst, L"C:\\A", L"C:\\B",
+                                                   false);
+    CHECK_EQ(plan.actions.size(), 2ull);
+    CHECK_EQ(plan.summary.deleteFiles, 2ull);
+    CHECK_EQ(plan.summary.deleteDirs, 0ull);
+    CHECK_EQ(plan.skipped.size(), 1ull);
+    CHECK(plan.actions[0].relativePath == first.relativePath);
+    CHECK(plan.actions[1].relativePath == second.relativePath);
 });
 
 TEST("sync-plan: single manual actions", [] {
@@ -421,9 +731,9 @@ TEST("sync-exec: full A->B plan converges trees", [] {
     rs.problems.push_back(MakeRow(Status::Missing, L"new.txt", false, 5));
     rs.problems.push_back(MakeRow(Status::Missing, L"sub\\deep.txt", false, 4));
     rs.problems.push_back(MakeRow(Status::Missing, L"emptydir", true));
-    rs.problems.push_back(MakeRow(Status::Extra, L"old.txt"));
-    rs.problems.push_back(MakeRow(Status::Extra, L"exdir\\x.txt"));
-    rs.problems.push_back(MakeRow(Status::Extra, L"shared\\extra2.txt"));
+    rs.problems.push_back(MakeRow(Status::Extra, L"old.txt", false, 0, 5));
+    rs.problems.push_back(MakeRow(Status::Extra, L"exdir\\x.txt", false, 0, 1));
+    rs.problems.push_back(MakeRow(Status::Extra, L"shared\\extra2.txt", false, 0, 2));
 
     const SyncPlan plan = BuildSyncPlan(rs, a, b);
     const SyncReport rep = ExecutePlan(plan, nullptr);
@@ -441,6 +751,47 @@ TEST("sync-exec: full A->B plan converges trees", [] {
     }
 });
 
+TEST("sync-exec: cancelling during staged digest preserves the original and cancels remaining actions", [] {
+    const std::wstring a = MakeTempDir();
+    const std::wstring b = MakeTempDir();
+    const std::string replacement(2 * 1024 * 1024, 'n');
+    const std::string original(replacement.size(), 'o');
+    CHECK(WriteFileBytes(a + L"\\replace.txt", replacement.data(), replacement.size()));
+    CHECK(WriteFileBytes(b + L"\\replace.txt", original.data(), original.size()));
+    CHECK(WriteFileBytes(a + L"\\later.txt", "later", 5));
+
+    auto replace = MakeRow(Status::ContentMismatch, L"replace.txt", false,
+                           replacement.size(), original.size());
+    replace.hasHashSource = hashing::Sha256Bytes(replacement.data(), replacement.size(),
+                                                replace.hashSource);
+    replace.hasHashDest = hashing::Sha256Bytes(original.data(), original.size(),
+                                              replace.hashDest);
+    CHECK(replace.hasHashSource && replace.hasHashDest);
+    ResultSet results;
+    results.problems = {replace, MakeRow(Status::Missing, L"later.txt", false, 5)};
+    const auto plan = BuildSyncPlan(results, a, b);
+    CHECK_EQ(plan.actions.size(), 2ull);
+    CHECK(plan.actions.front().relativePath == L"replace.txt");
+
+    std::atomic_bool cancel{false};
+    int chunks = 0;
+    const auto report = ExecutePlan(plan, &cancel, {}, [&] {
+        ++chunks;
+        cancel.store(true);
+    });
+    CHECK_EQ(chunks, 1);
+    CHECK(report.cancelled);
+    CHECK_EQ(report.doneCount, 0ull);
+    CHECK_EQ(report.failedCount, 0ull);
+    CHECK_EQ(report.items.size(), plan.actions.size());
+    for (const auto& item : report.items) CHECK(item.cancelled);
+    CHECK(ReadAll(b + L"\\replace.txt") == original);
+    CHECK(!fs::exists(b + L"\\later.txt"));
+    for (const auto& entry : fs::directory_iterator(b)) {
+        CHECK(entry.path().filename().wstring().find(L".bvtmp_") == std::wstring::npos);
+    }
+});
+
 TEST("sync-exec: replace preserves content and mtime, read-only deleted", [] {
     const std::wstring a = MakeTempDir();
     const std::wstring b = MakeTempDir();
@@ -452,7 +803,7 @@ TEST("sync-exec: replace preserves content and mtime, read-only deleted", [] {
 
     ResultSet rs;
     rs.problems.push_back(MakeRow(Status::ContentMismatch, L"c.txt", false, 10, 3));
-    rs.problems.push_back(MakeRow(Status::Extra, L"ro.txt"));
+    rs.problems.push_back(MakeRow(Status::Extra, L"ro.txt", false, 0, 4));
     const SyncReport rep = ExecutePlan(BuildSyncPlan(rs, a, b), nullptr);
     CHECK_EQ(rep.failedCount, 0ull);
     CHECK(ReadAll(b + L"\\c.txt") == "newcontent");
@@ -469,7 +820,7 @@ TEST("sync-exec: shared subdir blocks ancestor delete, extras still go", [] {
     CHECK(WriteFileBytes(b + L"\\mix\\drop.txt", "d", 1));
 
     ResultSet rs;
-    rs.problems.push_back(MakeRow(Status::Extra, L"mix\\drop.txt"));
+    rs.problems.push_back(MakeRow(Status::Extra, L"mix\\drop.txt", false, 0, 1));
     const SyncReport rep = ExecutePlan(BuildSyncPlan(rs, a, b), nullptr);
     CHECK(!fs::exists(b + L"\\mix\\drop.txt"));
     CHECK(ReadAll(b + L"\\mix\\keep.txt") == "k"); // preserved
@@ -532,7 +883,7 @@ TEST("sync-exec: locked file fails but the plan continues", [] {
     CHECK(hold != INVALID_HANDLE_VALUE);
     ResultSet rs;
     rs.problems.push_back(MakeRow(Status::Missing, L"new.txt", false, 5));
-    rs.problems.push_back(MakeRow(Status::Extra, L"locked.txt"));
+    rs.problems.push_back(MakeRow(Status::Extra, L"locked.txt", false, 0, 4));
     const SyncReport rep = ExecutePlan(BuildSyncPlan(rs, a, b), nullptr);
     CloseHandle(hold);
     CHECK_EQ(rep.failedCount, 1ull);
@@ -561,14 +912,34 @@ TEST("sync-exec: failed copy is reported, no target created", [] {
                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     CHECK(hold != INVALID_HANDLE_VALUE);
     // Exclusive source lock: CopyFileEx cannot read -> clear error, no target.
-    // (Direct copy by design: no temp file exists anymore.)
+    SyncAction action;
+    action.source = SyncEntry(false, ReparseKind::None, 4, 0);
     std::wstring err;
+    uint32_t winError = 0;
     const bool ok =
-        CopyFileDirect(a, a + L"\\src.txt", b, b + L"\\dst.txt", nullptr, err);
+        CopyFileStaged(a, a + L"\\src.txt", b, b + L"\\dst.txt", action, nullptr, err,
+                       &winError);
     CloseHandle(hold);
     CHECK(!ok);
+    CHECK(winError != ERROR_SUCCESS);
     CHECK(!err.empty());
     CHECK(!fs::exists(b + L"\\dst.txt"));
+});
+
+TEST("sync-copy: explicit error survives cleanup and distinguishes cancellation", [] {
+    const std::wstring a = MakeTempDir();
+    const std::wstring b = MakeTempDir();
+    SyncAction action;
+    std::wstring error;
+    uint32_t code = 0;
+    std::atomic_bool cancelled{false};
+    CHECK(!CopyFileStaged(a, a + L"\\missing", b, b + L"\\dst", action,
+                          &cancelled, error, &code));
+    CHECK_EQ(code, static_cast<uint32_t>(ERROR_INVALID_DATA));
+    cancelled.store(true);
+    CHECK(!CopyFileStaged(a, a + L"\\missing", b, b + L"\\dst", action,
+                          &cancelled, error, &code));
+    CHECK_EQ(code, static_cast<uint32_t>(ERROR_REQUEST_ABORTED));
 });
 
 TEST("sync-orchestrator: requestSync runs the plan on a worker", [] {
@@ -782,7 +1153,7 @@ TEST("sync-exec: A file over B empty and non-empty dir converges", [] {
         ResultSet rs;
         if (variant == 1) {
             CHECK(WriteFileBytes(b + L"\\foo\\stale.txt", "s", 1));
-            rs.problems.push_back(MakeRow(Status::Extra, L"foo\\stale.txt"));
+            rs.problems.push_back(MakeRow(Status::Extra, L"foo\\stale.txt", false, 0, 1));
         }
         rs.problems.push_back(MakeMismatchRow(L"foo", false, ReparseKind::None, true,
                                               ReparseKind::None, 7, 0));
@@ -841,7 +1212,7 @@ TEST("sync-exec: file/symlink transitions converge (or skip without rights)", []
         CHECK(WriteFileBytes(b + L"\\alias", "plain", 5));
         ResultSet rs;
         rs.problems.push_back(MakeMismatchRow(L"alias", false, ReparseKind::SymlinkFile,
-                                              false, ReparseKind::None));
+                                              false, ReparseKind::None, 0, 5));
         const SyncReport rep = ExecutePlan(BuildSyncPlan(rs, a, b), nullptr);
         CHECK_EQ(rep.failedCount, 0ull);
         CHECK(GetReparseKind(b + L"\\alias", false) == ReparseKind::SymlinkFile);
@@ -1062,25 +1433,16 @@ TEST("sync-mismatch-type: file-over-dir retires to identicalFiles", [] {
     CHECK_EQ(r.results.stats.identicalDirs, 0ull);
 });
 
-TEST("sync-exec: preset cancel stops a recursive DirDelete untouched", [] {
-    // Deterministic by construction: a pre-set flag exercises the exact same
-    // check points (loop top, per entry, pre-remove) and abort path as a
-    // mid-recursion cancel, without timing. Mid-tree timing cannot be tested
-    // deterministically without hooks, which this patch avoids on purpose.
+TEST("sync-exec: preset cancel leaves a directory tree untouched", [] {
     const std::wstring b = MakeTempDir();
     CHECK(fs::create_directories(b + L"\\tree\\sub"));
     CHECK(WriteFileBytes(b + L"\\tree\\a.txt", "a", 1));
     CHECK(WriteFileBytes(b + L"\\tree\\sub\\c.txt", "c", 1));
-    const std::wstring treeFolded = pathutil::FoldForCompare(L"tree");
-    const std::wstring aFolded = pathutil::FoldForCompare(L"tree\\a.txt");
-    const std::wstring cFolded = pathutil::FoldForCompare(L"tree\\sub\\c.txt");
-    const std::wstring subFolded = pathutil::FoldForCompare(L"tree\\sub");
     // Direct primitive level: nothing is deleted, cancelled is reported.
     {
         std::atomic_bool cancel{true};
         const DeleteDirOutcome o =
-            DeleteDirGuarded(b, b + L"\\tree", {treeFolded, aFolded, cFolded, subFolded},
-                             &cancel);
+            DeleteDirGuarded(b, b + L"\\tree", &cancel);
         CHECK(o.cancelled && !o.ok && !o.skipped);
         CHECK(ReadAll(b + L"\\tree\\a.txt") == "a");
         CHECK(ReadAll(b + L"\\tree\\sub\\c.txt") == "c");

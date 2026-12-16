@@ -805,6 +805,11 @@ bv::ScanController controller(options.caseSensitive);
     if (!report.destinationOk) {
         std::wcout << L"\nATTENZIONE: la radice destinazione non e accessibile.\n";
     }
+    if (report.listingGaps) {
+        std::wcout << L"\nATTENZIONE: " << report.listingGaps
+                   << L" cartelle non leggibili: " << report.results.stats.suppressedUnderGaps
+                   << L" voci Missing/Extra escluse, sincronizzazione bloccata.\n";
+    }
     if (report.pathCollisions > 0) {
         std::wcout << L"ATTENZIONE: " << Group(report.pathCollisions)
                    << L" percorsi distinti coincidono dopo il case-fold (policy last-wins: "
@@ -831,6 +836,12 @@ bv::ScanController controller(options.caseSensitive);
         }
     }
 
+    if (!report.sourceOk || !report.destinationOk || !report.results.enumerationComplete)
+        return 2;
+    if ((!options.exportPath.empty() && !report.exportWritten) ||
+        (!options.snapshotOut.empty() && !report.snapshotWritten) ||
+        (!options.sessionOut.empty() && !report.sessionSaved))
+        return 3;
     return 0;
 }
 

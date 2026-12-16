@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <vector>
@@ -16,6 +17,7 @@ struct SyncActionResult {
     bool ok = false;
     bool skipped = false;   // safe no-op: shared content, already converged, ...
     bool cancelled = false; // user cancel or disk-full abort
+    uint32_t winError = 0;  // captured by the failing filesystem operation
     std::wstring message;   // details for failures / notable no-ops
 };
 
@@ -31,6 +33,8 @@ struct SyncReport {
 // (done, total, currentRel) progress callback, called on the worker thread.
 using SyncProgressFn = std::function<void(size_t, size_t, const std::wstring&)>;
 
+bool IsDiskFullCode(uint32_t code);
+
 // Executes every action in plan order on the calling thread (the orchestrator
 // runs this on its worker). Error policy: independent failures are collected
 // and execution continues; user cancel and disk-full stop the plan (remaining
@@ -38,7 +42,8 @@ using SyncProgressFn = std::function<void(size_t, size_t, const std::wstring&)>;
 // rollback). Starts with a free-space precheck: when the inbound bytes
 // clearly exceed the free space, nothing runs.
 SyncReport ExecutePlan(const SyncPlan& plan, const std::atomic_bool* cancel,
-                       const SyncProgressFn& onProgress = {});
+                        const SyncProgressFn& onProgress = {},
+                        const std::function<void()>& onStagedChunkHashed = {});
 
 } // namespace sync
 } // namespace bv

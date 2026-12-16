@@ -392,6 +392,7 @@ struct RecInfo {
     bool inUse = false;
     bool isDir = false;
     bool isReparse = false;
+    bool hasDataSize = false; // a known empty stream is different from missing metadata
     uint16_t seq = 0;
     FileRef baseRef;       // base record reference (@+32); rec==0 => base record
     uint64_t mtime = 0;         // last-write time from $FILE_NAME (offset +0x10)
@@ -550,15 +551,18 @@ void ParseRecord(const uint8_t* rec, size_t bufSize, RecInfo& out) {
                     out.mtime = nameMtime; // best-known last-write (last wins, as v1)
                 }
             }
-        } else if (type == kAttrData && !nonResident) { // resident $DATA
-            if (AttrNameOf(a, len).empty()) { // unnamed $DATA only (skip ADS)
+        } else if (type == kAttrData && a[9] == 0) { // unnamed $DATA only (skip ADS)
+            if (!nonResident) {
                 const uint32_t valueLen = *reinterpret_cast<const uint32_t*>(a + 16);
-                out.dataSize = valueLen; // content length
-            }
-        } else if (type == kAttrData && nonResident) { // non-resident $DATA
-            if (len >= 56 && AttrNameOf(a, len).empty()) { // unnamed $DATA only (skip ADS)
-                // real size lives at +0x30 (8 bytes)
+                const uint16_t valueOff = *reinterpret_cast<const uint16_t*>(a + 20);
+                if (valueOff >= 24 && valueOff <= len && valueLen <= len - valueOff) {
+                    out.dataSize = valueLen;
+                    out.hasDataSize = true;
+                }
+            } else if (len >= 64 && *reinterpret_cast<const int64_t*>(a + 16) == 0) {
+                // Only the first extent contains the logical size of the whole stream.
                 out.dataSize = *reinterpret_cast<const uint64_t*>(a + 48);
+                out.hasDataSize = true;
             }
         } else if (type == kAttrAttrList && !nonResident) { // resident $ATTRIBUTE_LIST
             const uint16_t valueOff = *reinterpret_cast<const uint16_t*>(a + 20);
@@ -917,6 +921,7 @@ void MergePassAFromRecord(std::vector<RecInfo>& recs, uint64_t recIndex,
 //     (parent.rec, parent.seq, namespace, name).
 //   * $STANDARD_INFORMATION -- standardMtime propagated with the SAME
 //     rule as Pass A (only when the base has none yet).
+//   * unnamed $DATA -- logical size from the resident value or first extent.
 //
 // Pass A + Pass B dedup: when Pass A already merged a name from an extension,
 // Pass B re-encounters the same extension via the $ATTRIBUTE_LIST and the
@@ -988,6 +993,12 @@ void MergePassBFromList(std::vector<RecInfo>& recs, uint64_t recIndex, RecInfo& 
             if (r.standardMtime == 0 && src.standardMtime != 0) {
                 r.standardMtime = src.standardMtime;
             }
+        } else if (e.type == kAttrData && e.name.empty() && e.lowestVcn == 0 &&
+                   !r.hasDataSize && src.hasDataSize &&
+                   src.baseRef.rec == recIndex && src.baseRef.seq == r.seq) {
+            r.dataSize = src.dataSize;
+            r.hasDataSize = true;
+            ++diag;
         }
     }
 }
@@ -1050,6 +1061,7 @@ MftEnumerator::SubtreeStatus MftEnumerator::EnumerateWin32Subtree(
             ScanError prefixed = e;
             prefixed.path = pathutil::JoinRel(relPrefix, e.path);
             if (prefixed.path.empty()) prefixed.path = relPrefix;
+            prefixed.subtreeOnly = false; // MFT coverage outside fallback is not proven
             onError(prefixed);
         }
     };
@@ -1061,7 +1073,7 @@ MftEnumerator::SubtreeStatus MftEnumerator::EnumerateWin32Subtree(
         }
     };
 
-    Win32Enumerator win32;
+    Win32Enumerator win32(/*allowReparseRoot=*/false);
     // The fallback subtree reports `listSeconds` through the same sink with
     // scan-root-relative keys (relPrefix = this directory).
     win32.setDirListSink(dirSink, relPrefix);
@@ -1290,8 +1302,17 @@ bool MftEnumerator::enumerate(const std::wstring& root,
     // Root directory file reference (record + sequence) from Win32.
     HANDLE hRoot = CreateFileW(pathutil::AddLongPathPrefix(normRoot).c_str(), 0,
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                               nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+                               nullptr, OPEN_EXISTING,
+                               FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                               nullptr);
     if (hRoot == INVALID_HANDLE_VALUE) { BVDBG("mft[2] cannot open root\\n"); return false; }
+    BY_HANDLE_FILE_INFORMATION rootAttributes{};
+    if (!GetFileInformationByHandle(hRoot, &rootAttributes) ||
+        !(rootAttributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        (rootAttributes.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        CloseHandle(hRoot);
+        return false; // Let Win32 resolve a user-selected junction or mount point.
+    }
     uint64_t rootRefWin = 0;
     {
         FILE_ID_INFO fid = {};
@@ -1462,10 +1483,9 @@ const uint64_t segSize = vd.BytesPerFileRecordSegment;
     // $I30 index" on a perfectly valid volume. Reassemble the $I30 pieces into
     // the base record's RecInfo here (the Pass A base-record-reference merge is
     // the order-independent fallback when the list itself is unreadable).
-    // Pass B also recovers $FILE_NAME and $STANDARD_INFORMATION from extension
-    // records when Pass A's streaming merge could not fire (extension record
-    // number < base record number). This makes Pass B a true order-independent
-    // safety net for all merged attributes, not just $I30.
+    // Pass B recovers the unnamed $DATA size from extension records. It also
+    // recovers $FILE_NAME and $STANDARD_INFORMATION when the extension came
+    // before its base and Pass A could not merge it.
     const uint64_t passBT0 = prof ? MftNow() : 0;
     for (uint64_t i = 0; i < nRecords; ++i) {
         if (cancelledNow()) {
@@ -1639,7 +1659,7 @@ const uint64_t segSize = vd.BytesPerFileRecordSegment;
 
             FileEntry e;
             e.relativePath = childRel;
-            e.size = cRec.isDir ? 0 : (cRec.dataSize ? cRec.dataSize : 0);
+            e.size = cRec.isDir ? 0 : cRec.dataSize;
             // Prefer the $STANDARD_INFORMATION modified time (the timestamp
             // GetFileInformationByHandle() reports during content hashing); fall
             // back to the $FILE_NAME timestamp when SI is missing/unreadable.
@@ -1648,6 +1668,24 @@ const uint64_t segSize = vd.BytesPerFileRecordSegment;
             e.attributes = (cRec.isDir ? FILE_ATTRIBUTE_DIRECTORY : 0) |
                            (cRec.isReparse ? FILE_ATTRIBUTE_REPARSE_POINT : 0);
             e.isDirectory = cRec.isDir;
+            if (!cRec.isDir && !cRec.isReparse && !cRec.hasDataSize) {
+                // An unreadable attribute list must not turn a nonempty file
+                // into a zero-byte entry (and authorize a false sync action).
+                const auto abs = pathutil::AddLongPathPrefix(
+                    pathutil::MakeAbsolute(normRoot, childRel));
+                WIN32_FILE_ATTRIBUTE_DATA data{};
+                if (!GetFileAttributesExW(abs.c_str(), GetFileExInfoStandard, &data) ||
+                    (data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+                    const auto reason =
+                        L"dimensione del file non disponibile (MFT e Win32): " + childRel;
+                    ReportIncomplete(onError, incomplete, dirRel, reason.c_str(), cr);
+                    continue;
+                }
+                e.size = (static_cast<uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+                e.lastWriteTime = (static_cast<uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32) |
+                                   data.ftLastWriteTime.dwLowDateTime;
+                e.attributes = data.dwFileAttributes;
+            }
             // Same link normalization as the Win32 backend (see
             // ResolveLinkEntry): absolute path from the normalized root.
             if (cRec.isReparse) {
@@ -1800,6 +1838,7 @@ MftEnumerator::MftParseResult MftEnumerator::ParseRecordForTest(
     r.inUse = info.inUse;
     r.isDir = info.isDir;
     r.dataSize = info.dataSize;
+    r.hasDataSize = info.hasDataSize;
     r.mtime = info.mtime;
     r.standardMtime = info.standardMtime;
     r.lastWriteTime = info.standardMtime ? info.standardMtime : info.mtime;
@@ -1839,6 +1878,8 @@ MftEnumerator::MergedRecordInfo MftEnumerator::MergeRecordForTest(
     result.inUse = m.inUse;
     result.mtime = m.mtime;
     result.standardMtime = m.standardMtime;
+    result.dataSize = m.dataSize;
+    result.hasDataSize = m.hasDataSize;
     result.names.reserve(m.names.size());
     for (const auto& n : m.names) {
         MergedNameInfo mn;
