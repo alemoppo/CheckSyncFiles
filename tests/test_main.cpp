@@ -5270,6 +5270,11 @@ TEST("orchestrator: pause saves and arms a session with automatic checkpoints of
     CHECK(paused.resumeFile == base);
     CHECK(paused.lastSessionSaved);
     CHECK(std::filesystem::is_empty(working));
+    orch.clearResume();
+    const auto cleared = orch.snapshot();
+    CHECK(!cleared.useResume);
+    CHECK(cleared.source == src);
+    CHECK(cleared.dest == dst);
 
     bv::session::ScanSession session;
     const auto loaded = bv::session::LoadSession(base, session);

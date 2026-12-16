@@ -836,6 +836,12 @@ bv::ScanController controller(options.caseSensitive);
         }
     }
 
+    if (!report.sourceOk || !report.destinationOk || !report.results.enumerationComplete)
+        return 2;
+    if ((!options.exportPath.empty() && !report.exportWritten) ||
+        (!options.snapshotOut.empty() && !report.snapshotWritten) ||
+        (!options.sessionOut.empty() && !report.sessionSaved))
+        return 3;
     return 0;
 }
 

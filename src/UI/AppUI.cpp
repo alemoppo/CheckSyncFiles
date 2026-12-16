@@ -1126,6 +1126,8 @@ void AppUI::processEvents() {
                     }
                     dirty_ = true;
                 }
+                // Recover a release that happened outside the window or in a dialog.
+                if (!(ev.motion.state & SDL_BUTTON_LMASK)) fieldDrag_ = false;
                 if (fieldDrag_) { // drag extends the field selection (anchor held)
                     const bv::ScanOrchestrator::UiSnapshot dgs = orch_.snapshot();
                     const Layout dgl = ComputeLayout(winW_, winH_);
@@ -1145,6 +1147,7 @@ void AppUI::processEvents() {
                 if (ev.button.button == SDL_BUTTON_RIGHT) {
                     OnRightClick(static_cast<int>(ev.button.x), static_cast<int>(ev.button.y));
                 } else if (ev.button.button == SDL_BUTTON_LEFT) {
+                    fieldDrag_ = false; // only a new press inside a field can start a drag
                     // M4: repaint so a click-suppressed tooltip disappears.
                     dirty_ = true;
                     if (ctxOpen_) {
@@ -1156,6 +1159,7 @@ void AppUI::processEvents() {
                 }
                 break;
             case SDL_EVENT_MOUSE_BUTTON_UP:
+                if (ev.button.button == SDL_BUTTON_LEFT) fieldDrag_ = false;
                 scrollbarDragging_ = false;
                 hDragging_ = false;
                 sliderDragging_ = false;
@@ -1165,8 +1169,10 @@ void AppUI::processEvents() {
                 mouseInside_ = true;
                 dirty_ = true;
                 break;
-            case SDL_EVENT_WINDOW_MOUSE_LEAVE:
             case SDL_EVENT_WINDOW_FOCUS_LOST:
+                fieldDrag_ = false;
+                [[fallthrough]];
+            case SDL_EVENT_WINDOW_MOUSE_LEAVE:
                 // M4: cursor outside the window (or window unfocused, e.g.
                 // alt-tab): drop hover/tooltip state so nothing stays pending
                 // or drawn, and stop the busy tooltip repaint.

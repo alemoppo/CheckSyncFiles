@@ -227,13 +227,21 @@ bool ReadAll(const std::wstring& path, std::string& out, std::wstring& error) {
 }
 
 // Ask Windows to persist the file before publishing its name.
-bool FlushToDisk(const std::wstring& path) {
+bool FlushToDisk(const std::wstring& path, std::wstring& error) {
     HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    const bool ok = FlushFileBuffers(h) != FALSE;
-    CloseHandle(h);
-    return ok;
+    DWORD code;
+    if (h == INVALID_HANDLE_VALUE) {
+        code = GetLastError();
+    } else {
+        const bool ok = FlushFileBuffers(h) != FALSE;
+        code = ok ? ERROR_SUCCESS : GetLastError();
+        CloseHandle(h);
+        if (ok) return true;
+    }
+    error = L"scrittura su disco non confermata (codice Windows " + std::to_wstring(code) +
+            L"): " + path;
+    return false;
 }
 
 bool WriteAtomic(const std::wstring& finalPath, const std::string& bytes,
@@ -248,17 +256,19 @@ bool WriteAtomic(const std::wstring& finalPath, const std::string& bytes,
             return false;
         }
         f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-        f.flush();
+        f.close();
         if (!f) {
             error = L"write failed: " + tmp;
-            f.close();
             if (exclusive) DeleteFileW(tmp.c_str());
             return false;
         }
     }
-    const bool flushed = FlushToDisk(tmp);
+    if (!FlushToDisk(tmp, error)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
     if (exclusive) {
-        if (flushed && MoveFileExW(tmp.c_str(), finalPath.c_str(), MOVEFILE_WRITE_THROUGH))
+        if (MoveFileExW(tmp.c_str(), finalPath.c_str(), MOVEFILE_WRITE_THROUGH))
             return true;
         DeleteFileW(tmp.c_str());
         error = L"impossibile pubblicare il file: " + finalPath;
@@ -784,8 +794,16 @@ bool CopySession(const std::wstring& from, const std::wstring& to, std::wstring&
         return false;
     }
     std::error_code ec;
-    if (fs::file_size(fs::path(tmp), ec) != bytes || ec || !FlushToDisk(tmp) ||
-        !MoveFileExW(tmp.c_str(), journal.c_str(), MOVEFILE_WRITE_THROUGH)) {
+    if (fs::file_size(fs::path(tmp), ec) != bytes || ec) {
+        DeleteFileW(tmp.c_str());
+        error = L"dimensione del journal copiato non valida: " + journal;
+        return false;
+    }
+    if (!FlushToDisk(tmp, error)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    if (!MoveFileExW(tmp.c_str(), journal.c_str(), MOVEFILE_WRITE_THROUGH)) {
         DeleteFileW(tmp.c_str());
         error = L"impossibile pubblicare il journal (verificare spazio e nome): " + journal;
         return false;
@@ -814,10 +832,11 @@ bool AppendJournal(const std::wstring& basePath, const ScanSession& contextSessi
     const std::wstring jpath = JournalPath(basePath);
     std::error_code ec;
     const uint64_t actualSize = fs::file_size(fs::path(jpath), ec);
+    const bool missing = ec == std::errc::no_such_file_or_directory;
     if (ec) {
         // A missing journal is coherent only when nothing was ever declared.
-        if (declRecords != 0 || declBytes != 0 || !addition.empty()) {
-            error = L"append: journal file missing";
+        if (!missing || declRecords != 0 || declBytes != 0 || !addition.empty()) {
+            error = L"impossibile verificare il journal: " + jpath;
             return false;
         }
     } else if (actualSize < declBytes) {
@@ -865,13 +884,13 @@ bool AppendJournal(const std::wstring& basePath, const ScanSession& contextSessi
             return false;
         }
         f.write(addition.data(), static_cast<std::streamsize>(addition.size()));
-        f.flush();
+        f.close();
         if (!f) {
             error = L"journal append failed: " + jpath;
             return false;
         }
     }
-    FlushToDisk(jpath);
+    if (!missing && !FlushToDisk(jpath, error)) return false;
     // Continue the stored CRC without re-reading the old bytes: Final ^
     // 0xFFFFFFFF restores the internal CRC state (see the CRC32 test).
     const uint64_t newRecords = declRecords + entries.size();

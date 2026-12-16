@@ -1167,9 +1167,17 @@ void ScanOrchestrator::workerThread(ScanOptions options, bool temporaryJournal,
             paused_ = !report.checkpointAborted && cancel_.load();
             useSnapshot_ = !options.compareFrom.empty();
             snapshotFile_ = options.compareFrom;
-            source_ = options.source;
-            dest_ = options.destination;
-            sourcePrefilled_ = destPrefilled_ = true;
+            // Paths restored from the run are session-owned only if they
+            // replace the current input. Preserve the provenance of paths
+            // that the user had already supplied for this run.
+            if (source_ != options.source) {
+                source_ = options.source;
+                sourcePrefilled_ = true;
+            }
+            if (dest_ != options.destination) {
+                dest_ = options.destination;
+                destPrefilled_ = true;
+            }
             backend_ = options.backend;
             verifyPercent_ = report.modeUsed == ScanMode::Size ? 0 : report.verify.percentRequested;
             verifyPattern_ = report.verify.pattern;

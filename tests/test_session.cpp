@@ -928,6 +928,29 @@ TEST("session: peek and load agree on a corrupt header", [] {
     CHECK(po.detail == o.detail);
 });
 
+TEST("session: cannot publish an updated context if the journal cannot be flushed", [] {
+    TempDir tmp;
+    const std::wstring base = tmp.path + L"\\sess";
+    ScanSession saved = MakeRichSession();
+    std::wstring error;
+    CHECK(SaveSession(base, saved, error));
+    const auto contextBefore = ReadRawBytes(ContextPath(base));
+
+    // Let file_size succeed, but prevent reopening with GENERIC_WRITE for
+    // FlushFileBuffers. No rows need writing before the flush in this case.
+    const HANDLE reader = CreateFileW(JournalPath(base).c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                      nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(reader != INVALID_HANDLE_VALUE);
+    ScanSession updated = saved;
+    ++updated.checkpoint.seq;
+    const bool appended = AppendJournal(base, updated, {}, error);
+    CloseHandle(reader);
+    CHECK(!appended);
+    CHECK(error.find(JournalPath(base)) != std::wstring::npos);
+    CHECK(ReadRawBytes(ContextPath(base)) == contextBefore);
+    CHECK(AppendJournal(base, updated, {}, error));
+});
+
 TEST("session: empty append without orphans keeps a coherent trailer", [] {
     TempDir tmp;
     const std::wstring base = tmp.path + L"\\sess";

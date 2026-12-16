@@ -467,8 +467,12 @@ bv_cli --source <path> --dest <path> [--mode presence|size|content]
         [--snapshot-out <file>] [--compare <snapshot>] [--hash-cache <file>]
         [--session-out <base>] [--resume <base>]
         [--checkpoint-rows <N>] [--checkpoint-secs <N>]
-        [--export <file>] [--export-format csv|json] [--help]
+         [--export <file>] [--export-format csv|json] [--help]
 ```
+
+Exit codes: `0` for a completed run (comparison differences are reported in the results),
+`1` for invalid command-line arguments, `2` for an incomplete scan and `3` for failure to
+write a requested export, snapshot or session after a completed scan.
 
 Sessions use schema 2 to record file versions for Content verification.
 Schema 1 sessions still load, and Content verdicts without the required
