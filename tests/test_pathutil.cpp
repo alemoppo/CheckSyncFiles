@@ -1,5 +1,3 @@
-// PathUtil unit tests (split out of the former monolithic test_main.cpp).
-
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -48,11 +46,13 @@
 #include "Profiling/HashProfile.h"
 #include "ScanController.h"
 #include "ScanOrchestrator.h"
+#include "Session/SessionStore.h"
 #include "TestHarness.h"
-#include "TestHelpers.h"
 #include "TestTree.h"
 #include "Threading/ThreadPool.h"
 #include "Util/StrictNumbers.h"
+
+#include "TestHelpers.h"
 
 namespace fs = std::filesystem;
 using namespace bv;
@@ -90,10 +90,58 @@ TEST("pathutil: join and make absolute", [] {
     CHECK(MakeAbsolute(L"D:\\root", L"x\\y") == L"D:\\root\\x\\y");
 });
 
+TEST("pathutil: canonical containment and same-root identity", [] {
+    using bv::pathutil::CanonicalForCompare;
+    using bv::pathutil::FoldForCompare;
+    using bv::pathutil::IsAtOrBelow;
+    using bv::pathutil::SameRoot;
+    const std::wstring dir = MakeTempDir();
+    const std::wstring child = dir + L"\\missing\\leaf";
+    CHECK(!CanonicalForCompare(dir).empty());
+    CHECK(!CanonicalForCompare(child).empty());
+    CHECK(FoldForCompare(CanonicalForCompare(dir)) ==
+          FoldForCompare(CanonicalForCompare(dir + L"\\.")));
+    CHECK(IsAtOrBelow(child, dir));
+    CHECK(IsAtOrBelow(dir, dir + L"\\"));
+    CHECK(!IsAtOrBelow(dir, child));
+    CHECK(!IsAtOrBelow(dir + L"2", dir));
+    CHECK(!IsAtOrBelow(L"", dir));
+    CHECK(!IsAtOrBelow(dir, L""));
+    CHECK(SameRoot(dir, dir + L"\\"));
+    CHECK(!SameRoot(dir, child));
+});
+
 TEST("pathutil: case folding is ASCII + invariant", [] {
     using bv::pathutil::FoldForCompare;
     CHECK(FoldForCompare(L"Foto") == L"FOTO");
     CHECK(FoldForCompare(L"foto") == L"FOTO");
     CHECK(FoldForCompare(L"FoTo\\a.JpG") == L"FOTO\\A.JPG");
     CHECK(FoldForCompare(L"") == L"");
+});
+
+TEST("pathutil: session base name is prefix + timestamp without extension", [] {
+    using bv::pathutil::MakeSessionBaseName;
+    using bv::pathutil::MakeSessionBaseNameNow;
+    using bv::pathutil::SanitizeFilePrefix;
+    CHECK(SanitizeFilePrefix(L"D:\\Backup", 7) == L"D_Back");
+    CHECK(SanitizeFilePrefix(L"", 7) == L"backup");
+    CHECK(MakeSessionBaseName(L"D:\\Backup", 27, 9, 2026, 14, 5) ==
+          L"D_Back_27_09_2026_14_05");
+    CHECK(MakeSessionBaseName(L"", 1, 2, 2026, 3, 4) == L"backup_01_02_2026_03_04");
+    // No extension and no forbidden filename characters survive.
+    const std::wstring now = MakeSessionBaseNameNow(L"D:\\My|Docs*");
+    CHECK(!now.empty());
+    for (wchar_t c : now) {
+        CHECK(c != L'<');
+        CHECK(c != L'>');
+        CHECK(c != L':');
+        CHECK(c != L'"');
+        CHECK(c != L'/');
+        CHECK(c != L'\\');
+        CHECK(c != L'|');
+        CHECK(c != L'?');
+        CHECK(c != L'*');
+        CHECK(c != L' ');
+        CHECK(c != L'.'); // no extension separator in a session base
+    }
 });

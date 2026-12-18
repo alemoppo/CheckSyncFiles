@@ -1,6 +1,6 @@
 #include "Export/CsvExporter.h"
 
-#include <fstream>
+#include "Filesystem/AtomicOutput.h"
 #include <string>
 
 #include "Export/ExportUtil.h"
@@ -10,8 +10,8 @@ namespace bv {
 namespace exporting {
 
 bool WriteCsv(const std::wstring& filePath, const ResultSet& result, std::wstring& error) {
-    std::ofstream out(pathutil::AddLongPathPrefix(filePath).c_str(),
-                      std::ios::binary | std::ios::out | std::ios::trunc);
+    AtomicOutput output(filePath);
+    auto& out = output.stream;
     if (!out) {
         error = L"impossibile creare il file di esportazione: " + filePath;
         return false;
@@ -35,13 +35,7 @@ bool WriteCsv(const std::wstring& filePath, const ResultSet& result, std::wstrin
         }
     }
 
-    out.flush();
-    if (!out.good()) {
-        error = L"errore di scrittura durante l'esportazione CSV: " + filePath;
-        return false;
-    }
-    error.clear();
-    return true;
+    return output.commit(error);
 }
 
 } // namespace exporting

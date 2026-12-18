@@ -1,8 +1,3 @@
-// MFT back-end tests: volume scans, equivalence matrix, $ATTRIBUTE_LIST
-// parser, merge passes, Win32 fallback, ParseRecord ADS filtering and
-// lastWriteTime source (split out of the former monolithic test_main.cpp).
-
-// (Preamble identical to the other test TUs: full include set for safety.)
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -51,11 +46,13 @@
 #include "Profiling/HashProfile.h"
 #include "ScanController.h"
 #include "ScanOrchestrator.h"
+#include "Session/SessionStore.h"
 #include "TestHarness.h"
-#include "TestHelpers.h"
 #include "TestTree.h"
 #include "Threading/ThreadPool.h"
 #include "Util/StrictNumbers.h"
+
+#include "TestHelpers.h"
 
 namespace fs = std::filesystem;
 using namespace bv;
@@ -71,7 +68,30 @@ TEST("mft: IsSupported is true on NTFS roots", [] {
     CHECK(MftEnumerator::IsSupported(dir));
 });
 
+// A parser failure must not be confused with lack of raw volume access.
+static bool CanReadTestVolume() {
+    const auto root = fs::temp_directory_path().root_name().wstring();
+    if (root.size() != 2 || root[1] != L':') {
+        test::Skip("temporary directory is not on a local drive");
+        return false;
+    }
+    HANDLE h = CreateFileW((L"\\\\.\\" + root).c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        const DWORD code = GetLastError();
+        if (code == ERROR_ACCESS_DENIED || code == ERROR_PRIVILEGE_NOT_HELD)
+            test::Skip("raw volume access denied; run elevated");
+        else
+            test::ReportFailure(__FILE__, __LINE__, "opening test volume: " + std::to_string(code));
+        return false;
+    }
+    CloseHandle(h);
+    return true;
+}
+
 TEST("mft: enumeration matches Win32 (needs admin, else skipped)", [] {
+    if (!CanReadTestVolume()) return;
     const auto dir = MakeTempDir();
     testgen::CreateStressTree(dir, 300); // 3 dirs x 100 files
 
@@ -92,11 +112,8 @@ TEST("mft: enumeration matches Win32 (needs admin, else skipped)", [] {
             dir, [&](FileEntry&& e) { mftPaths.push_back(e.relativePath); return true; },
             [](const ScanError&) {});
     }
-    if (!mftOk) {
-        // Not elevated: back-end unavailable, MFT falls back to Win32 by design.
-        std::cout << "  (mft non disponibile: processo non elevato, test saltato)\n";
-        return;
-    }
+    CHECK(mftOk);
+    if (!mftOk) return;
 
     CHECK_EQ(winPaths.size(), mftPaths.size());
     if (winPaths.size() == mftPaths.size()) {
@@ -160,16 +177,11 @@ size_t CompareMftVsWin(const std::wstring& label, RefSet& win, RefSet& mft) {
 } // namespace
 
 TEST("mft: controlled equivalence matrix (needs admin, else skipped)", [] {
-    bool any = false;
+    if (!CanReadTestVolume()) return;
     const auto checkRoot = [&](const std::wstring& label, const std::wstring& root) {
         RefSet win, mft;
-        if (!EnumerateSet(root, false, win)) return;   // win32 must always work
-        const bool mftOk = EnumerateSet(root, true, mft);
-        if (!mftOk) {
-            std::wcout << L"  [" << label << L"] mft non disponibile (processo non elevato?)\n";
-            return;
-        }
-        any = true;
+        CHECK(EnumerateSet(root, false, win));
+        CHECK(EnumerateSet(root, true, mft));
         const size_t diffs = CompareMftVsWin(label, win, mft);
         CHECK_MSG(diffs == 0, "mft vs win32 have differences");
     };
@@ -237,10 +249,18 @@ TEST("mft: controlled equivalence matrix (needs admin, else skipped)", [] {
         testgen::CreateStressTree(dir, 800);
         checkRoot(L"reuse-800", dir);
     }
-    (void)any;
 });
 
+// ---------------------------------------------------------------------------
+// Audit Issue 1 regression: a directory whose $I30 spills past the inline
+// $INDEX_ROOT must be read from its $INDEX_ALLOCATION leaf blocks (INDX, with
+// the USA multi-sector fixup undone before parsing). When elevated, the test
+// asserts MFT == Win32 AND that at least one allocation block was actually
+// parsed (BV_MFT_DEBUG_FILE ground-truth counter). Not elevated: skipped.
+// The diagnostic is opt-in and the scan itself must succeed with or without it.
+
 TEST("mft: large directory reads $INDEX_ALLOCATION blocks (needs admin)", [] {
+    if (!CanReadTestVolume()) return;
     const auto dir = MakeTempDir();
     const std::wstring big = dir + L"\\bigdir";
     fs::create_directories(big);
@@ -262,10 +282,8 @@ TEST("mft: large directory reads $INDEX_ALLOCATION blocks (needs admin)", [] {
     RefSet mft;
     const bool mftOk = EnumerateSet(dir, true, mft);
     SetEnvironmentVariableW(L"BV_MFT_DEBUG_FILE", nullptr);
-    if (!mftOk) {
-        std::wcout << L"  mft non disponibile (processo non elevato), test saltato\n";
-        return;
-    }
+    CHECK(mftOk);
+    if (!mftOk) return;
 
     const size_t diffs = CompareMftVsWin(L"large-indx", win, mft);
     CHECK_MSG(diffs == 0, "mft vs win32 differ on large directory");
@@ -391,6 +409,7 @@ TEST("mft: $INDEX_ALLOCATION piece dedupe by VCN range (synthetic)", [] {
 });
 
 TEST("mft: directory index reassembly across growth and shrink (portable)", [] {
+    if (!CanReadTestVolume()) return;
     // Reproduce the closest structure Windows can create: a directory whose
     // index outgrew the resident $INDEX_ROOT (leaf blocks) and was later
     // shrunk -- the same history as the audited APPUNTI 2019 directory, minus
@@ -421,10 +440,8 @@ TEST("mft: directory index reassembly across growth and shrink (portable)", [] {
     CHECK(EnumerateSet(dir, false, win));
     RefSet mft;
     const bool mftOk = EnumerateSet(dir, true, mft);
-    if (!mftOk) {
-        std::wcout << L"  mft non disponibile (processo non elevato), test saltato\n";
-        return;
-    }
+    CHECK(mftOk);
+    if (!mftOk) return;
     const size_t diffs = CompareMftVsWin(L"growth-shrink", win, mft);
     CHECK_MSG(diffs == 0, "mft vs win32 differ on growth/shrink directory");
 });
@@ -925,3 +942,1033 @@ std::map<uint64_t, std::vector<uint8_t>> BuildPassAThenBFixture() {
     records[base] = std::move(b);
     return records;
 }
+
+} // namespace
+
+TEST("mft: external $I30 via $ATTRIBUTE_LIST resolves children (in-memory fixture)", [] {
+    // Full production chain -- USA fixup, ParseRecord, Pass A base-record
+    // reference merge, Pass B $ATTRIBUTE_LIST merge, $I30 resolution, WIN32
+    // child name resolution -- on the audited layout. A regression in ANY merge
+    // step leaves the parser-only synthetic tests green but makes this fail.
+    auto records = BuildAuditedFixture();
+    std::vector<std::pair<std::wstring, uint64_t>> entries;
+    bool incomplete = false;
+    const bool resolved =
+        MftEnumerator::ResolveDirectoryForTest(records, 4609, entries, incomplete);
+    CHECK(resolved);
+    CHECK(!incomplete);
+    if (!resolved || incomplete) return; // nothing meaningful to assert past here
+    CHECK_EQ(entries.size(), 3u);
+    if (entries.size() != 3) return;
+    CHECK(entries[0].first == L"file1.txt");
+    CHECK_EQ(entries[0].second, 4610u);
+    CHECK(entries[1].first == L"file2.txt");
+    CHECK_EQ(entries[1].second, 4611u);
+    CHECK(entries[2].first == L"sub");
+    CHECK_EQ(entries[2].second, 4612u);
+
+    // Honesty rule: drop the extension record and the directory has no
+    // resolvable $I30 -- the seam must report incompleteness, never silence.
+    auto broken = BuildAuditedFixture();
+    broken.erase(4613);
+    std::vector<std::pair<std::wstring, uint64_t>> empty;
+    bool brokenIncomplete = false;
+    CHECK(!MftEnumerator::ResolveDirectoryForTest(broken, 4609, empty, brokenIncomplete));
+    CHECK(brokenIncomplete);
+    CHECK(empty.empty());
+});
+
+TEST("mft: $ATTRIBUTE_LIST external $INDEX_ALLOCATION [$I30] is merged", [] {
+    // The full $ATTRIBUTE_LIST -> external NON-RESIDENT $INDEX_ALLOCATION chain:
+    // base 4613 carries only the list; extension 4609 holds the (empty) root
+    // and the VCN-0 leaf, extension 4614 the VCN-1 leaf. The seam drives the
+    // SAME production merge (MergePassAFromRecord / MergePassBFromList) and the
+    // real index reconstruction (ReadIndexAllocationStream +
+    // ParseIndexAllocationData); all data is in memory, no volume access.
+    auto fx = BuildExternalIaFixture();
+    std::vector<std::pair<std::wstring, uint64_t>> entries;
+    bool incomplete = false;
+    size_t pieces = 999;
+    const bool resolved = MftEnumerator::ResolveDirectoryForTest(
+        fx.records, 4613, entries, incomplete, &fx.clusters, 4096, 512, &pieces);
+    CHECK(resolved);
+    CHECK(!incomplete);
+    if (!resolved || incomplete) return;
+    // Dedupe observable: VCN 0 is referenced TWICE in the list (and VCN 1 once
+    // by Pass A) -- yet only ONE piece per VCN range reaches the stream, so
+    // exactly two distinct pieces are merged.
+    CHECK_EQ(pieces, 2u);
+    // Every child from both leaf blocks is present exactly once: VCN 0
+    // contributed file1/file2, VCN 1 file3/file4. The merged pieces arrive in
+    // NON-VCN order (Pass A runs before Pass B, so VCN 1 is pushed first), so
+    // the reassembly is only complete if the stream is rebuilt by lowestVcn --
+    // never by record/list order and never just the first piece.
+    CHECK_EQ(entries.size(), 4u);
+    if (entries.size() != 4) return;
+    CHECK(entries[0].first == L"file1.txt");
+    CHECK_EQ(entries[0].second, 4620u);
+    CHECK(entries[1].first == L"file2.txt");
+    CHECK_EQ(entries[1].second, 4621u);
+    CHECK(entries[2].first == L"file3.txt");
+    CHECK_EQ(entries[2].second, 4622u);
+    CHECK(entries[3].first == L"file4.txt");
+    CHECK_EQ(entries[3].second, 4623u);
+    // No child is emitted twice (a duplicated piece must not duplicate a child).
+    for (size_t i = 0; i < entries.size(); ++i) {
+        for (size_t j = i + 1; j < entries.size(); ++j) {
+            CHECK(entries[i].second != entries[j].second);
+        }
+    }
+});
+
+TEST("mft: $ATTRIBUTE_LIST referencing a bad extension is not silently complete", [] {
+    // A malformed follow must never yield a directory that LOOKS complete: the
+    // seam must report incompleteness. Two corruptions: a wrong sequence number
+    // and a reference to a nonexistent record. In both, the only $I30 source is
+    // extension 4609 BELOW the base (Pass A's ascending-order merge cannot reach
+    // it), so a rejected list entry leaves the directory with no readable $I30.
+    const auto baseWithList = [&](std::vector<uint8_t> list) {
+        std::map<uint64_t, std::vector<uint8_t>> records;
+        auto base = BuildFileRecord(4613, 1, 0x0003, 0);
+        AppendResidentAttr(base, 0x30, L"", BuildFileNameValue(4600, 1, L"EXT_IA_DIR", 1));
+        list.push_back(0);
+        AppendResidentAttr(base, 0x20, L"", list);
+        FinishRecord(base);
+        records[4613] = std::move(base);
+        auto ext = BuildFileRecord(4609, 1, 0x0003, 4613ull | (1ull << 48));
+        AppendResidentAttr(ext, 0x90, L"$I30", BuildEmptyIndexRootValue());
+        AppendNonResidentAttr(ext, 0xA0, L"$I30", 0, 0, 100, 4096);
+        FinishRecord(ext);
+        records[4609] = std::move(ext);
+        return records;
+    };
+
+    // Wrong sequence number on every $I30 entry: the follow rejects the piece
+    // (the live record's sequence 1 != the listed 2).
+    std::vector<uint8_t> wrongSeq;
+    PushAttrListEntry(wrongSeq, 0x90, L"$I30", 4609, 2, 0);
+    PushAttrListEntry(wrongSeq, 0xA0, L"$I30", 4609, 2, 0);
+    auto r1 = baseWithList(wrongSeq);
+    std::vector<std::pair<std::wstring, uint64_t>> e1;
+    bool inc1 = false;
+    CHECK(!MftEnumerator::ResolveDirectoryForTest(r1, 4613, e1, inc1));
+    CHECK(inc1);
+    CHECK(e1.empty());
+
+    // Nonexistent record: the follow must not guess at the missing piece.
+    std::vector<uint8_t> missing;
+    PushAttrListEntry(missing, 0x90, L"$I30", 4700, 1, 0);
+    PushAttrListEntry(missing, 0xA0, L"$I30", 4700, 1, 0);
+    auto r2 = baseWithList(missing);
+    std::vector<std::pair<std::wstring, uint64_t>> e2;
+    bool inc2 = false;
+    CHECK(!MftEnumerator::ResolveDirectoryForTest(r2, 4613, e2, inc2));
+    CHECK(inc2);
+    CHECK(e2.empty());
+});
+
+TEST("mft: per-directory Win32 fallback enumerates a subtree with prefixed paths", [] {
+    // The per-directory Win32 fallback seam drives Win32Enumerator on ONE
+    // directory and joins every emitted relative path with the directory's
+    // scan-root-relative prefix, so the subtree plugs into the same tree/flow
+    // the MFT walk builds. Real temp tree: no volume, no elevation required.
+    const std::wstring dir = MakeTempDir();
+    const std::wstring sub = dir + L"\\sub";
+    fs::create_directories(sub + L"\\deep");
+    CHECK(WriteFileBytes(dir + L"\\a.txt", "a", 1));
+    CHECK(WriteFileBytes(dir + L"\\b.bin", "bb", 2));
+    CHECK(WriteFileBytes(sub + L"\\c.txt", "ccc", 3));
+    CHECK(WriteFileBytes(sub + L"\\deep\\d.txt", "dddd", 4));
+
+    std::vector<std::wstring> rels;
+    std::vector<std::wstring> progPaths;
+    uint64_t fbFiles = 0;
+    uint64_t fbDirs = 0;
+    uint64_t fbBytes = 0;
+    const auto st = MftEnumerator::EnumerateWin32Subtree(
+        dir, L"fb", fbFiles, fbDirs, fbBytes,
+        [&](FileEntry&& e) {
+            rels.push_back(e.relativePath);
+            return true;
+        },
+        [](const ScanError&) {},
+        [&](uint64_t, uint64_t, uint64_t, const std::wstring& p) { progPaths.push_back(p); }, nullptr);
+    CHECK(st == MftEnumerator::SubtreeStatus::Ok);
+    CHECK_EQ(rels.size(), 6u);
+    if (rels.size() != 6) return;
+    CHECK_EQ(fbFiles, 4u);
+    CHECK_EQ(fbDirs, 2u);
+    CHECK_EQ(fbBytes, 10u); // 1+2+3+4 bytes of the four files
+    CHECK(std::find(rels.begin(), rels.end(), L"fb\\a.txt") != rels.end());
+    CHECK(std::find(rels.begin(), rels.end(), L"fb\\b.bin") != rels.end());
+    CHECK(std::find(rels.begin(), rels.end(), L"fb\\sub") != rels.end());
+    CHECK(std::find(rels.begin(), rels.end(), L"fb\\sub\\c.txt") != rels.end());
+    CHECK(std::find(rels.begin(), rels.end(), L"fb\\sub\\deep") != rels.end());
+    // Subdirectories are fully enumerated in the one call, so the MFT caller
+    // must NOT descend again (a second descent would duplicate entries).
+    CHECK(std::find(rels.begin(), rels.end(), L"fb\\sub\\deep\\d.txt") != rels.end());
+    // Progress reports the prefixed, scan-root-relative directory paths.
+    CHECK(std::find(progPaths.begin(), progPaths.end(), L"fb\\sub\\deep") != progPaths.end());
+
+    // Empty prefix == the scan root itself: paths stay relative to the root.
+    std::vector<std::wstring> rootRels;
+    uint64_t rf = 0;
+    uint64_t rd = 0;
+    uint64_t rbytes = 0;
+    const auto st2 = MftEnumerator::EnumerateWin32Subtree(
+        dir, L"", rf, rd, rbytes,
+        [&](FileEntry&& e) {
+            rootRels.push_back(e.relativePath);
+            return true;
+        },
+        [](const ScanError&) {}, {}, nullptr);
+    CHECK(st2 == MftEnumerator::SubtreeStatus::Ok);
+    CHECK_EQ(rootRels.size(), 6u);
+    CHECK_EQ(rf, 4u);
+    CHECK_EQ(rd, 2u);
+    CHECK_EQ(rbytes, 10u);
+    CHECK(std::find(rootRels.begin(), rootRels.end(), L"a.txt") != rootRels.end());
+    CHECK(std::find(rootRels.begin(), rootRels.end(), L"sub\\deep\\d.txt") != rootRels.end());
+
+    // Consumer abort: onEntry returns false -> Aborted, never Ok.
+    uint64_t af = 0;
+    uint64_t ad = 0;
+    uint64_t abyte = 0;
+    int seen = 0;
+    const auto st3 = MftEnumerator::EnumerateWin32Subtree(
+        dir, L"", af, ad, abyte, [&](FileEntry&&) { return ++seen < 3; },
+        [](const ScanError&) {}, {}, nullptr);
+    CHECK(st3 == MftEnumerator::SubtreeStatus::Aborted);
+
+    // Unreadable root (does not exist): Unreadable, not DeviceLost.
+    uint64_t uf = 0;
+    uint64_t ud = 0;
+    uint64_t ubyte = 0;
+    const auto st4 = MftEnumerator::EnumerateWin32Subtree(
+        dir + L"\\no_such_dir", L"", uf, ud, ubyte, [](FileEntry&&) { return true; },
+        [](const ScanError&) {}, {}, nullptr);
+    CHECK(st4 == MftEnumerator::SubtreeStatus::Unreadable);
+});
+
+TEST("mft: fallback Win32 error path is relative to the scan root (prefixed once)", [] {
+    // Regression for a concrete bug: when the per-directory Win32 fallback
+    // reported a ScanError (e.g. an ACL-denied subdirectory inside the subtree),
+    // the error's `path` was relative to the FALLBACK directory only, not the
+    // scan root -- so it was attributed to the wrong location. The fix joins
+    // every error path with the fallback directory's relPrefix, exactly as the
+    // entry callback does (ScanError.path documented scan-root-relative in
+    // FileEnumerator.h).
+    const std::wstring dir = MakeTempDir();
+    fs::create_directories(dir + L"\\sub\\denied");
+    fs::create_directories(dir + L"\\sub\\deep");
+    CHECK(WriteFileBytes(dir + L"\\a.txt", "a", 1));
+    CHECK(WriteFileBytes(dir + L"\\sub\\denied\\secret.txt", "s", 1));
+    CHECK(WriteFileBytes(dir + L"\\sub\\deep\\d.txt", "dddd", 4));
+
+    if (!DenyListAccess(dir + L"\\sub\\denied")) {
+        test::Skip("icacls non disponibile");
+        RestoreAccess(dir + L"\\sub\\denied");
+        return;
+    }
+    ScopeGuard restore{[&] { RestoreAccess(dir + L"\\sub\\denied"); }};
+
+    std::vector<ScanError> errs;
+    uint64_t ef = 0, ed = 0, eb = 0;
+    const auto st = MftEnumerator::EnumerateWin32Subtree(
+        dir, L"fb", ef, ed, eb,
+        [](FileEntry&&) { return true; },
+        [&](const ScanError& e) { errs.push_back(e); },
+        [](uint64_t, uint64_t, uint64_t, const std::wstring&) {}, nullptr);
+
+    // The other entries are still emitted, but this subtree is incomplete.
+    CHECK(st == MftEnumerator::SubtreeStatus::Unreadable);
+    CHECK_EQ(ef, 2ull);
+    CHECK(!errs.empty());
+    // At least one non-lostDevice error must point at the denied dir, reported
+    // scan-root-relative as "fb\\sub\\denied" -- the prefix applied exactly once.
+    const auto it = std::find_if(errs.begin(), errs.end(), [](const ScanError& e) {
+        return !e.lostDevice && !e.path.empty();
+    });
+    CHECK_MSG(it != errs.end(), "expected a subdirectory access error");
+    if (it != errs.end()) {
+        CHECK(it->path == L"fb\\sub\\denied");
+        // The fallback prefix ("fb") must appear exactly once.
+        CHECK_EQ(it->path.find(L"fb\\fb"), std::wstring::npos);
+    }
+});
+
+TEST("mft: walk -> unresolvable $I30 -> Win32 fallback (real temp tree)", [] {
+    // Deterministic exercise of the REAL trigger path (walk -> $I30 failure ->
+    // Win32 fallback) via the WalkDirectoryStepForTest seam. The seam runs the
+    // SAME per-directory step enumerate() uses; the fallback then enumerates a
+    // real temp tree. No volume/admin needed.
+    const std::wstring dir = MakeTempDir();
+    fs::create_directories(dir + L"\\sub\\deep");
+    CHECK(WriteFileBytes(dir + L"\\a.txt", "a", 1));
+    CHECK(WriteFileBytes(dir + L"\\b.bin", "bb", 2));
+    CHECK(WriteFileBytes(dir + L"\\sub\\c.txt", "ccc", 3));
+    CHECK(WriteFileBytes(dir + L"\\sub\\deep\\d.txt", "dddd", 4));
+
+    std::atomic_bool cancel{false};
+
+    // Fixture A: directory 4609 whose $I30 lists child ref 4610 which does NOT
+    // exist in the record set (4610 >= nRecords=4610). The walk cannot resolve
+    // it -> needWin32Fallback -> Win32 fallback on the real `dir`.
+    {
+        std::map<uint64_t, std::vector<uint8_t>> records;
+        auto d = BuildFileRecord(4609, 1, 0x0003, 0); // in-use + directory
+        AppendResidentAttr(d, 0x30, L"", BuildFileNameValue(4608, 1, L"dir4609", 1));
+        AppendResidentAttr(d, 0x90, L"$I30", BuildIndexRootValueWith({{4610ull | (1ull << 48), L"MISSING"}}));
+        FinishRecord(d);
+        records[4609] = std::move(d);
+
+        std::vector<std::pair<std::wstring, uint64_t>> mftEntries;
+        std::vector<FileEntry> fbEntries;
+        size_t fallbackDirs = 0;
+        const auto out = MftEnumerator::WalkDirectoryStepForTest(
+            records, 4609, L"", dir, mftEntries,
+            [&](FileEntry&& e) {
+                fbEntries.push_back(std::move(e));
+                return true;
+            },
+            [](const ScanError&) {},
+            [](uint64_t, uint64_t, uint64_t, const std::wstring&) {}, &cancel, &fallbackDirs);
+
+        // The fallback fired exactly once for directory 4609.
+        CHECK(out == MftEnumerator::DirWalkOutcome::FallbackOk);
+        CHECK_EQ(fallbackDirs, 1u);
+        // No MFT-sourced children: the directory was either fully resolved or
+        // fully Win32-enumerated, never partially (no MFT entries emitted).
+        CHECK(mftEntries.empty());
+        // The whole subtree came from Win32: every entry has fileId==0 and the
+        // expected prefixed (empty relPrefix -> no prefix) names.
+        CHECK(!fbEntries.empty());
+        for (const auto& e : fbEntries) {
+            CHECK_EQ(e.fileId, 0u); // Win32-sourced, never MFT
+        }
+        std::set<std::wstring> got;
+        for (const auto& e : fbEntries) got.insert(e.relativePath);
+        CHECK(got.count(L"a.txt"));
+        CHECK(got.count(L"b.bin"));
+        CHECK(got.count(L"sub"));
+        CHECK(got.count(L"sub\\c.txt"));
+        CHECK(got.count(L"sub\\deep"));
+        CHECK(got.count(L"sub\\deep\\d.txt"));
+    }
+
+    // Fixture B: directory 4609 listing a REAL, resolvable child 4610 (file).
+    // The walk resolves it from the MFT -> no fallback, children carry their
+    // MFT record number (siblings/parent stay MFT-backed).
+    {
+        std::map<uint64_t, std::vector<uint8_t>> records;
+        auto d = BuildFileRecord(4609, 1, 0x0003, 0);
+        AppendResidentAttr(d, 0x30, L"", BuildFileNameValue(4608, 1, L"dir4609", 1));
+        AppendResidentAttr(d, 0x90, L"$I30",
+                           BuildIndexRootValueWith({{4610ull | (1ull << 48), L"file1.txt"}}));
+        FinishRecord(d);
+        records[4609] = std::move(d);
+        auto f = BuildFileRecord(4610, 1, 0x0001, 0); // in-use + file
+        AppendResidentAttr(f, 0x30, L"", BuildFileNameValue(4609, 1, L"file1.txt", 1));
+        FinishRecord(f);
+        records[4610] = std::move(f);
+
+        std::vector<std::pair<std::wstring, uint64_t>> mftEntries;
+        std::vector<FileEntry> fbEntries;
+        size_t fallbackDirs = 0;
+        const auto out = MftEnumerator::WalkDirectoryStepForTest(
+            records, 4609, L"", dir, mftEntries,
+            [&](FileEntry&& e) {
+                fbEntries.push_back(std::move(e));
+                return true;
+            },
+            [](const ScanError&) {},
+            [](uint64_t, uint64_t, uint64_t, const std::wstring&) {}, nullptr, &fallbackDirs);
+
+        CHECK(out == MftEnumerator::DirWalkOutcome::MftResolved);
+        CHECK_EQ(fallbackDirs, 0u);
+        CHECK(fbEntries.empty());            // Win32 never ran
+        CHECK_EQ(mftEntries.size(), 1u);
+        CHECK(mftEntries[0].first == L"file1.txt");
+        CHECK_EQ(mftEntries[0].second, 4610u); // MFT record number, not 0
+    }
+});
+
+TEST("mft: walk -> extension record carrying $FILE_NAME is not emitted as a phantom child", [] {
+    // Regression for the real E: volume bug (mcnext "sNa-sNb.zip"). NTFS moved a
+    // file's $FILE_NAME into an EXTENSION record (base record reference @+32 != 0)
+    // when the base record's fixed 1 KB slot overflowed with a huge $DATA run
+    // list. The base record then holds NO $FILE_NAME at all, and the parent
+    // directory's $I30 still references only the BASE record. Before the fix the
+    // parent-pointer union registered the extension record (its $FILE_NAME points
+    // at this directory) as a standalone child, so the walk emitted the same path
+    // TWICE: once from the $I30 with the base's real size, once as a phantom under
+    // the extension record, whose size is 0 (extension records carry no $DATA) --
+    // the CSV signature seen on E: (DIM_DIVERSA + EXTRA for the same path).
+    // After the fix the walk must list the file exactly once, under the BASE
+    // record, and the extension record must never surface as a child.
+    const uint64_t baseRef = 4701ull | (1ull << 48);
+    const std::vector<uint8_t> dataVal(128, 0xAB); // resident base $DATA
+
+    std::map<uint64_t, std::vector<uint8_t>> records;
+    auto d = BuildFileRecord(4700, 1, 0x0003, 0); // parent dir: in-use + directory
+    AppendResidentAttr(d, 0x30, L"", BuildFileNameValue(4699, 1, L"dir4700", 1));
+    AppendResidentAttr(d, 0x90, L"$I30",
+                       BuildIndexRootValueWith({{baseRef, L"s2a-s2b.zip"}}));
+    FinishRecord(d);
+    records[4700] = std::move(d);
+
+    auto base = BuildFileRecord(4701, 1, 0x0001, 0); // base: in-use + file, NO $FILE_NAME
+    AppendResidentAttr(base, 0x80, L"", dataVal);
+    FinishRecord(base);
+    const std::vector<uint8_t> baseBytes = base; // copy before the move below
+    records[4701] = std::move(base);
+
+    auto ext = BuildFileRecord(4702, 1, 0x0001, baseRef); // extension of 4701
+    AppendResidentAttr(ext, 0x30, L"", BuildFileNameValue(4700, 1, L"s2a-s2b.zip", 0));
+    FinishRecord(ext);
+    records[4702] = std::move(ext);
+
+    // The base carries the real size ($DATA) but no name; the extension carries
+    // the name but no $DATA (size 0) -- the phantom-twins arrangement on E:.
+    const auto baseResult = MftEnumerator::ParseRecordForTest(baseBytes);
+    CHECK(baseResult.parsed && baseResult.inUse && !baseResult.isDir);
+    CHECK_EQ(baseResult.dataSize, 128u);
+    const auto extResult = MftEnumerator::ParseRecordForTest(records[4702]);
+    CHECK(extResult.parsed && extResult.inUse);
+    CHECK_EQ(extResult.dataSize, 0u);
+
+    std::vector<std::pair<std::wstring, uint64_t>> mftEntries;
+    std::vector<FileEntry> fbEntries;
+    size_t fallbackDirs = 0;
+    std::atomic_bool cancel{false};
+    const auto out = MftEnumerator::WalkDirectoryStepForTest(
+        records, 4700, L"", L"", mftEntries,
+        [&](FileEntry&& e) { fbEntries.push_back(std::move(e)); return true; },
+        [](const ScanError&) {}, [](uint64_t, uint64_t, uint64_t, const std::wstring&) {},
+        &cancel, &fallbackDirs);
+
+    CHECK(out == MftEnumerator::DirWalkOutcome::MftResolved);
+    CHECK_EQ(fallbackDirs, 0u);
+    CHECK(fbEntries.empty()); // Win32 never ran
+    CHECK_EQ(mftEntries.size(), 1u); // exactly one emission, never a phantom twin
+    CHECK(mftEntries[0].first == L"s2a-s2b.zip");
+    CHECK_EQ(mftEntries[0].second, 4701u); // the BASE record, never the extension 4702
+});
+
+TEST("mft: walk -> base owning $FILE_NAME + extension $FILE_NAMEs stays one identity per dir (dedupe + hard link)", [] {
+    // The complement of the regression above: the base record e31b1e5 fixes can
+    // also ALREADY carry a $FILE_NAME of its own while its extension records
+    // relocate MORE $FILE_NAMEs. Three distinct invariants are pinned here and
+    // each must hold together (none was exercised by the synthetic suite before):
+    //
+    //   * Caso C -- an extension record repeats the base's OWN (parent,ns,name)
+    //     $FILE_NAME: the MergePassAFromRecord dedupe must drop the duplicate, so
+    //     the name list stays {mixed.bin} and the directory emits ONE child.
+    //   * Caso E (hard link via extension) -- a second parent (dir 4600) indexes
+    //     the SAME base record, and its $FILE_NAME (alias.bin) lives ONLY in the
+    //     extension record 4702. By construction real NTFS hard links come BEFORE
+    //     the merge, so the base's link under dir 4600 must be emitted exactly
+    //     once, appended with the extension's name -- never as a phantom child of
+    //     record 4702.
+    //   * Caso D -- multiple extension records (4702 + 4703) must all collapse
+    //     into the base identity; neither extension may surface as a child.
+    //
+    //   dir 4700 index -> base 4701 "mixed.bin"
+    //   dir 4600 index -> base 4701 "alias.bin"
+    //   base 4701: $FILE_NAME(parent 4700, "mixed.bin") + $DATA 128, no baseRef
+    //   ext1 4702 (baseRef 4701): $FILE_NAME(parent 4600, "alias.bin")
+    //   ext2 4703 (baseRef 4701): $FILE_NAME(parent 4700, "mixed.bin")  [dup of base]
+    const uint64_t baseRef = 4701ull | (1ull << 48);
+    std::map<uint64_t, std::vector<uint8_t>> records;
+
+    auto d0 = BuildFileRecord(4700, 1, 0x0003, 0); // in-use + directory
+    AppendResidentAttr(d0, 0x30, L"", BuildFileNameValue(4699, 1, L"dir4700", 1));
+    AppendResidentAttr(d0, 0x90, L"$I30",
+                       BuildIndexRootValueWith({{baseRef, L"mixed.bin"}}));
+    FinishRecord(d0);
+    records[4700] = std::move(d0);
+
+    auto d1 = BuildFileRecord(4600, 1, 0x0003, 0); // in-use + directory
+    AppendResidentAttr(d1, 0x30, L"", BuildFileNameValue(4599, 1, L"dir4600", 1));
+    AppendResidentAttr(d1, 0x90, L"$I30",
+                       BuildIndexRootValueWith({{baseRef, L"alias.bin"}}));
+    FinishRecord(d1);
+    records[4600] = std::move(d1);
+
+    auto base = BuildFileRecord(4701, 1, 0x0001, 0); // in-use + file, owns mixed.bin
+    AppendResidentAttr(base, 0x30, L"", BuildFileNameValue(4700, 1, L"mixed.bin", 1));
+    AppendResidentAttr(base, 0x80, L"", std::vector<uint8_t>(128, 0xAB));
+    FinishRecord(base);
+    records[4701] = std::move(base);
+
+    auto ext1 = BuildFileRecord(4702, 1, 0x0001, baseRef); // hard-link name here
+    AppendResidentAttr(ext1, 0x30, L"", BuildFileNameValue(4600, 1, L"alias.bin", 1));
+    FinishRecord(ext1);
+    records[4702] = std::move(ext1);
+
+    auto ext2 = BuildFileRecord(4703, 1, 0x0001, baseRef); // duplicate of base's own
+    AppendResidentAttr(ext2, 0x30, L"", BuildFileNameValue(4700, 1, L"mixed.bin", 1));
+    FinishRecord(ext2);
+    records[4703] = std::move(ext2);
+
+    std::vector<std::pair<std::wstring, uint64_t>> d0Entries;
+    std::vector<std::pair<std::wstring, uint64_t>> d1Entries;
+    std::vector<FileEntry> fbEntries;
+    size_t fallbackDirs = 0;
+    std::atomic_bool cancel{false};
+    const auto walk0 = MftEnumerator::WalkDirectoryStepForTest(
+        records, 4700, L"", L"", d0Entries,
+        [&](FileEntry&& e) { fbEntries.push_back(std::move(e)); return true; },
+        [](const ScanError&) {}, [](uint64_t, uint64_t, uint64_t, const std::wstring&) {},
+        &cancel, &fallbackDirs);
+    CHECK(walk0 == MftEnumerator::DirWalkOutcome::MftResolved);
+    CHECK_EQ(fallbackDirs, 0u);
+    CHECK_EQ(d0Entries.size(), 1u); // dedupe: the duplicate ext name adds no child
+    if (d0Entries.size() == 1) {
+        CHECK(d0Entries[0].first == L"mixed.bin");
+        CHECK_EQ(d0Entries[0].second, 4701u); // the base, never an extension
+    }
+
+    size_t fallbackDirs2 = 0;
+    std::atomic_bool cancel2{false};
+    const auto walk1 = MftEnumerator::WalkDirectoryStepForTest(
+        records, 4600, L"", L"", d1Entries,
+        [&](FileEntry&& e) { fbEntries.push_back(std::move(e)); return true; },
+        [](const ScanError&) {}, [](uint64_t, uint64_t, uint64_t, const std::wstring&) {},
+        &cancel2, &fallbackDirs2);
+    CHECK(walk1 == MftEnumerator::DirWalkOutcome::MftResolved);
+    CHECK_EQ(fallbackDirs2, 0u);
+    CHECK_EQ(d1Entries.size(), 1u); // hard link resolves exactly once
+    if (d1Entries.size() == 1) {
+        CHECK(d1Entries[0].first == L"alias.bin");
+        CHECK_EQ(d1Entries[0].second, 4701u); // same base record: a real hard link
+    }
+    CHECK(fbEntries.empty()); // Win32 fallback never ran
+});
+
+TEST("mft: cancellation during Win32 fallback stops the walk, never reports a failure", [] {
+    // Deterministic, no-sleep test of cancellation *during* the per-directory
+    // fallback. The fallback drives Win32Enumerator on a real temp tree; the
+    // consumer flips `cancel` on the first entry. Win32Enumerator must stop
+    // emitting and return cleanly: the fallback is reported Ok (NOT Aborted/
+    // Failed/Unreadable/DeviceLost) and no entries are emitted after the abort
+    // point. (The orchestrator's Cancelled-vs-Failed verdict comes from
+    // ConcurrentComparer::runOneStep observing the same flag post-walk, see
+    // src/Comparison/ConcurrentComparer.cpp:376 -- covered by the cancel tests.)
+    const std::wstring dir = MakeTempDir();
+    const int kN = 80;
+    for (int i = 0; i < kN; ++i) {
+        CHECK(WriteFileBytes(dir + L"\\f" + std::to_wstring(i) + L".txt", "x", 1));
+    }
+
+    std::atomic_bool cancel{false};
+    std::vector<FileEntry> seen;
+    size_t emitted = 0;
+    uint64_t ef = 0, ed = 0, ebytes = 0;
+    const auto st = MftEnumerator::EnumerateWin32Subtree(
+        dir, L"", ef, ed, ebytes,
+        [&](FileEntry&& e) {
+            seen.push_back(std::move(e));
+            ++emitted;
+            cancel.store(true, std::memory_order_release); // request cancel mid-walk
+            return true;
+        },
+        [](const ScanError&) {}, [](uint64_t, uint64_t, uint64_t, const std::wstring&) {}, &cancel);
+
+    // Cancel was honored at the first opportunity: Win32Enumerator stops emitting
+    // on the next loop check, so exactly the one entry that requested cancellation
+    // is observed -- the rest of the 80 files are never emitted.
+    CHECK_EQ(emitted, 1u);
+    CHECK_EQ(seen.size(), 1u);
+    // No entries were emitted AFTER the abort point.
+    CHECK_MSG(seen.size() == emitted, "entries must stop once cancel is observed");
+    // Cancellation is not a failure: Ok, not Aborted/Failed/Unreadable/Lost.
+    CHECK(st == MftEnumerator::SubtreeStatus::Ok);
+});
+
+TEST("mft: fallback Win32 returns Unreadable -> WalkDirectoryStep returns FallbackUnreadable, scan incomplete", [] {
+    // Regression for a bug where FallbackUnreadable was silently converted to
+    // FallbackOk: the directory was unreadable through BOTH the MFT and the
+    // Win32 fallback, but the walk reported success and emitted nothing --
+    // silently dropping the subtree. The fix returns FallbackUnreadable and
+    // sets the per-directory incomplete flag (the production walk's analog of
+    // `return !incomplete`), so the caller knows the scan missed data.
+    //
+    // The MFT fixture lists an out-of-range child, so the walk cannot
+    // reconstruct directory 4609 and triggers the Win32 fallback. We point the
+    // fallback at a NON-EXISTENT subtree path: Win32Enumerator::enumerate
+    // fails GetFileAttributesW on the missing root and returns false (without
+    // setting lostDevice), so EnumerateWin32Subtree returns Unreadable.
+    const std::wstring dir = MakeTempDir();
+    fs::create_directories(dir);
+    const std::wstring missingRoot = dir + L"\\ghost"; // never created: path absent
+
+    std::atomic_bool cancel{false};
+    bool incomplete = false;
+    std::vector<ScanError> errs;
+
+    // Fixture: directory 4609 lists child 4610 (out of range -> nRecords=4610)
+    // -> MFT cannot reconstruct -> Win32 fallback fires on `missingRoot`.
+    {
+        std::map<uint64_t, std::vector<uint8_t>> records;
+        auto d = BuildFileRecord(4609, 1, 0x0003, 0); // in-use + directory
+        AppendResidentAttr(d, 0x30, L"", BuildFileNameValue(4608, 1, L"dir4609", 1));
+        AppendResidentAttr(d, 0x90, L"$I30",
+                           BuildIndexRootValueWith({{4610ull | (1ull << 48), L"MISSING"}}));
+        FinishRecord(d);
+        records[4609] = std::move(d);
+
+        std::vector<std::pair<std::wstring, uint64_t>> mftEntries;
+        size_t fallbackDirs = 0;
+        const auto out = MftEnumerator::WalkDirectoryStepForTest(
+            records, 4609, L"", missingRoot, mftEntries,
+            [&](FileEntry&&) { CHECK_MSG(false, "no entries should be emitted on failure"); return true; },
+            [&](const ScanError& e) { errs.push_back(e); },
+            [](uint64_t, uint64_t, uint64_t, const std::wstring&) {}, &cancel, &fallbackDirs,
+            4096, 512, &incomplete);
+
+        // The Win32 fallback was attempted (dir was unreadable on both sides).
+        CHECK_EQ(fallbackDirs, 1u);
+        // Bug fix: NOT FallbackOk -- the subtree is genuinely missing.
+        CHECK(out == MftEnumerator::DirWalkOutcome::FallbackUnreadable);
+        // No MFT-sourced children: the directory was not resolved.
+        CHECK(mftEntries.empty());
+        // Scan-level completeness flag must be set: the caller sees incomplete.
+        CHECK(incomplete);
+        // At least one scan-error was reported (the missing root).
+        CHECK(!errs.empty());
+    }
+});
+
+TEST("mft: cancellation propagates through WalkDirectoryStep -> caller (clean stop, not failure)", [] {
+    // Integration test for cancellation DURING the per-directory Win32 fallback,
+    // exercised end-to-end through WalkDirectoryStepForTest (not just
+    // EnumerateWin32Subtree in isolation). Verifies:
+    //  - the fallback is actually activated (needWin32Fallback);
+    //  - the consumer's cancel flag is observed mid-subtree;
+    //  - Win32Enumerator stops emitting (no entries after the abort point);
+    //  - the walk reports a CLEAN stop (FallbackOk, NOT a failure/Unreadable/
+    //    DeviceLost): cancellation is distinct from failure;
+    //  - the caller does NOT transform it into a Failed/Completed outcome.
+    //
+    // (The whole-scan Cancelled-vs-Completed verdict is produced by
+    // ConcurrentComparer::runOneStep observing the same cancel flag
+    // post-walk -- see src/Comparison/ConcurrentComparer.cpp:376 -- which is
+    // backend-agnostic and out of scope for this per-directory seam.)
+    const std::wstring dir = MakeTempDir();
+    const int kN = 80;
+    for (int i = 0; i < kN; ++i) {
+        CHECK(WriteFileBytes(dir + L"\\f" + std::to_wstring(i) + L".txt", "x", 1));
+    }
+
+    std::atomic_bool cancel{false};
+    std::vector<FileEntry> seen;
+    size_t emitted = 0;
+
+    {
+        std::map<uint64_t, std::vector<uint8_t>> records;
+        auto d = BuildFileRecord(4609, 1, 0x0003, 0);
+        AppendResidentAttr(d, 0x30, L"", BuildFileNameValue(4608, 1, L"dir4609", 1));
+        AppendResidentAttr(d, 0x90, L"$I30",
+                           BuildIndexRootValueWith({{4610ull | (1ull << 48), L"MISSING"}}));
+        FinishRecord(d);
+        records[4609] = std::move(d);
+
+        std::vector<std::pair<std::wstring, uint64_t>> mftEntries;
+        size_t fallbackDirs = 0;
+        const auto out = MftEnumerator::WalkDirectoryStepForTest(
+            records, 4609, L"", dir, mftEntries,
+            [&](FileEntry&& e) {
+                seen.push_back(std::move(e));
+                ++emitted;
+                cancel.store(true, std::memory_order_release); // request cancel mid-walk
+                return true;
+            },
+            [](const ScanError&) {},
+            [](uint64_t, uint64_t, uint64_t, const std::wstring&) {}, &cancel, &fallbackDirs);
+
+        // The fallback fired for the directory with the unresolvable child.
+        CHECK_EQ(fallbackDirs, 1u);
+        // Cancellation is a CLEAN stop, not a failure: FallbackOk (not
+        // FallbackUnreadable / FallbackDeviceLost / FallbackAborted).
+        CHECK(out == MftEnumerator::DirWalkOutcome::FallbackOk);
+        // No MFT entries (fallback was used).
+        CHECK(mftEntries.empty());
+        // Cancel honoured: stop on the very first entry that set the flag.
+        CHECK_EQ(emitted, 1u);
+        CHECK_EQ(seen.size(), 1u);
+        CHECK_MSG(seen.size() == emitted,
+                  "entries must stop once cancel is observed");
+    }
+
+    // --- Consumer-abort path: onEntry returns false -> Aborted propagates ---
+    // The cancel flag and the consumer-abort flag are orthogonal mechanisms:
+    //  - cancel flag -> Win32Enumerator stops early (Ok)
+    //  - onEntry returns false -> consumerAbort -> EnumerateWin32Subtree
+    //    reports Aborted -> WalkDirectoryStep reports FallbackAborted
+    cancel.store(false, std::memory_order_release);
+    std::vector<FileEntry> seen2;
+    size_t emitted2 = 0;
+    {
+        std::map<uint64_t, std::vector<uint8_t>> records;
+        auto d = BuildFileRecord(4609, 1, 0x0003, 0);
+        AppendResidentAttr(d, 0x30, L"", BuildFileNameValue(4608, 1, L"dir4609", 1));
+        AppendResidentAttr(d, 0x90, L"$I30",
+                           BuildIndexRootValueWith({{4610ull | (1ull << 48), L"MISSING"}}));
+        FinishRecord(d);
+        records[4609] = std::move(d);
+
+        std::vector<std::pair<std::wstring, uint64_t>> mftEntries;
+        size_t fallbackDirs = 0;
+        const auto out = MftEnumerator::WalkDirectoryStepForTest(
+            records, 4609, L"", dir, mftEntries,
+            [&](FileEntry&& e) {
+                seen2.push_back(std::move(e));
+                ++emitted2;
+                return false; // consumer aborts
+            },
+            [](const ScanError&) {},
+            [](uint64_t, uint64_t, uint64_t, const std::wstring&) {}, &cancel, &fallbackDirs);
+
+        CHECK_EQ(fallbackDirs, 1u);
+        // Aborted propagated, NOT swallowed as FallbackOk.
+        CHECK(out == MftEnumerator::DirWalkOutcome::FallbackAborted);
+        CHECK(mftEntries.empty());
+        // Stop on the first emitted entry (the one that returned false).
+        CHECK_EQ(emitted2, 1u);
+        CHECK_EQ(seen2.size(), 1u);
+    }
+});
+
+TEST("mft: Pass B recovers $FILE_NAME from an extension BELOW its base (inverted order)", [] {
+    // Regression for the Pass B extension: NTFS is not guaranteed to number an
+    // extension record HIGHER than its base. When the extension is BELOW (5001
+    // vs base 5002), Pass A's streaming merge -- which requires the base to be
+    // already parsed -- cannot fire, and only Pass B's $ATTRIBUTE_LIST follow can
+    // put the relocated $FILE_NAME back on the base. Observable: the directory
+    // keys the base as "index_key_name", but the record's OWN WIN32 $FILE_NAME
+    // ("real_name.bin") must win (ChildNameOf prefers the record's $FILE_NAME
+    // over the index key) -- reachable only if Pass B merged the extension's name.
+    const auto records = BuildInvertedOrderFixture();
+    std::vector<std::pair<std::wstring, uint64_t>> entries;
+    bool incomplete = false;
+    const bool resolved =
+        MftEnumerator::ResolveDirectoryForTest(records, 5000, entries, incomplete);
+    CHECK(resolved);
+    CHECK(!incomplete);
+    if (!resolved || incomplete) return; // nothing meaningful to assert past here
+    CHECK_EQ(entries.size(), 1u);
+    if (entries.size() != 1) return;
+    CHECK(entries[0].first == L"real_name.bin");
+    CHECK_EQ(entries[0].second, 5002u); // the BASE record, never the extension
+});
+
+TEST("mft: Pass B recovers $STANDARD_INFORMATION from an extension BELOW its base", [] {
+    // Same inverted-order fixture: Pass A cannot propagate the extension's
+    // $STANDARD_INFORMATION either (the base 5002 is not parsed yet when the
+    // extension 5001 is seen). Pass B must apply the exact Pass A rule (only
+    // when the base has none) so the base's standardMtime -- what
+    // FileEntry.lastWriteTime prefers -- is the SI value, not 0. Exposed through
+    // the post-merge seam, since no directory-resolution seam returns timestamps.
+    const auto records = BuildInvertedOrderFixture();
+    const auto m = MftEnumerator::MergeRecordForTest(records, 5002);
+    CHECK(m.parsed && m.inUse);
+    CHECK_EQ(m.standardMtime, kInvertedSiModified);
+    // The $FILE_NAME was recovered on the same pass, and the two timestamps
+    // stay distinct (the SI value, not the FN mtime, is what must reach the base).
+    CHECK_EQ(m.names.size(), 1u);
+    if (m.names.size() == 1) {
+        CHECK_EQ(m.names[0].parentRec, 5000u);
+        CHECK_EQ(m.names[0].parentSeq, 1u);
+        CHECK_EQ(m.names[0].ns, 1u);
+        CHECK(m.names[0].name == L"real_name.bin");
+    }
+    CHECK(m.standardMtime != m.mtime);
+});
+
+TEST("mft: Pass A + Pass B seeing the same extension leaves one $FILE_NAME copy (dedup)", [] {
+    // Pass B now follows $FILE_NAME entries too, so it may re-encounter an
+    // extension that Pass A already merged. The fixture makes the sequence
+    // explicit: the base 5002 is initially NAMELESS, so Pass A (extension 5003
+    // parsed after it) is the one that APPENDS "name.bin"; Pass B then follows
+    // the base's $ATTRIBUTE_LIST to the SAME extension and must reject the now
+    // already-present name via the field-for-field dedup (parent.rec,
+    // parent.seq, namespace, name -- the exact Pass A comparison). The base
+    // ends up with exactly ONE copy; a broken dedup on either pass would make
+    // it two.
+    const auto records = BuildPassAThenBFixture();
+    const auto m = MftEnumerator::MergeRecordForTest(records, 5002);
+    CHECK(m.parsed && m.inUse);
+    CHECK_EQ(m.names.size(), 1u);
+    if (m.names.size() == 1) {
+        CHECK(m.names[0].name == L"name.bin");
+        CHECK_EQ(m.names[0].parentRec, 5000u);
+        CHECK_EQ(m.names[0].parentSeq, 1u);
+        CHECK_EQ(m.names[0].ns, 1u);
+    }
+    // The directory still resolves the base as exactly one child.
+    std::vector<std::pair<std::wstring, uint64_t>> entries;
+    bool incomplete = false;
+    CHECK(MftEnumerator::ResolveDirectoryForTest(records, 5000, entries, incomplete));
+    CHECK(!incomplete);
+    CHECK_EQ(entries.size(), 1u);
+    if (entries.size() == 1) {
+        CHECK(entries[0].first == L"name.bin");
+        CHECK_EQ(entries[0].second, 5002u);
+    }
+});
+
+TEST("mft: cancelled scan does not start the Win32 fallback", [] {
+    // Fix 2: ReadIndexAllocationStream (or the $I30 child resolution) may fail
+    // because the user CANCELLED the scan, not because the volume is broken.
+    // Starting the per-directory Win32 fallback then would be pointless. With
+    // cancel already set, the walk must NOT invoke EnumerateWin32Subtree: the
+    // direct observable is `outDiagFallbackDirs` -- incremented immediately
+    // BEFORE the call -- staying 0, plus zero Win32-sourced entries and no
+    // incomplete flag, while the identical fixture WITHOUT cancel still runs the
+    // fallback exactly once and emits the real subtree.
+    const std::wstring dir = MakeTempDir();
+    CHECK(WriteFileBytes(dir + L"\\a.txt", "a", 1));
+    CHECK(WriteFileBytes(dir + L"\\b.bin", "bb", 2));
+
+    // Directory 4609 lists child 4610 (out of range -> nRecords=4610), so the
+    // MFT cannot reconstruct it and needWin32Fallback becomes true.
+    const auto fixture = []() {
+        std::map<uint64_t, std::vector<uint8_t>> records;
+        auto d = BuildFileRecord(4609, 1, 0x0003, 0); // in-use + directory
+        AppendResidentAttr(d, 0x30, L"", BuildFileNameValue(4608, 1, L"dir4609", 1));
+        AppendResidentAttr(d, 0x90, L"$I30",
+                           BuildIndexRootValueWith({{4610ull | (1ull << 48), L"MISSING"}}));
+        FinishRecord(d);
+        records[4609] = std::move(d);
+        return records;
+    };
+
+    // Cancelled BEFORE the walk step: the fallback must not even start.
+    {
+        std::atomic_bool cancel{true};
+        std::vector<std::pair<std::wstring, uint64_t>> mftEntries;
+        std::vector<FileEntry> fbEntries;
+        size_t fallbackDirs = 999;
+        bool incomplete = false;
+        const auto out = MftEnumerator::WalkDirectoryStepForTest(
+            fixture(), 4609, L"", dir, mftEntries,
+            [&](FileEntry&& e) { fbEntries.push_back(std::move(e)); return true; },
+            [](const ScanError&) {}, [](uint64_t, uint64_t, uint64_t, const std::wstring&) {},
+            &cancel, &fallbackDirs, 4096, 512, &incomplete);
+        // Clean stop -- the caller's cancelledNow() check ends the walk right
+        // after this step -- never a failure (the cancellation convention).
+        CHECK(out == MftEnumerator::DirWalkOutcome::FallbackOk);
+        // The fallback was NOT entered: the counter incremented immediately
+        // before EnumerateWin32Subtree stayed 0, and no Win32 entry was emitted.
+        CHECK_EQ(fallbackDirs, 0u);
+        CHECK(fbEntries.empty());
+        CHECK(mftEntries.empty());
+        CHECK(!incomplete);
+    }
+
+    // Control: identical fixture, cancel == false -> the fallback runs exactly
+    // once and emits the real subtree (the normal behaviour must be unchanged).
+    {
+        std::atomic_bool cancel{false};
+        std::vector<std::pair<std::wstring, uint64_t>> mftEntries;
+        std::vector<FileEntry> fbEntries;
+        size_t fallbackDirs = 0;
+        const auto out = MftEnumerator::WalkDirectoryStepForTest(
+            fixture(), 4609, L"", dir, mftEntries,
+            [&](FileEntry&& e) { fbEntries.push_back(std::move(e)); return true; },
+            [](const ScanError&) {}, [](uint64_t, uint64_t, uint64_t, const std::wstring&) {},
+            &cancel, &fallbackDirs);
+        CHECK(out == MftEnumerator::DirWalkOutcome::FallbackOk);
+        CHECK_EQ(fallbackDirs, 1u);
+        CHECK_EQ(fbEntries.size(), 2u); // a.txt + b.bin
+        CHECK(mftEntries.empty());
+    }
+});
+
+// ---------------------------------------------------------------------------
+// Phase 5: ADS size filtering tests
+
+// Helper: append a resident $DATA attribute to a record.
+// `name` is the attribute name (empty = unnamed $DATA, e.g. L"Zone.Identifier" for ADS).
+// The $DATA value layout (resident): offset +16 from attribute start contains the
+// value length (valueLen), and ParseRecord reads this as out.dataSize.
+// We set up the attribute so that at offset +16, valueLen = dataSize.
+static void AppendResidentDataAttr(std::vector<uint8_t>& rec, uint32_t type,
+                                    const std::wstring& name, uint32_t dataSize) {
+    const uint32_t nameBytes = static_cast<uint32_t>(name.size() * 2);
+    // valueLength field at offset +16 from attribute start
+    const uint32_t valueLen = dataSize;
+    const uint32_t attrLen = 24 + nameBytes + valueLen;
+    const size_t start = rec.size();
+    rec.resize(start + attrLen);
+    *reinterpret_cast<uint32_t*>(rec.data() + start) = type;               // attribute type
+    *reinterpret_cast<uint32_t*>(rec.data() + start + 4) = attrLen;       // attribute length
+    rec[start + 9] = static_cast<uint8_t>(name.size());                   // name length (0 = unnamed)
+    *reinterpret_cast<uint16_t*>(rec.data() + start + 10) = 24;           // name offset
+    *reinterpret_cast<uint32_t*>(rec.data() + start + 16) = valueLen;      // valueLength -> ParseRecord reads this as dataSize
+    *reinterpret_cast<uint16_t*>(rec.data() + start + 20) = 24 + nameBytes; // value offset
+    if (nameBytes) std::memcpy(rec.data() + start + 24, name.c_str(), nameBytes);
+    // Value content starts at offset 24; fill with placeholder so buffer is valid
+    std::memset(rec.data() + start + 24 + nameBytes, 0xAA, valueLen);
+}
+
+// Helper: build a file MFT record with a resident $DATA attribute (unnamed or ADS).
+// `fileName` is the $FILE_NAME name; `adsNames` are optional named ADS (e.g.
+// L"Zone.Identifier") appended AFTER the unnamed $DATA. The unnamed $DATA's
+// resident size is `unnamedSize` -- kept small because a resident value must fit
+// inside the 1024-byte record (a real resident $DATA caps out at ~970 bytes).
+static auto BuildFileRecordWithData(
+    uint64_t recNo, uint16_t seq, uint16_t flags, uint64_t baseRef,
+    const wchar_t* fileName, const std::vector<std::wstring>& adsNames,
+    uint32_t unnamedSize) {
+    auto r = BuildFileRecord(recNo, seq, flags, baseRef);
+    AppendResidentDataAttr(r, 0x80 /* kAttrData */, {}, unnamedSize); // unnamed $DATA
+    for (const auto& ads : adsNames) {
+        AppendResidentDataAttr(r, 0x80 /* kAttrData */, ads, 26); // named ADS
+    }
+    AppendResidentAttr(r, 0x30 /* kAttrFileName */, L"", BuildFileNameValue(4609, 1, fileName, 1));
+    FinishRecord(r);
+    return r;
+}
+
+// Test A: Unnamed $DATA solamente => dataSize == 48
+TEST("mft: ParseRecord unnamed $DATA only", [] {
+    auto rec = BuildFileRecordWithData(1000, 1, 0x0001, 0, L"test.txt", {}, 48);
+    auto result = MftEnumerator::ParseRecordForTest(rec);
+    CHECK_EQ(result.dataSize, 48u);
+});
+
+TEST("mft: the first unnamed $DATA extent supplies the size via $ATTRIBUTE_LIST", [] {
+    constexpr uint64_t base = 1010, first = 1009, later = 1011;
+    constexpr uint16_t baseSeq = 3;
+    constexpr uint64_t streamSize = 266889152752ull;
+    constexpr uint64_t baseRef = base | (uint64_t{baseSeq} << 48);
+    auto makeRecords = [&](uint16_t listedSeq, uint64_t firstOwner, int64_t firstVcn) {
+        std::vector<uint8_t> list;
+        PushAttrListEntry(list, 0x80, L"", later, 1, 8);
+        PushAttrListEntry(list, 0x80, L"Zone.Identifier", first, 1, 0);
+        PushAttrListEntry(list, 0x80, L"", first, listedSeq, 0);
+        auto b = BuildFileRecord(base, baseSeq, 0x0001, 0);
+        AppendResidentAttr(b, 0x20, L"", list);
+        auto f = BuildFileRecord(first, 1, 0x0001, firstOwner);
+        AppendNonResidentAttr(f, 0x80, L"", firstVcn, 7, 1, streamSize);
+        AppendResidentDataAttr(f, 0x80, L"Zone.Identifier", 26);
+        auto tail = BuildFileRecord(later, 1, 0x0001, baseRef);
+        AppendNonResidentAttr(tail, 0x80, L"", 8, 8, 1, 123);
+        FinishRecord(b);
+        FinishRecord(f);
+        FinishRecord(tail);
+        return std::map<uint64_t, std::vector<uint8_t>>{{base, b}, {first, f}, {later, tail}};
+    };
+
+    const auto live = MftEnumerator::MergeRecordForTest(makeRecords(1, baseRef, 0), base);
+    CHECK(live.hasDataSize);
+    CHECK_EQ(live.dataSize, streamSize);
+    CHECK(!MftEnumerator::MergeRecordForTest(makeRecords(2, baseRef, 0), base).hasDataSize);
+    CHECK(!MftEnumerator::MergeRecordForTest(makeRecords(1, baseRef + 2, 0), base).hasDataSize);
+    CHECK(!MftEnumerator::MergeRecordForTest(makeRecords(1, baseRef, 1), base).hasDataSize);
+});
+
+TEST("mft: a known zero-byte stream is distinct from a missing size", [] {
+    auto record = BuildFileRecordWithData(1012, 1, 0x0001, 0, L"empty.txt", {}, 0);
+    const auto parsed = MftEnumerator::ParseRecordForTest(record);
+    CHECK(parsed.hasDataSize);
+    CHECK_EQ(parsed.dataSize, 0ull);
+});
+
+// Test B: Unnamed $DATA + named ADS => dataSize == 48 (ADS must NOT overwrite)
+TEST("mft: ParseRecord unnamed $DATA + named ADS", [] {
+    auto rec = BuildFileRecordWithData(1001, 1, 0x0001, 0, L"test.txt", {L"Zone.Identifier"}, 48);
+    auto result = MftEnumerator::ParseRecordForTest(rec);
+    // The unnamed $DATA (48) must win over the named ADS (26).
+    CHECK_EQ(result.dataSize, 48u);
+});
+
+// Test C: Unnamed $DATA + più ADS => dataSize == 48
+TEST("mft: ParseRecord unnamed $DATA + multiple ADS", [] {
+    auto rec = BuildFileRecordWithData(1002, 1, 0x0001, 0, L"test.txt",
+                                       {L"Zone.Identifier", L"Zone.Identifier.2"}, 48);
+    auto result = MftEnumerator::ParseRecordForTest(rec);
+    // The named ADS must not overwrite dataSize.
+    CHECK_EQ(result.dataSize, 48u);
+});
+
+// Test D: Ordine degli attributi - named $DATA dopo unnamed $DATA
+// Questo test verifica che, anche quando $DATA:Zone.Identifier viene dopo
+// l'unnamed $DATA, dataSize rimane 48 e non diventa 26.
+TEST("mft: ParseRecord attribute order named after unnamed", [] {
+    // Costruiamo il record con unnamed $DATA prima, poi Zone.Identifier dopo.
+    // L'attributo $DATA con nome vuoto viene processato per primo (dataSize=48),
+    // poi Zone.Identifier viene processato ma viene saltato grazie ad AttrNameOf check.
+    auto rec = BuildFileRecordWithData(1003, 1, 0x0001, 0, L"test.txt", {L"Zone.Identifier"}, 48);
+    auto result = MftEnumerator::ParseRecordForTest(rec);
+    // Il named $DATA non deve sovrascrivere dataSize.
+    CHECK_EQ(result.dataSize, 48u);
+});
+
+// Test E1: Resident unnamed $DATA + resident named ADS
+TEST("mft: ParseRecord resident unnamed + resident named ADS", [] {
+    auto rec = BuildFileRecordWithData(1004, 1, 0x0001, 0, L"test.txt", {L"Zone.Identifier"}, 48);
+    auto result = MftEnumerator::ParseRecordForTest(rec);
+    // Solo l'unnamed $DATA contribuisce alla size.
+    CHECK_EQ(result.dataSize, 48u);
+});
+
+// Test E2: Non-resident named ADS (no unnamed $DATA) => dataSize == 0
+// Verifica che il controllo AttrNameOf funzioni anche quando l'unico $DATA è named.
+TEST("mft: ParseRecord non-resident named ADS only dataSize 0", [] {
+    // Costruiamo un record con un solo $DATA named (nessun unnamed).
+    // L'attributo $DATA è non-resident con name="Zone.Identifier".
+    // Il parser deve ignorarlo e lasciare dataSize=0 (valore iniziale).
+    auto r = BuildFileRecord(1005, 1, 0x0001, 0);
+    AppendResidentAttr(r, 0x30 /* kAttrFileName */, L"", BuildFileNameValue(4609, 1, L"test.txt", 1));
+    AppendNonResidentAttr(r, 0x80 /* kAttrData */, L"Zone.Identifier", 0, 0, 1, 0);
+    FinishRecord(r);
+    auto result = MftEnumerator::ParseRecordForTest(r);
+    // dataSize deve rimanere 0 (nessun unnamed $DATA), il named ADS deve essere ignorato.
+    CHECK_EQ(result.dataSize, 0u);
+    CHECK(!result.hasDataSize);
+});
+
+// ---------------------------------------------------------------------------
+// Phase 4b: MFT lastWriteTime source ($STANDARD_INFORMATION preferred)
+
+// The MFT mtime fix: FileEntry.lastWriteTime must come from
+// $STANDARD_INFORMATION (+0x08 modified time) -- the timestamp
+// GetFileInformationByHandle() reports during content hashing -- NOT from
+// $FILE_NAME (+0x10). The two diverge systematically on real volumes, and
+// comparing the $FILE_NAME value against the hashing-time stat produced a
+// volume-wide false MODIFICATO_DURANTE_SCAN.
+TEST("mft: lastWriteTime prefers $STANDARD_INFORMATION over $FILE_NAME", [] {
+    const uint64_t fnMtime = 0x1122334455667788ull;   // $FILE_NAME mtime
+    const uint64_t siModified = 0x8877665544332211ull; // SI modified (distinct)
+    auto r = BuildFileRecord(1100, 1, 0x0001, 0); // in-use + file
+    AppendResidentAttr(r, 0x10 /* kAttrStdInfo */, L"",
+                       BuildStandardInfoValue(0x1111, siModified, 0x2222, 0x3333));
+    AppendResidentAttr(r, 0x30 /* kAttrFileName */, L"",
+                       BuildFileNameValueWithMtime(4609, 1, L"t.txt", 1, fnMtime));
+    FinishRecord(r);
+    const auto result = MftEnumerator::ParseRecordForTest(r);
+    CHECK(result.parsed && result.inUse && !result.isDir);
+    CHECK_EQ(result.mtime, fnMtime);
+    CHECK_EQ(result.standardMtime, siModified);
+    CHECK(result.standardMtime != result.mtime);
+    // FileEntry.lastWriteTime must pick the SI timestamp.
+    CHECK_EQ(result.lastWriteTime, siModified);
+});
+
+// Fallback: no $STANDARD_INFORMATION -> lastWriteTime falls back to the
+// $FILE_NAME timestamp (the pre-fix behaviour).
+TEST("mft: lastWriteTime falls back to $FILE_NAME without $STANDARD_INFORMATION", [] {
+    const uint64_t fnMtime = 0x1122334455667788ull;
+    auto r = BuildFileRecord(1101, 1, 0x0001, 0); // in-use + file, no SI
+    AppendResidentAttr(r, 0x30 /* kAttrFileName */, L"",
+                       BuildFileNameValueWithMtime(4609, 1, L"t.txt", 1, fnMtime));
+    FinishRecord(r);
+    const auto result = MftEnumerator::ParseRecordForTest(r);
+    CHECK(result.parsed && result.inUse && !result.isDir);
+    CHECK_EQ(result.mtime, fnMtime);
+    CHECK_EQ(result.standardMtime, 0ull); // no SI attribute
+    CHECK_EQ(result.lastWriteTime, fnMtime); // fallback to $FILE_NAME
+});

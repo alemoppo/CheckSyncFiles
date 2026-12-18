@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "Sync/SyncPlan.h"
+#include "Sync/SyncPath.h"
 
 namespace bv {
 namespace sync {
@@ -43,7 +44,8 @@ bool IsDiskFullCode(uint32_t code);
 // clearly exceed the free space, nothing runs.
 SyncReport ExecutePlan(const SyncPlan& plan, const std::atomic_bool* cancel,
                         const SyncProgressFn& onProgress = {},
-                        const std::function<void()>& onStagedChunkHashed = {});
+                        const std::function<void()>& onStagedChunkHashed = {},
+                        decltype(&FreeBytesOnVolume) querySpace = FreeBytesOnVolume);
 
 } // namespace sync
 } // namespace bv

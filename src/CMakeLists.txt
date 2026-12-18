@@ -2,6 +2,7 @@ add_library(bv_core STATIC
   Export/CsvExporter.cpp
   Export/ExportUtil.cpp
   Export/JsonExporter.cpp
+  Filesystem/AtomicOutput.cpp
   Filesystem/FileIndex.cpp
   Filesystem/FileIndexSerializer.cpp
   Filesystem/MftEnumerator.cpp

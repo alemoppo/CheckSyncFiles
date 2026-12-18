@@ -93,10 +93,10 @@ std::wstring CheckParentChain(const std::wstring& root, const std::wstring& abs,
     return {};
 }
 
-uint64_t FreeBytesOnVolume(const std::wstring& path) {
+std::optional<uint64_t> FreeBytesOnVolume(const std::wstring& path) {
     const std::wstring win = pathutil::AddLongPathPrefix(pathutil::NormalizeRoot(path));
     ULARGE_INTEGER free = {};
-    if (!GetDiskFreeSpaceExW(win.c_str(), &free, nullptr, nullptr)) return 0;
+    if (!GetDiskFreeSpaceExW(win.c_str(), &free, nullptr, nullptr)) return std::nullopt;
     return free.QuadPart;
 }
 

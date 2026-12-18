@@ -22,11 +22,17 @@ namespace test {
 struct TestCase {
     std::string name;
     bool passed = true;
+    bool skipped = false;
 };
 
 inline std::vector<TestCase>& Registry() {
     static std::vector<TestCase> r;
     return r;
+}
+
+inline void Skip(const char* reason) {
+    Registry().back().skipped = true;
+    std::cout << "  " << reason << "\n";
 }
 
 inline void Register(const std::string& name, const std::function<void()>& fn) {
@@ -44,22 +50,24 @@ inline void Register(const std::string& name, const std::function<void()>& fn) {
         Registry().back().passed = false;
         std::cerr << "  unexpected non-standard exception\n";
     }
-    std::cout << (Registry().back().passed ? "[PASS] " : "[FAIL] ") << name << "\n"
+    const auto& result = Registry().back();
+    std::cout << (!result.passed ? "[FAIL] " : result.skipped ? "[SKIP] " : "[PASS] ") << name << "\n"
               << std::flush;
 }
 
 inline int Summary() {
-    int failed = 0;
+    size_t failed = 0, skipped = 0;
     for (const auto& tc : Registry()) {
-        if (tc.passed) {
-            std::cout << "[PASS] " << tc.name << "\n";
-        } else {
+        if (!tc.passed) {
             ++failed;
             std::cout << "[FAIL] " << tc.name << "\n";
+        } else if (tc.skipped) {
+            ++skipped;
         }
     }
-    std::cout << "\n" << (Registry().size() - failed) << "/"
-              << Registry().size() << " passed\n";
+    const auto executed = Registry().size() - skipped;
+    std::cout << "\n" << executed - failed << "/" << executed << " passed, "
+              << failed << " failed, " << skipped << " skipped, " << Registry().size() << " total\n";
     return failed == 0 ? 0 : 1;
 }
 

@@ -1,5 +1,3 @@
-// ThreadPool tests (split out of the former monolithic test_main.cpp).
-
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -48,11 +46,13 @@
 #include "Profiling/HashProfile.h"
 #include "ScanController.h"
 #include "ScanOrchestrator.h"
+#include "Session/SessionStore.h"
 #include "TestHarness.h"
-#include "TestHelpers.h"
 #include "TestTree.h"
 #include "Threading/ThreadPool.h"
 #include "Util/StrictNumbers.h"
+
+#include "TestHelpers.h"
 
 namespace fs = std::filesystem;
 using namespace bv;
@@ -281,6 +281,7 @@ TEST("threadpool: waitOutstandingBelow() throttles, not drains", [] {
     pool.waitAll();
     CHECK_EQ(started.load(), k);
 });
+
 TEST("threadpool: metrics track backpressure waits and outstanding", [] {
     bv::ThreadPool pool(1);
     std::atomic<bool> taskStarted{false};

@@ -109,7 +109,7 @@ TEST("safety: partial Win32 listings cannot authorize a full or selected sync", 
         const auto dir = (denyA ? a : b) + L"\\private";
         ScopeGuard restore{[&] { RestoreAccess(dir); }};
         if (!DenyListAccess(dir, L"(RD)")) {
-            std::cout << "  (icacls unavailable, skipped)\n";
+            test::Skip("icacls unavailable");
             return;
         }
         for (bool resume : {false, true}) {
@@ -161,6 +161,24 @@ TEST("safety: partial Win32 listings cannot authorize a full or selected sync", 
     }
 });
 
+TEST("sync: zero available bytes block deletes before copies, unknown space permits execution", [] {
+    const auto a = MakeTempDir(), b = MakeTempDir();
+    CHECK(WriteFileBytes(a + L"\\new", "new", 3));
+    CHECK(WriteFileBytes(b + L"\\old", "old", 3));
+    const auto plan = BuildSyncPlan(RunScan(a, b, ScanMode::Size).results, a, b, true);
+    CHECK_EQ(plan.actions.size(), 2u);
+    const auto full = ExecutePlan(plan, nullptr, {}, {},
+        [](const std::wstring&) { return std::optional<uint64_t>{0}; });
+    CHECK(full.diskFullAbort);
+    CHECK_EQ(full.doneCount, 0u);
+    CHECK(ReadFileBytes(b + L"\\old") == "old");
+    CHECK(!fs::exists(b + L"\\new"));
+    const auto unknown = ExecutePlan(plan, nullptr, {}, {},
+        [](const std::wstring&) { return std::optional<uint64_t>{}; });
+    CHECK_EQ(unknown.doneCount, 2u);
+    CHECK(ReadFileBytes(b + L"\\new") == "new");
+});
+
 TEST("sync: both Windows disk-full codes request a plan abort", [] {
     CHECK(IsDiskFullCode(ERROR_DISK_FULL));
     CHECK(IsDiskFullCode(ERROR_HANDLE_DISK_FULL));
@@ -174,7 +192,7 @@ TEST("safety: junction root can be scanned but cannot be synchronized", [] {
     CHECK(WriteFileBytes(target + L"\\item", "a", 1));
     std::wstring err;
     if (!CreateLink(link, target, ReparseKind::Junction, err)) {
-        std::cout << "  (junction unavailable, skipped)\n";
+        test::Skip("junction unavailable");
         return;
     }
     ScanController controller(false);
@@ -252,7 +270,7 @@ TEST("safety: replacing a hard-linked file leaves its other name intact", [] {
     const auto dst = b + L"\\item", alias = outside + L"\\alias";
     CHECK(WriteFileBytes(dst, "old", 3));
     if (!CreateHardLinkW(alias.c_str(), dst.c_str(), nullptr)) {
-        std::cout << "  (hard links unavailable, skipped)\n";
+        test::Skip("hard links unavailable");
         return;
     }
     const auto scan = RunScan(a, b, ScanMode::Size);
@@ -1040,6 +1058,7 @@ bool TryFileSymlink(const std::wstring& link, const std::wstring& target,
 #define SKIP_WITHOUT_PRIVILEGE(err)                                              \
     do {                                                                         \
         CHECK((err).find(L"privilegi") != std::wstring::npos);                    \
+        test::Skip("symlink privilege unavailable");                             \
         return;                                                                  \
     } while (0)
 

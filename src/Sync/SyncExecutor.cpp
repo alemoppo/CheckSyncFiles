@@ -126,7 +126,8 @@ SyncActionResult RunLink(const SyncPlan& plan, const SyncAction& a,
 
 SyncReport ExecutePlan(const SyncPlan& plan, const std::atomic_bool* cancel,
                         const SyncProgressFn& onProgress,
-                        const std::function<void()>& onStagedChunkHashed) {
+                        const std::function<void()>& onStagedChunkHashed,
+                        decltype(&FreeBytesOnVolume) querySpace) {
     SyncReport report;
     const size_t total = plan.actions.size();
     size_t done = 0;
@@ -158,12 +159,12 @@ SyncReport ExecutePlan(const SyncPlan& plan, const std::atomic_bool* cancel,
     // Free-space precheck: inbound bytes clearly beyond the free space block
     // the whole plan before anything runs.
     if (plan.summary.bytesToCopy > 0) {
-        const uint64_t free = FreeBytesOnVolume(plan.destRoot);
-        if (free > 0 && plan.summary.bytesToCopy > free) {
+        const auto free = querySpace(plan.destRoot);
+        if (free && plan.summary.bytesToCopy > *free) {
             SyncActionResult r;
             r.message = L"spazio insufficiente: servono circa " +
                         std::to_wstring(plan.summary.bytesToCopy) + L" byte, liberi " +
-                        std::to_wstring(free) + L". Sincronizzazione non avviata.";
+                        std::to_wstring(*free) + L". Sincronizzazione non avviata.";
             report.items.push_back(std::move(r));
             ++report.failedCount;
             report.diskFullAbort = true;

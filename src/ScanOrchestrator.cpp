@@ -733,7 +733,7 @@ bool ScanOrchestrator::startSnapshotScan(const std::wstring& outFile) {
     if (worker_.joinable()) worker_.join();
 
     std::lock_guard<std::mutex> lk(mtx_);
-    if (running_ || verifyRunning_) return false; // another start won the race (defensive)
+    if (running_ || verifyRunning_ || syncRunning_) return false; // defensive re-check
 
     cancel_.store(false);
     resetForRunLocked();

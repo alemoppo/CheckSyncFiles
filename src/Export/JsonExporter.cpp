@@ -1,7 +1,7 @@
 #include "Export/JsonExporter.h"
 
 #include <cstdint>
-#include <fstream>
+#include "Filesystem/AtomicOutput.h"
 #include <string>
 #include <vector>
 
@@ -15,7 +15,7 @@ namespace {
 
 // One problem object. Shared by both overloads so the array shape stays
 // byte-identical.
-void WriteProblemObject(std::ofstream& out, const FileResult& p) {
+void WriteProblemObject(std::ostream& out, const FileResult& p) {
     out << "{\"status\":\"" << StatusToken(p.status)
         << "\",\"path\":\"" << JsonEscape(p.relativePath)
         << "\",\"size_source\":" << std::to_string(p.sizeSource)
@@ -27,7 +27,7 @@ void WriteProblemObject(std::ofstream& out, const FileResult& p) {
 
 // One slowest-directories list: "name":[{"dir":"...","seconds":N},...].
 // `lastList` selects the separator (no trailing comma before the next key).
-void WriteDirList(std::ofstream& out, const char* name,
+void WriteDirList(std::ostream& out, const char* name,
                   const std::vector<profiling::DirEntry>& entries, bool lastList = false) {
     out << "\"" << name << "\":[";
     bool first = true;
@@ -50,8 +50,8 @@ const char* VerifyPatternToken(PartialPattern pattern) {
 bool WriteJson(const std::wstring& filePath, const ResultSet& result,
                const profiling::DirTimingReport& timing, uint64_t hashCacheHits,
                const VerifyInfo& verify, std::wstring& error) {
-    std::ofstream out(pathutil::AddLongPathPrefix(filePath).c_str(),
-                      std::ios::binary | std::ios::out | std::ios::trunc);
+    AtomicOutput output(filePath);
+    auto& out = output.stream;
     if (!out) {
         error = L"impossibile creare il file di esportazione: " + filePath;
         return false;
@@ -88,13 +88,7 @@ bool WriteJson(const std::wstring& filePath, const ResultSet& result,
         << ",\"pattern\":\"" << VerifyPatternToken(verify.pattern) << "\""
         << ",\"random\":" << (verify.patternRandom ? "true" : "false") << "}}}\n";
 
-    out.flush();
-    if (!out.good()) {
-        error = L"errore di scrittura durante l'esportazione JSON: " + filePath;
-        return false;
-    }
-    error.clear();
-    return true;
+    return output.commit(error);
 }
 
 } // namespace exporting

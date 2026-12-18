@@ -40,7 +40,10 @@ TEST("reparse: mklink junction resolves kind and target", [] {
     const std::wstring link = root + L"\\link";
     CHECK(fs::create_directory(target));
     CHECK(WriteFileBytes(target + L"\\t.txt", "data", 4));
-    if (!CreateJunction(link, target)) return; // unsupported host: skip
+    if (!CreateJunction(link, target)) {
+        test::Skip("junction unavailable");
+        return;
+    }
     CHECK(GetReparseKind(link, true) == ReparseKind::Junction);
     std::wstring err;
     const std::wstring readBack = ReadLinkTarget(link, nullptr, &err);
@@ -69,7 +72,8 @@ TEST("reparse: file symlink round-trip (or privilege skip)", [] {
     std::wstring err;
     if (!CreateLink(link, target, ReparseKind::SymlinkFile, err)) {
         CHECK_MSG(err.find(L"privilegi") != std::wstring::npos, "privilege error text");
-        return; // no rights on this host: skip
+        test::Skip("symlink privilege unavailable");
+        return;
     }
     CHECK(GetReparseKind(link, false) == ReparseKind::SymlinkFile);
     CHECK(ReadLinkTarget(link) == target);
@@ -86,6 +90,7 @@ TEST("reparse: dir symlink kind (or privilege skip)", [] {
     std::wstring err;
     if (!CreateLink(link, target, ReparseKind::SymlinkDir, err)) {
         CHECK_MSG(err.find(L"privilegi") != std::wstring::npos, "privilege error text");
+        test::Skip("symlink privilege unavailable");
         return;
     }
     CHECK(GetReparseKind(link, true) == ReparseKind::SymlinkDir);

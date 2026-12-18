@@ -5,6 +5,7 @@
 #include <fstream>
 #include <string>
 
+#include "AtomicOutput.h"
 #include "PathUtil.h"
 
 namespace bv {
@@ -18,11 +19,7 @@ constexpr uint64_t kMaxPathLen = 1ull << 24;  // sanity bound on corrupt input
 constexpr uint64_t kMaxEntries = 1ull << 31;
 
 struct Writer {
-    std::ofstream out;
-
-    explicit Writer(const std::wstring& path) : out(pathutil::AddLongPathPrefix(path).c_str(),
-                                                   std::ios::binary | std::ios::out |
-                                                       std::ios::trunc) {}
+    std::ostream& out;
 
     bool PutU8(uint8_t v) {
         out.write(reinterpret_cast<const char*>(&v), 1);
@@ -97,7 +94,8 @@ bool WriteSnapshot(const std::wstring& filePath, const FileIndex& index,
         error = L"snapshot rifiutato: enumerazione incompleta";
         return false;
     }
-    Writer w(filePath);
+    AtomicOutput output(filePath);
+    Writer w{output.stream};
     if (!w.out) {
         error = L"impossibile creare lo snapshot: " + filePath;
         return false;
@@ -130,13 +128,7 @@ bool WriteSnapshot(const std::wstring& filePath, const FileIndex& index,
         }
     }
 
-    w.out.flush();
-    if (!w.out) {
-        error = L"errore di scrittura dello snapshot: " + filePath;
-        return false;
-    }
-    error.clear();
-    return true;
+    return output.commit(error);
 }
 
 bool ReadSnapshot(const std::wstring& filePath, FileIndex& index,

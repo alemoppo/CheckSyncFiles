@@ -1,5 +1,3 @@
-// Full-scan integration tests (split out of the former monolithic test_main.cpp).
-
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -48,11 +46,13 @@
 #include "Profiling/HashProfile.h"
 #include "ScanController.h"
 #include "ScanOrchestrator.h"
+#include "Session/SessionStore.h"
 #include "TestHarness.h"
-#include "TestHelpers.h"
 #include "TestTree.h"
 #include "Threading/ThreadPool.h"
 #include "Util/StrictNumbers.h"
+
+#include "TestHelpers.h"
 
 namespace fs = std::filesystem;
 using namespace bv;
@@ -388,8 +388,9 @@ TEST("access denied subdirectory is reported and scan continues", [] {
         if (f) { fputs("s", f); fclose(f); }
     }
 
+    const auto baseline = RunScan(dir + L"\\src", dir + L"\\dst", ScanMode::Presence);
     if (!DenyListAccess(denied)) {
-        std::cout << "  (icacls non disponibile, test saltato)\n";
+        test::Skip("icacls non disponibile");
         RestoreAccess(denied);
         return;
     }
@@ -399,6 +400,17 @@ TEST("access denied subdirectory is reported and scan continues", [] {
     CHECK_EQ(r.results.stats.accessDenied, 1ull);
     // a.txt at the root still compared: the scan continued past the error.
     CHECK_EQ(r.results.stats.identicalFiles, 4ull);
+    const auto outside = [](const ResultSet& results) {
+        std::set<std::pair<std::wstring, Status>> rows;
+        for (const auto& row : results.problems) {
+            if ((row.status == Status::Missing || row.status == Status::Extra) &&
+                row.relativePath != L"denied" && row.relativePath.rfind(L"denied\\", 0) != 0)
+                rows.emplace(row.relativePath, row.status);
+        }
+        return rows;
+    };
+    CHECK(!outside(baseline.results).empty());
+    CHECK(outside(r.results) == outside(baseline.results));
 });
 
 TEST("stress: 5000 files across 100 directories", [] {

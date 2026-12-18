@@ -156,7 +156,12 @@ No thread per file: workers process files from a shared queue during the hashing
 ### Binary snapshot and offline comparison
 
 The source index can be serialized to disk with `--snapshot-out <file>` (compact binary BVSI format,
-magic `0x49535642` v1; no JSON: for millions of files the binary is dozens of MB instead of hundreds).
+magic `0x49535642` v2; the reader also accepts v1).
+
+Snapshots, hash caches and CSV/JSON exports are streamed to a unique temporary file
+in the destination directory. The writer flushes and closes it before replacing
+the requested file. Allow enough space for both versions. An interrupted process
+can leave a `.bv-*.tmp` file. Durability depends on the filesystem and storage device.
 In **Content** mode the source is first hashed and the snapshot incorporates SHA-256 digests for each entry.
 
 With `--compare <snapshot> --dest <dest>` the source is not read at all: the index and footprints are
@@ -166,7 +171,7 @@ If the snapshot contains no footprints, Content verification is **degraded to Si
 The same offline comparison is available in the **GUI** with the **LOAD SNAP.** button
 (the source field is disabled and shown as `[snap] <file>`; a second click restores online mode).
 
-##### BVSI v1 binary format specification (v1)
+##### BVSI v2 binary format specification
 
 All integers are **little-endian**. `uN` = unsigned N-bit integer; a string is `u64 length + length bytes UTF-8`
 (nul terminator never).
@@ -174,7 +179,7 @@ All integers are **little-endian**. `uN` = unsigned N-bit integer; a string is `
 ```text
 Header:
   magic            u32  0x49535642            ("BVSI")
-  version          u32  1
+  version          u32  2
   caseSensitive    u8   0 = case-insensitive, 1 = case-sensitive
   sourceRoot       str  absolute source root (UTF-8)
   files            u64  file count (informative; recalculated on read)
@@ -190,6 +195,8 @@ Entries (repeated `count` times):
   fileId           u64  FileId (informative only)
   isDirectory      u8   0/1
   hasHash          u8   0/1
+  reparseKind      u8   ReparseKind value (v2)
+  linkTarget       str  UTF-8 target, empty for regular files (v2)
   digest           32 byte SHA-256 (only if hasHash == 1)
 ```
 
@@ -203,7 +210,7 @@ Layout with offsets and sizes (all little-endian):
 | Field        | Offset          | Bytes  | Description                       |
 |--------------|-----------------|--------|-----------------------------------|
 | magic        | 0               | 4      | `0x49535642` ("BVSI")             |
-| version      | 4               | 4      | 1                                 |
+| version      | 4               | 4      | 2 (also reads 1)                  |
 | caseSensitive| 8               | 1      | 0/1                               |
 | sourceRoot   | 9               | 8 + L  | u64 length + L bytes UTF-8        |
 | files        | 17 + L          | 8      | informative                       |
@@ -223,9 +230,12 @@ Where `L` = `sourceRoot` length. Entries follow immediately after the header; fo
 | fileId        | 28 + len        | 8                    | informative only               |
 | isDirectory   | 36 + len        | 1                    | 0/1                            |
 | hasHash       | 37 + len        | 1                    | 0/1                            |
-| digest        | 38 + len        | 32 (if hasHash)      | SHA-256                        |
+| reparseKind   | 38 + len        | 1                    | link type                      |
+| linkTarget    | 39 + len        | 8 + T                | length + T bytes UTF-8         |
+| digest        | 47 + len + T    | 32 (if hasHash)      | SHA-256                        |
 
-A full entry therefore occupies `38 + len + (hasHash ? 32 : 0)` bytes.
+A v2 entry occupies `47 + len + T + (hasHash ? 32 : 0)` bytes. In v1 both
+link fields are absent and the optional digest starts at `38 + len`.
 
 ### Export CSV / JSON
 
@@ -285,6 +295,11 @@ Older caches are ignored and rebuilt, and corrupt caches produce a warning.
 
 ## 8. Known limitations
 
+- Size and content verification cover the unnamed data stream only. Windows
+  may copy NTFS alternate data streams (ADS), but differences in named streams
+  are neither detected by comparison nor verified after copying.
+- Use separate, non-nested roots for synchronization. The identical-root check
+  does not prevent choosing a destination inside the source or vice versa.
 - A directory junction or symlink chosen as a scan root is read through Win32.
   Directory reparse points found below the root are reported as single entries.
 - An error on a directory (e.g. access denied) prevents seeing its children:
@@ -437,6 +452,10 @@ file stays in place until the copy passes validation and the rename succeeds.
 Full content mismatches also trigger SHA-256 checks on the staged copy and
 the old destination before replacement.
 
+Before any action, the executor checks the total bytes to copy against available
+space. A known shortage (including zero available bytes) blocks the whole plan.
+If the space query fails, execution proceeds and a disk-full error stops the plan.
+
 Keep both trees idle during synchronization. Entries without full hashes
 (including Extra files) can change undetected if size and timestamp are
 preserved. Path checks cannot exclude every concurrent rename. Type changes
@@ -523,6 +542,13 @@ bv_testgen <root> [--fixture] [--differing] [--stress N] [--large MB]
 - `--stress N`: N small files distributed across 100 directories;
 - `--large MB`: sparse files from MB MiB in `src/` and `dst/`.
 
+## Test results
+
+Run `ctest --test-dir build -V` to see individual results. `bv_tests` reports
+passed/executed, failures, skips and total registrations. Check `[SKIP]` lines:
+raw MFT tests need an elevated process on NTFS, and some link or ACL tests
+depend on Windows privileges. CTest reports the executable as one test.
+
 ## Structure
 
 ```text
@@ -530,6 +556,11 @@ src/
   main_cli.cpp            CLI (Phase 1)
   main_gui.cpp            entry GUI SDL3 (Phase 2)
   ScanController.h/.cpp   orchestration scan (chooses/fallback backend)
+  Filesystem/             enumeration, file index, BVSI and atomic output
+  Sync/                   planning, validation, execution and staged copies
+  Session/                checkpoints, recovery and resume
+  Profiling/              directory and hash timings
+  Export/                 CSV and JSON writers
   Errors.h                device disconnect error detection (Phase 5)
   UI/AppUI.{h,cpp}        SDL3 GUI (render, input, scan thread)
   UI/Utf.{h,cpp}          UTF-8/16 conversion for SDL
@@ -539,13 +570,13 @@ src/
     HashCache.h/.cpp      persistent SHA-256 cache (Phase 5)
     HashUtil.h            hash computation utilities
     PartialRead.h         partial content read planning (Phase 5)
-    ConcurrentComparer.h  concurrent comparison shard management
   Comparison/
     ScanMode.h            Presence / Size / Content
     ComparisonResult.h    Status, FileResult (with fullPath: dest for Extra,
                           source for Missing, failed side for errors),
                           Stats, ResultSet
     FileComparator.h/.cpp live and offline comparison (Phase 5)
+    SingleVerify.h/.cpp   selected file verification
     ConcurrentComparer.h  per-shard concurrent comparison orchestration
     MatchTable.h          live match table with throttle, backpressure,
                           cancellation and pending/peak tracking
@@ -554,6 +585,8 @@ src/
     StrictNumbers.h       strict numeric parsing, overflow protection
 tests/
   TestHarness.h, TestTree.h/.cpp, test_main.cpp
+  TestHelpers.h/.cpp      shared fixtures and cleanup
+  test_session.cpp, test_resume.cpp, test_reparse.cpp, test_sync.cpp, test_ui_logic.cpp
   test_hash.cpp           hash unit tests (Phase 3)
   test_orchestrator.cpp   orchestrator test suite (Phase 5)
   test_pathutil.cpp       path utility unit tests

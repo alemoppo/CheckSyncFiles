@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 
 namespace bv {
@@ -19,8 +20,8 @@ namespace sync {
 // Returns the absolute (unprefixed) path, or empty when rejected.
 std::wstring ResolveWithinRoot(const std::wstring& root, const std::wstring& rel);
 
-// Free bytes available on the volume hosting `path` (0 on error).
-uint64_t FreeBytesOnVolume(const std::wstring& path);
+// Zero means full; nullopt means the query failed.
+std::optional<uint64_t> FreeBytesOnVolume(const std::wstring& path);
 
 // Parent-chain containment: every EXISTING intermediate component of `abs`
 // below `root` must be a plain directory. A reparse point (junction, symlink,

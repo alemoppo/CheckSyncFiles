@@ -16,20 +16,21 @@ namespace fs = std::filesystem;
 
 namespace {
 
-std::vector<std::filesystem::path> g_cleanup;
+// Tests register during static initialization, in unspecified TU order.
+auto& CleanupList() {
+    static std::vector<std::filesystem::path> dirs;
+    return dirs;
+}
 int g_counter = 0;
 
 } // namespace
 
 std::wstring MakeTempDir() {
     const fs::path tmp = fs::temp_directory_path();
-    // NOTE: distinct "bvtestutil_" prefix (not "bvtest_"): test_main.cpp has
-    // its own same-shaped helper with an independent counter, so sharing the
-    // prefix reuses live directories across translation units.
     const fs::path dir = tmp / (L"bvtestutil_" + std::to_wstring(GetCurrentProcessId()) +
                                 L"_" + std::to_wstring(g_counter++));
     fs::create_directories(dir);
-    g_cleanup.push_back(dir);
+    CleanupList().push_back(dir);
     return dir.wstring();
 }
 
@@ -66,10 +67,10 @@ bool RemoveAllWin(const std::wstring& path) {
 }
 
 void CleanupTempDirs() {
-    for (const auto& p : g_cleanup) {
+    for (const auto& p : CleanupList()) {
         RemoveAllWin(p.wstring());
     }
-    g_cleanup.clear();
+    CleanupList().clear();
 }
 
 ScanReport RunScan(const std::wstring& src, const std::wstring& dst,

@@ -4,6 +4,7 @@
 #include <fstream>
 #include <mutex>
 
+#include "Filesystem/AtomicOutput.h"
 #include "Filesystem/PathUtil.h"
 #include "Util/Crc32.h"
 
@@ -128,8 +129,8 @@ size_t HashCache::size() const {
 
 bool HashCache::Save(std::wstring& error) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    std::ofstream out(pathutil::AddLongPathPrefix(pathutil::FromUtf8(filePath_)).c_str(),
-                      std::ios::binary | std::ios::out | std::ios::trunc);
+    AtomicOutput output(pathutil::FromUtf8(filePath_));
+    auto& out = output.stream;
     if (!out) {
         error = L"impossibile scrivere la cache hash: " + pathutil::FromUtf8(filePath_);
         return false;
@@ -156,13 +157,7 @@ bool HashCache::Save(std::wstring& error) const {
     }
     crc ^= 0xFFFFFFFFu;
     out.write(reinterpret_cast<const char*>(&crc), sizeof crc);
-    out.close();
-    if (!out.good()) {
-        error = L"errore di scrittura della cache hash";
-        return false;
-    }
-    error.clear();
-    return true;
+    return output.commit(error);
 }
 
 } // namespace hashing
