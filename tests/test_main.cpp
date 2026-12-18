@@ -236,6 +236,27 @@ TEST("pathutil: join and make absolute", [] {
     CHECK(MakeAbsolute(L"D:\\root", L"x\\y") == L"D:\\root\\x\\y");
 });
 
+TEST("pathutil: canonical containment and same-root identity", [] {
+    using bv::pathutil::CanonicalForCompare;
+    using bv::pathutil::FoldForCompare;
+    using bv::pathutil::IsAtOrBelow;
+    using bv::pathutil::SameRoot;
+    const std::wstring dir = MakeTempDir();
+    const std::wstring child = dir + L"\\missing\\leaf";
+    CHECK(!CanonicalForCompare(dir).empty());
+    CHECK(!CanonicalForCompare(child).empty());
+    CHECK(FoldForCompare(CanonicalForCompare(dir)) ==
+          FoldForCompare(CanonicalForCompare(dir + L"\\.")));
+    CHECK(IsAtOrBelow(child, dir));
+    CHECK(IsAtOrBelow(dir, dir + L"\\"));
+    CHECK(!IsAtOrBelow(dir, child));
+    CHECK(!IsAtOrBelow(dir + L"2", dir));
+    CHECK(!IsAtOrBelow(L"", dir));
+    CHECK(!IsAtOrBelow(dir, L""));
+    CHECK(SameRoot(dir, dir + L"\\"));
+    CHECK(!SameRoot(dir, child));
+});
+
 TEST("pathutil: case folding is ASCII + invariant", [] {
     using bv::pathutil::FoldForCompare;
     CHECK(FoldForCompare(L"Foto") == L"FOTO");

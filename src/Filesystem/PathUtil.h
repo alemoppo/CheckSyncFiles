@@ -6,6 +6,19 @@
 namespace bv {
 namespace pathutil {
 
+// True for two non-empty paths naming the same live comparison root.
+bool SameRoot(const std::wstring& a, const std::wstring& b);
+
+// Resolves a path to an absolute canonical form (long path prefix and UNC
+// aware) for case-insensitive containment/identity checks. Missing tail
+// components are kept lexically after resolving the existing prefix.
+// Returns an empty string when the path cannot be resolved.
+std::wstring CanonicalForCompare(const std::wstring& path);
+
+// True when `path` is at or below `root` (both canonicalized). Also returns
+// true on resolution failure, so safety checks fail closed.
+bool IsAtOrBelow(const std::wstring& path, const std::wstring& root);
+
 // Cleans a user-supplied root path:
 //  - strips a leading "\\?\" or "\\?\UNC\" prefix if present
 //  - removes trailing backslashes (keeping roots like "D:\\" and "\\\\server\\share")

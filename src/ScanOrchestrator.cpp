@@ -22,20 +22,7 @@ namespace {
 namespace fs = std::filesystem;
 
 bool AtOrBelow(const fs::path& path, const fs::path& root) {
-    if (path.empty() || root.empty()) return false;
-    std::error_code ec;
-    const auto child = fs::weakly_canonical(path, ec).make_preferred();
-    if (ec) return true;
-    const auto parent = fs::weakly_canonical(root, ec).make_preferred();
-    if (ec) return true;
-    auto c = child.begin();
-    for (const auto& part : parent) {
-        if (part.empty()) continue;
-        if (c == child.end() || pathutil::FoldForCompare(c->wstring()) !=
-                                   pathutil::FoldForCompare(part.wstring())) return false;
-        ++c;
-    }
-    return true;
+    return pathutil::IsAtOrBelow(path.wstring(), root.wstring());
 }
 
 void RemoveSessionFiles(const fs::path& directory) {

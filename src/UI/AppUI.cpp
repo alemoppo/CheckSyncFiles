@@ -41,7 +41,7 @@ namespace bv::ui {
 
 // Window geometry constants (constexpr: internal linkage, shared with Layout).
 constexpr int kMargin = 12;
-constexpr int kLabelW = 100;
+constexpr int kLabelW = 140;
 constexpr int kFieldH = 28;
 constexpr int kGap = 8;
 constexpr int kRowH = listgeo::kRowH;
@@ -2340,6 +2340,12 @@ void AppUI::OnTextInput(const char* text) {
 }
 
 void AppUI::startScanFromUi(bool resumeLoaded) {
+    const auto st = orch_.snapshot();
+    if (!st.useSnapshot && pathutil::SameRoot(st.source, st.dest)) {
+        MessageBoxW(nullptr, L"Sorgente (A) e destinazione (B) coincidono. Scegli due cartelle diverse.",
+                    L"Confronto non avviato", MB_OK | MB_ICONWARNING);
+        return;
+    }
     if (defaultRecoveryFolder_.empty()) {
         localNote_ = L"Cartella di lavoro per il salvataggio dei progressi non disponibile.";
         dirty_.store(true);
@@ -2646,7 +2652,7 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
              kMargin, 10, kTextHi);
 
     // ---- Sorgente row ----
-    DrawTextVCenter(renderer_, fontBody_, "Sorgente:", L.labelX, L.y1, kFieldH, kTextLo);
+    DrawTextVCenter(renderer_, fontBody_, "Sorgente (A):", L.labelX, L.y1, kFieldH, kTextLo);
     FillRect(renderer_, L.fieldX, L.y1, L.fieldW, kFieldH, kField);
     std::wstring srcText = st.source;
     RGBA srcCol = kTextHi;
@@ -2681,7 +2687,7 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
     DrawPickerButton(renderer_, fontBody_, L.sourceBrowse, overSrcBrowse);
 
     // ---- Destinazione row ----
-    DrawTextVCenter(renderer_, fontBody_, "Destinaz.:", L.labelX, L.y2, kFieldH, kTextLo);
+    DrawTextVCenter(renderer_, fontBody_, "Destinaz (B):", L.labelX, L.y2, kFieldH, kTextLo);
     FillRect(renderer_, L.fieldX, L.y2, L.fieldW, kFieldH, kField);
     DrawRect(renderer_, L.fieldX, L.y2, L.fieldW, kFieldH, st.destFocus ? kAccent : kBorder);
     if (st.destFocus) {

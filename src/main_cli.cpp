@@ -617,6 +617,11 @@ int MainImpl(int argc, wchar_t** argv) {
         return 0;
     }
 
+    if (args.compareFrom.empty() && bv::pathutil::SameRoot(args.source, args.dest)) {
+        std::wcerr << L"Sorgente (A) e destinazione (B) coincidono. Scegli due cartelle diverse.\n";
+        return 1;
+    }
+
     bv::ScanOptions options;
     options.source = args.source;
     options.destination = args.dest;
@@ -660,12 +665,12 @@ int MainImpl(int argc, wchar_t** argv) {
     }
 
     if (!args.compareFrom.empty()) {
-        std::wcout << L"Sorgente:      snapshot -> " << args.compareFrom << L"\n";
+        std::wcout << L"Sorgente (A):      snapshot -> " << args.compareFrom << L"\n";
     } else {
-        std::wcout << L"Sorgente:      " << options.source << L"\n";
+        std::wcout << L"Sorgente (A):      " << options.source << L"\n";
     }
     if (!options.destination.empty()) {
-        std::wcout << L"Destinazione:  " << options.destination << L"\n";
+        std::wcout << L"Destinaz (B):      " << options.destination << L"\n";
     }
     if (!args.snapshotOut.empty()) {
         std::wcout << L"Snapshot out:  " << args.snapshotOut << L"\n";

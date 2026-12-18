@@ -3,12 +3,132 @@
 #include <algorithm>
 #include <cstdio>
 #include <cwctype>
+#include <filesystem>
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
 namespace bv {
 namespace pathutil {
+
+bool SameRoot(const std::wstring& a, const std::wstring& b) {
+    if (a.empty() || b.empty()) return false;
+    const std::wstring ca = CanonicalForCompare(a);
+    const std::wstring cb = CanonicalForCompare(b);
+    if (!ca.empty() && !cb.empty()) return FoldForCompare(ca) == FoldForCompare(cb);
+    if (a == b) return true;
+    std::error_code ec;
+    return std::filesystem::equivalent(a, b, ec);
+}
+
+namespace {
+
+// Final normalized path of an existing file/directory (resolving symlinks,
+// junctions and 8.3 names). Returns false when the path cannot be opened.
+bool FinalPathForExisting(const std::wstring& abs, std::wstring& out) {
+    const HANDLE h = CreateFileW(AddLongPathPrefix(abs).c_str(), 0,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    std::wstring buf(512, L'\0');
+    for (;;) {
+        const DWORD n = GetFinalPathNameByHandleW(h, buf.data(), static_cast<DWORD>(buf.size()),
+                                                  FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+        if (n == 0) {
+            CloseHandle(h);
+            return false;
+        }
+        if (n < buf.size()) {
+            buf.resize(n);
+            break;
+        }
+        buf.resize(static_cast<size_t>(n) + 1);
+    }
+    CloseHandle(h);
+    out = NormalizeRoot(buf);
+    return !out.empty();
+}
+
+} // namespace
+
+std::wstring CanonicalForCompare(const std::wstring& path) {
+    if (path.empty()) return {};
+    std::wstring input = path;
+    for (wchar_t& c : input) {
+        if (c == L'/') c = L'\\';
+    }
+    input = NormalizeRoot(input);
+    if (input.empty()) return {};
+
+    // GetFullPathNameW preserves UNC roots and resolves relative/./.. forms.
+    // Absolute long inputs are prefixed so paths beyond MAX_PATH also work.
+    const bool absolute =
+        input.size() >= 2 &&
+        ((input[0] == L'\\' && input[1] == L'\\') ||
+         (iswalpha(static_cast<wint_t>(input[0])) != 0 && input[1] == L':'));
+    const std::wstring fullInput = absolute ? AddLongPathPrefix(input) : input;
+    const DWORD cap = GetFullPathNameW(fullInput.c_str(), 0, nullptr, nullptr);
+    if (cap == 0) return {};
+    std::wstring full(cap, L'\0');
+    const DWORD n = GetFullPathNameW(fullInput.c_str(), cap, full.data(), nullptr);
+    if (n == 0 || n >= cap) return {};
+    full.resize(n);
+    full = NormalizeRoot(full);
+    if (full.empty()) return {};
+
+    size_t rootLen = 0;
+    if (full.rfind(L"\\\\", 0) == 0) {
+        const size_t s1 = full.find(L'\\', 2);
+        if (s1 == std::wstring::npos || s1 == 2) return {};
+        const size_t s2 = full.find(L'\\', s1 + 1);
+        if (s2 == s1 + 1) return {}; // empty share name
+        rootLen = (s2 == std::wstring::npos) ? full.size() : s2;
+    } else if (full.size() >= 3 && iswalpha(static_cast<wint_t>(full[0])) != 0 &&
+               full[1] == L':' && full[2] == L'\\') {
+        rootLen = 3;
+    } else {
+        return {};
+    }
+
+    std::vector<std::wstring> tail;
+    std::wstring cur = full;
+    for (;;) {
+        std::wstring resolved;
+        if (FinalPathForExisting(cur, resolved)) {
+            for (auto it = tail.rbegin(); it != tail.rend(); ++it) {
+                if (resolved.back() != L'\\') resolved.push_back(L'\\');
+                resolved += *it;
+            }
+            return NormalizeRoot(resolved);
+        }
+        const DWORD attrs = GetFileAttributesW(AddLongPathPrefix(cur).c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES) return {}; // exists but cannot be opened
+        const DWORD err = GetLastError();
+        if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) return {};
+        if (cur.size() <= rootLen) return {};
+        const size_t slash = cur.rfind(L'\\');
+        if (slash == std::wstring::npos || slash + 1 >= cur.size()) return {};
+        tail.push_back(cur.substr(slash + 1));
+        std::wstring parent = cur.substr(0, slash);
+        if (parent.size() < rootLen) parent = cur.substr(0, rootLen);
+        else if (parent.size() == 2 && parent[1] == L':') parent += L'\\';
+        if (parent == cur) return {};
+        cur = std::move(parent);
+    }
+}
+
+bool IsAtOrBelow(const std::wstring& path, const std::wstring& root) {
+    if (path.empty() || root.empty()) return false;
+    const std::wstring child = CanonicalForCompare(path);
+    const std::wstring parent = CanonicalForCompare(root);
+    if (child.empty() || parent.empty()) return true;
+    const std::wstring foldedChild = FoldForCompare(child);
+    const std::wstring foldedParent = FoldForCompare(parent);
+    if (foldedChild.size() < foldedParent.size()) return false;
+    if (foldedChild.compare(0, foldedParent.size(), foldedParent) != 0) return false;
+    if (foldedChild.size() == foldedParent.size()) return true;
+    return foldedParent.back() == L'\\' || foldedChild[foldedParent.size()] == L'\\';
+}
 
 std::wstring NormalizeRoot(const std::wstring& root) {
     if (root.empty()) return root;
