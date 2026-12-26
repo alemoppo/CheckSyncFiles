@@ -1015,6 +1015,9 @@ int AppUI::run() {
 }
 
 bool AppUI::init() {
+    // Use the executable's icon group (app.rc) for both Windows icon sizes.
+    SDL_SetHint(SDL_HINT_WINDOWS_INTRESOURCE_ICON, "1");
+    SDL_SetHint(SDL_HINT_WINDOWS_INTRESOURCE_ICON_SMALL, "1");
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         return false;
     }

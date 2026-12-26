@@ -43,9 +43,12 @@ add_executable(bv_cli main_cli.cpp)
 target_link_libraries(bv_cli PRIVATE bv_core shell32)
 
 if(BUILD_GUI)
+  enable_language(RC)
+  set_source_files_properties(app.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/app.ico")
   find_package(SDL3 REQUIRED)
   find_package(SDL3_ttf REQUIRED)
   add_executable(bv_gui WIN32
+    app.rc
     main_gui.cpp
     UI/AppUI.cpp
     UI/Utf.cpp
