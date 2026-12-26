@@ -24,7 +24,9 @@ bool CopyFileStaged(const std::wstring& srcRoot, const std::wstring& srcAbs,
                     const std::wstring& dstRoot, const std::wstring& dstAbs,
                     const SyncAction& action, const std::atomic_bool* cancel,
                     std::wstring& error, uint32_t* winError = nullptr,
-                    const std::function<void()>& onStagedChunkHashed = {});
+                    const std::function<void()>& onStagedChunkHashed = {},
+                    bool forceFlush = true,
+                    const std::function<uint32_t(void*)>& flushOverride = {});
 
 // Creates every missing component of dirAbs (absent segments ok, file or
 // reparse point in the way = error). Every created level is verified

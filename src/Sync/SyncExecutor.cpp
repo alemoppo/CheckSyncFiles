@@ -72,7 +72,7 @@ SyncActionResult RunCopy(const SyncPlan& plan, const SyncAction& a,
         return r;
     }
     if (!CopyFileStaged(plan.sourceRoot, srcAbs, plan.destRoot, dstAbs, a, cancel, err,
-                        &winError, onStagedChunkHashed)) {
+                        &winError, onStagedChunkHashed, plan.forceFlush)) {
         SyncActionResult r = Fail(a.op, a.relativePath, err);
         r.winError = winError;
         if (IsCancelCode(winError, cancel)) {
@@ -130,6 +130,14 @@ SyncReport ExecutePlan(const SyncPlan& plan, const std::atomic_bool* cancel,
                         decltype(&FreeBytesOnVolume) querySpace) {
     SyncReport report;
     const size_t total = plan.actions.size();
+    if (total) {
+        const auto why = pathutil::LiveRootError(plan.sourceRoot, plan.destRoot);
+        if (!why.empty()) {
+            report.items.push_back(Fail(plan.actions.front().op, L"", why));
+            report.failedCount = 1;
+            return report;
+        }
+    }
     size_t done = 0;
     const auto progress = [&](const std::wstring& rel) {
         if (onProgress) onProgress(done, total, rel);

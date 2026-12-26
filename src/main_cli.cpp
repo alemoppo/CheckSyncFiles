@@ -617,9 +617,12 @@ int MainImpl(int argc, wchar_t** argv) {
         return 0;
     }
 
-    if (args.compareFrom.empty() && bv::pathutil::SameRoot(args.source, args.dest)) {
-        std::wcerr << L"Sorgente (A) e destinazione (B) coincidono. Scegli due cartelle diverse.\n";
-        return 1;
+    if (args.compareFrom.empty() && !args.dest.empty()) {
+        const auto error = bv::pathutil::LiveRootError(args.source, args.dest);
+        if (!error.empty()) {
+            std::wcerr << error << L"\n";
+            return 1;
+        }
     }
 
     bv::ScanOptions options;

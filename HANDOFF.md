@@ -18,6 +18,11 @@ Il tag `1.0.0` identifica la base della manutenzione `1.0.1`.
 
 - `ScanOrchestrator`: i comandi partono dal thread UI. Rilasciare il mutex
   prima di un join e ricontrollare scansione, verifica e sync subito dopo.
+- `LiveRootError`: controllare le radici prima del confronto live e di nuovo
+  in `ExecutePlan` prima di ogni modifica. Il controllo degli alias dipende
+  dagli identificativi restituiti dal filesystem.
+- `SyncPlan::forceFlush` è attivo per impostazione predefinita. Il pulsante
+  della GUI configura le copie del prossimo piano, anche per la singola riga.
 - `AtomicOutput`: snapshot BVSI v2, cache ed export usano un temporaneo
   nella stessa directory. `SessionStore` gestisce separatamente journal,
   rotazione `.prev` e pubblicazione esclusiva delle sessioni.

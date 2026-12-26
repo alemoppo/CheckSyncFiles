@@ -194,7 +194,7 @@ public:
         bool automatic = true;
         bool resumeLoaded = true;
     };
-    bool startLiveScan(const Recovery& recovery);
+    bool startLiveScan(const Recovery& recovery, std::wstring* rootError = nullptr);
     // Stops a managed comparison and publishes its final checkpoint at `file`.
     bool requestPause(std::wstring file);
     void stopWithoutSaving();

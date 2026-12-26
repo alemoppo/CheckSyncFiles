@@ -34,6 +34,7 @@ struct SyncPlan {
     Summary summary;
     // Human-readable "skipped: reason" lines for the confirm dialog.
     std::vector<std::string> skipped;
+    bool forceFlush = true; // frozen when the GUI submits a sync
 };
 
 // "Sincronizza tutto": render destRoot equal to sourceRoot.

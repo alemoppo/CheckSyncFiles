@@ -283,6 +283,12 @@ size, last-write time, effective verification level and the current file version
 the file is read without a cache hit. Cache format v3 includes a checksum.
 Older caches are ignored and rebuilt, and corrupt caches produce a warning.
 
+A cache hit reuses the saved digest without reading the file contents again.
+Silent corruption (bit rot) that leaves the version metadata unchanged can
+therefore go undetected. For an integrity check, run a fresh 100% Content
+comparison without `--hash-cache` or `--resume`. Windows and the storage
+device may still serve reads from their own caches.
+
 ### Advanced errors
 
 - **File modified during scan** (`ChangedDuringScan`): hashing checks enumeration
@@ -298,8 +304,13 @@ Older caches are ignored and rebuilt, and corrupt caches produce a warning.
 - Size and content verification cover the unnamed data stream only. Windows
   may copy NTFS alternate data streams (ADS), but differences in named streams
   are neither detected by comparison nor verified after copying.
-- Use separate, non-nested roots for synchronization. The identical-root check
-  does not prevent choosing a destination inside the source or vice versa.
+- Live comparisons and synchronization require separate, non-nested roots.
+  The GUI and CLI check before comparison; the executor checks again before
+  applying any plan. The checks resolve paths and compare volume and directory
+  IDs with ancestors where available. Aliases across network shares may escape
+  detection if the server presents different IDs or hides parent directories.
+  Avoid exposing the same tree through multiple shares. Offline snapshot
+  comparisons are unaffected.
 - A directory junction or symlink chosen as a scan root is read through Win32.
   Directory reparse points found below the root are reported as single entries.
 - An error on a directory (e.g. access denied) prevents seeing its children:
@@ -412,8 +423,9 @@ action completed, none failed, not interrupted).
 The right-click menu also offers per-row sync actions (live results only, never
 with a snapshot): "Copia A -> B" / "Copia B -> A", "Sostituisci con A -> B" /
 "Sostituisci con B -> A" (files and links), "Elimina da B", "Crea cartella in
-B", "Crea link in B", "Elimina cartella/link da B" (directory deletes ask for
-confirmation). The SINCRONIZZA button makes B equal to A: it builds a plan
+B", "Crea link in B", "Elimina cartella/link da B". Single-row deletes and
+replacements require confirmation (default: No). Deletions bypass the Recycle
+Bin. The SINCRONIZZA button makes B equal to A: it builds a plan
 (create dirs -> delete files/links -> delete dirs deepest first -> copy/replace
 files -> create/replace links), shows a summary with counts, estimated
 bytes and non-syncable items, and runs only after confirmation, with a
@@ -451,6 +463,14 @@ reparse points at a root or along the path below it. Copies use a unique
 file stays in place until the copy passes validation and the rename succeeds.
 Full content mismatches also trigger SHA-256 checks on the staged copy and
 the old destination before replacement.
+
+**Forza flush** (below SINCRONIZZA) defaults to ON at each launch. For each
+regular file copied, Windows must acknowledge `FlushFileBuffers` on the staged
+file before publication. A failed flush prevents that copy from being published.
+It cannot undo earlier actions, including deletions for type changes. OFF skips
+this extra flush and may speed up small-file batches. The setting is fixed for
+the duration of a sync and does not change checkpoint or export behavior.
+Hardware and network storage determine actual power-loss protection.
 
 Before any action, the executor checks the total bytes to copy against available
 space. A known shortage (including zero available bytes) blocks the whole plan.
