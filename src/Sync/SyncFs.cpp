@@ -13,6 +13,18 @@ namespace bv {
 namespace sync {
 namespace {
 
+std::wstring WinFailure(const wchar_t* operation, DWORD code, const std::wstring& path) {
+    wchar_t text[1024]{};
+    DWORD n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                             nullptr, code, 0, text, 1024, nullptr);
+    while (n && (text[n-1] == L'\r' || text[n-1] == L'\n')) --n;
+    auto message = std::wstring(operation) + L" (Windows " + std::to_wstring(code) + L")";
+    if (n) message += L": " + std::wstring(text, n);
+    message += L"\n" + path;
+    SetLastError(code);
+    return message;
+}
+
 std::wstring Prefixed(const std::wstring& abs) {
     return pathutil::AddLongPathPrefix(abs);
 }
@@ -57,8 +69,11 @@ bool PublishReplacement(const std::wstring& tmp, const std::wstring& dst,
                            OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     ScopedHandle guard{h};
     BY_HANDLE_FILE_INFORMATION info{};
-    if (h == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(h, &info) ||
-        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+    if (h == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(h, &info)) {
+        error = WinFailure(L"Apertura destinazione fallita", GetLastError(), abs);
+        return false;
+    }
+    if ((info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
         !MatchesEntry(abs, expected)) {
         error = L"destinazione modificata o in uso: " + abs;
         SetLastError(ERROR_INVALID_DATA);
@@ -75,7 +90,7 @@ bool PublishReplacement(const std::wstring& tmp, const std::wstring& dst,
     if (MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         return true;
     const DWORD code = GetLastError();
-    error = L"sostituzione fallita (codice " + std::to_wstring(code) + L"): " + abs;
+    error = WinFailure(L"Sostituzione fallita", code, abs);
     if (readOnly) {
         guard.handle = CreateFileW(dst.c_str(), access, FILE_SHARE_READ, nullptr,
                                    OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
@@ -92,27 +107,58 @@ bool PublishReplacement(const std::wstring& tmp, const std::wstring& dst,
     return false;
 }
 
-bool PreserveTimesAndAttrs(HANDLE source, const std::wstring& tmp, std::wstring& error) {
+bool PreserveTimesAndAttrs(HANDLE source, const std::wstring& tmp, std::wstring& error,
+                           bool forceFlush, const std::function<uint32_t(void*)>& flushOverride) {
     BY_HANDLE_FILE_INFORMATION info{};
     if (!GetFileInformationByHandle(source, &info)) {
-        error = L"lettura metadati sorgente fallita";
+        error = WinFailure(L"Lettura metadati sorgente fallita", GetLastError(), tmp);
         return false;
     }
     HANDLE h = CreateFileW(tmp.c_str(), FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES,
-                           FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_SHARE_READ | (forceFlush ? FILE_SHARE_WRITE : 0), nullptr, OPEN_EXISTING,
                            FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     ScopedHandle guard{h};
     BY_HANDLE_FILE_INFORMATION staged{};
-    if (h == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(h, &staged) ||
-        (staged.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+    if (h == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(h, &staged)) {
+        error = WinFailure(L"Apertura temporaneo fallita", GetLastError(), tmp);
+        return false;
+    }
+    if ((staged.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
         staged.nNumberOfLinks > 1 || staged.nFileSizeHigh != info.nFileSizeHigh ||
-        staged.nFileSizeLow != info.nFileSizeLow ||
-        !SetFileTime(h, &info.ftCreationTime, &info.ftLastAccessTime, &info.ftLastWriteTime) ||
+        staged.nFileSizeLow != info.nFileSizeLow) {
+        error = L"Verifica temporaneo fallita: " + tmp;
+        SetLastError(ERROR_INVALID_DATA);
+        return false;
+    }
+    ScopedHandle writer{INVALID_HANDLE_VALUE};
+    if (forceFlush) {
+        // CopyFileEx copies READONLY too. Clear it on the checked temporary
+        // only, then reopen that same object before restoring attributes.
+        if ((staged.dwFileAttributes & FILE_ATTRIBUTE_READONLY) &&
+            !SetAttributes(h, staged.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY)) {
+            error = WinFailure(L"Temporaneo di sola lettura", GetLastError(), tmp);
+            return false;
+        }
+        writer.handle = ReOpenFile(h, GENERIC_WRITE, FILE_SHARE_READ, FILE_FLAG_OPEN_REPARSE_POINT);
+        if (writer.handle == INVALID_HANDLE_VALUE) {
+            error = WinFailure(L"Apertura per flush fallita", GetLastError(), tmp);
+            return false;
+        }
+    }
+    if (!SetFileTime(h, &info.ftCreationTime, &info.ftLastAccessTime, &info.ftLastWriteTime) ||
         !SetAttributes(h, info.dwFileAttributes & (FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_HIDDEN |
                          FILE_ATTRIBUTE_NOT_CONTENT_INDEXED | FILE_ATTRIBUTE_READONLY |
                          FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_TEMPORARY))) {
-        error = L"verifica o scrittura metadati temporaneo fallita: " + tmp;
+        error = WinFailure(L"Scrittura metadati temporaneo fallita", GetLastError(), tmp);
         return false;
+    }
+    if (forceFlush) {
+        const DWORD code = flushOverride ? flushOverride(writer.handle) :
+            (FlushFileBuffers(writer.handle) ? ERROR_SUCCESS : GetLastError());
+        if (code != ERROR_SUCCESS) {
+            error = WinFailure(L"Flush fallito, copia non pubblicata", code, tmp);
+            return false;
+        }
     }
     return true;
 }
@@ -182,7 +228,8 @@ bool CopyFileStaged(const std::wstring& srcRoot, const std::wstring& srcAbs,
                     const std::wstring& dstRoot, const std::wstring& dstAbs,
                     const SyncAction& action, const std::atomic_bool* cancel,
                     std::wstring& error, uint32_t* winError,
-                    const std::function<void()>& onStagedChunkHashed) {
+                    const std::function<void()>& onStagedChunkHashed, bool forceFlush,
+                    const std::function<uint32_t(void*)>& flushOverride) {
     if (winError) *winError = ERROR_SUCCESS;
     const auto fail = [&](DWORD code) {
         if (winError) *winError = code;
@@ -205,7 +252,7 @@ bool CopyFileStaged(const std::wstring& srcRoot, const std::wstring& srcAbs,
                                 OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (reader == INVALID_HANDLE_VALUE) {
         const DWORD code = GetLastError();
-        error = L"apertura sorgente fallita: " + srcAbs;
+        error = WinFailure(L"Apertura sorgente fallita", code, srcAbs);
         return fail(code);
     }
     ScopedHandle guard{reader};
@@ -222,7 +269,7 @@ bool CopyFileStaged(const std::wstring& srcRoot, const std::wstring& srcAbs,
     if (!CopyFileExW(src.c_str(), tmp.c_str(), CopyProgressBridge,
                      const_cast<std::atomic_bool*>(cancel), nullptr, COPY_FILE_FAIL_IF_EXISTS)) {
         const DWORD code = GetLastError();
-        error = L"copia temporanea fallita (codice " + std::to_wstring(code) + L"): " + srcAbs;
+        error = WinFailure(L"Copia temporanea fallita", code, srcAbs);
         // A collision is not ours to clean up. PROGRESS_CANCEL removes the partial copy.
         return fail(code);
     }
@@ -233,7 +280,8 @@ bool CopyFileStaged(const std::wstring& srcRoot, const std::wstring& srcAbs,
         }
         return fail(code);
     };
-    if (!PreserveTimesAndAttrs(reader, tmp, error)) return discard(GetLastError());
+    if (!PreserveTimesAndAttrs(reader, tmp, error, forceFlush, flushOverride))
+        return discard(GetLastError());
     // The full digest (when available) also catches edits with restored mtimes.
     if (!unchanged() || !MatchesDigest(temp, action.source, cancel, onStagedChunkHashed) ||
         !MatchesDigest(dstAbs, action.destination, cancel) || !unchanged() ||
@@ -252,7 +300,7 @@ bool CopyFileStaged(const std::wstring& srcRoot, const std::wstring& srcAbs,
         // No REPLACE_EXISTING: a new arrival must survive the rename race.
         if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_WRITE_THROUGH)) {
             const DWORD code = GetLastError();
-            error = L"rinomina fallita (codice " + std::to_wstring(code) + L"): " + dstAbs;
+            error = WinFailure(L"Rinomina fallita", code, dstAbs);
             return discard(code);
         }
     }
@@ -283,8 +331,7 @@ bool CreateDirAll(const std::wstring& root, const std::wstring& dirAbs,
             const DWORD code = GetLastError();
             if (code != ERROR_ALREADY_EXISTS) {
                 if (winError) *winError = code;
-                error = L"creazione cartella fallita (codice " + std::to_wstring(code) +
-                        L"): " + cur;
+                error = WinFailure(L"Creazione cartella fallita", code, cur);
                 return false;
             }
         }
@@ -327,8 +374,7 @@ bool DeletePlannedLeaf(const std::wstring& root, const std::wstring& abs,
                            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         const DWORD code = GetLastError();
-        error = L"apertura per eliminazione fallita (codice " + std::to_wstring(code) +
-                L"): " + abs;
+        error = WinFailure(L"Apertura per eliminazione fallita", code, abs);
         return false;
     }
     ScopedHandle guard{h};
@@ -351,7 +397,7 @@ bool DeletePlannedLeaf(const std::wstring& root, const std::wstring& abs,
     FILE_DISPOSITION_INFO disposition{TRUE};
     if (!SetFileInformationByHandle(h, FileDispositionInfo, &disposition, sizeof disposition)) {
         const DWORD code = GetLastError();
-        error = L"eliminazione fallita (codice " + std::to_wstring(code) + L"): " + abs;
+        error = WinFailure(L"Eliminazione fallita", code, abs);
         if (readOnly && !SetAttributes(h, info.dwFileAttributes))
             error += L" (ripristino attributi fallito)";
         return false;
@@ -388,8 +434,7 @@ DeleteDirOutcome DeleteDirGuarded(const std::wstring& root, const std::wstring& 
                 out.ok = true; // already gone
                 return out;
             }
-            out.message = L"lettura cartella fallita (codice " + std::to_wstring(code) +
-                          L"): " + dirAbs;
+            out.message = WinFailure(L"Lettura cartella fallita", code, dirAbs);
             return out;
         }
         if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
@@ -411,8 +456,7 @@ DeleteDirOutcome DeleteDirGuarded(const std::wstring& root, const std::wstring& 
         const DWORD code = GetLastError();
         if (code != ERROR_FILE_NOT_FOUND && code != ERROR_PATH_NOT_FOUND) {
             out.skipped = (code == ERROR_DIR_NOT_EMPTY);
-            out.message = L"cartella preservata (codice " + std::to_wstring(code) +
-                          L"): " + dirAbs;
+            out.message = WinFailure(L"Cartella preservata", code, dirAbs);
             return out;
         }
     }

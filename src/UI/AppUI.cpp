@@ -75,7 +75,7 @@ struct Layout {
     // AVVIA) + resume button (right of CARICA SNAP.).
     SDL_FRect saveProgChk, recoveryFolderBtn, resumeBtn;
     // Sync: global "Sincronizza tutto" A -> B (right of RIPRENDI).
-    SDL_FRect syncBtn;
+    SDL_FRect syncBtn, flushBtn;
     // Multi-selection bar (above the list).
     SDL_FRect selAllBtn, selNoneBtn, selectionActionsBtn;
 };
@@ -261,6 +261,7 @@ Layout ComputeLayout(int W, int H) {
     L.caricaBtn = {static_cast<float>(kMargin + 390), static_cast<float>(L.y5), 150.0f, 30.0f};
     L.resumeBtn = {static_cast<float>(kMargin + 550), static_cast<float>(L.y5), 130.0f, 30.0f};
     L.syncBtn = {static_cast<float>(kMargin + 690), static_cast<float>(L.y5), 140.0f, 30.0f};
+    L.flushBtn = {L.syncBtn.x, L.recoveryFolderBtn.y, L.syncBtn.w, L.recoveryFolderBtn.h};
 
     L.selAllBtn = {static_cast<float>(kMargin), static_cast<float>(L.yBar), 190.0f, 24.0f};
     L.selNoneBtn = {static_cast<float>(kMargin + 198), static_cast<float>(L.yBar), 92.0f,
@@ -1073,6 +1074,7 @@ int AppUI::TipControlIdAt(const Layout& L, int mx, int my) const {
     if (hit(mx, my, L.resumeBtn)) return 6;
     if (hit(mx, my, L.syncBtn)) return 7;
     if (hit(mx, my, L.recoveryFolderBtn)) return 8;
+    if (hit(mx, my, L.flushBtn)) return 9;
     return 0;
 }
 
@@ -1454,6 +1456,11 @@ void AppUI::OnMouseDown(int mx, int my) {
     if (hit(mx, my, L.resumeBtn) && !running) {
         onLoadResumeSession();
         dirty_.store(true);
+    }
+    if (hit(mx, my, L.flushBtn) && !st.syncRunning) {
+        forceFlush_ = !forceFlush_;
+        dirty_.store(true);
+        return;
     }
     if (hit(mx, my, L.syncBtn) && !running && !st.verifyRunning && !st.syncRunning &&
         !st.checkpointAborted) {
@@ -1911,6 +1918,7 @@ void AppUI::RequestSyncAction(const CtxMenuItem& item) {
         }
         auto plan = sync::BuildManualSelectionPlan(compatible, action.op, resultsSourceRoot_,
                                                    resultsDestRoot_, action.toA);
+        plan.forceFlush = forceFlush_;
         plan.skipped.insert(plan.skipped.end(), std::make_move_iterator(skipped.begin()),
                             std::make_move_iterator(skipped.end()));
         const std::wstring title = pathutil::FromUtf8(action.label);
@@ -1936,16 +1944,11 @@ void AppUI::RequestSyncAction(const CtxMenuItem& item) {
         dirty_.store(true);
         return;
     }
-    // Single-row deletes can only remove an empty directory.
-    if (action.op == bv::sync::ManualOp::DeleteAtDst &&
-        plan.actions[0].op == bv::sync::SyncOp::DirDelete) {
-        std::wstring rel = item.path;
-        if (rel.size() > 60) rel = L"..." + rel.substr(rel.size() - 57);
-        const std::wstring q =
-            L"Eliminare la cartella in B:\n" + rel +
-            L"\n\nLa cartella verrà eliminata solo se vuota. Procedere?";
-        if (MessageBoxW(nullptr, q.c_str(), L"Elimina cartella",
-                        MB_OKCANCEL | MB_ICONWARNING) != IDOK) {
+    plan.forceFlush = forceFlush_;
+    const auto q = sync::SingleActionWarning(plan);
+    if (!q.empty()) {
+        if (MessageBoxW(nullptr, q.c_str(), L"Conferma operazione",
+                        MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) != IDYES) {
             dirty_.store(true);
             return;
         }
@@ -1979,8 +1982,9 @@ void AppUI::onSyncAll() {
         dirty_.store(true);
         return;
     }
-    const bv::sync::SyncPlan plan =
+    bv::sync::SyncPlan plan =
         bv::sync::BuildSyncPlan(uiResults_, resultsSourceRoot_, resultsDestRoot_, true);
+    plan.forceFlush = forceFlush_;
     if (plan.actions.empty()) {
         if (plan.skipped.empty()) {
             localNote_ = L"Niente da sincronizzare: B e gia uguale ad A.";
@@ -2026,8 +2030,9 @@ void AppUI::onSyncSelection(bool toA) {
         dirty_.store(true);
         return;
     }
-    const bv::sync::SyncPlan plan = bv::sync::BuildSelectionPlan(
+    bv::sync::SyncPlan plan = bv::sync::BuildSelectionPlan(
         uiResults_, rels, resultsSourceRoot_, resultsDestRoot_, toA);
+    plan.forceFlush = forceFlush_;
     const std::wstring heading =
         L"Sincronizza selezionati (" + std::to_wstring(rels.size()) + L" righe): rendi " +
         (toA ? L"A uguale a B." : L"B uguale ad A.");
@@ -2341,22 +2346,20 @@ void AppUI::OnTextInput(const char* text) {
 
 void AppUI::startScanFromUi(bool resumeLoaded) {
     const auto st = orch_.snapshot();
-    if (!st.useSnapshot && pathutil::SameRoot(st.source, st.dest)) {
-        MessageBoxW(nullptr, L"Sorgente (A) e destinazione (B) coincidono. Scegli due cartelle diverse.",
-                    L"Confronto non avviato", MB_OK | MB_ICONWARNING);
-        return;
-    }
     if (defaultRecoveryFolder_.empty()) {
         localNote_ = L"Cartella di lavoro per il salvataggio dei progressi non disponibile.";
         dirty_.store(true);
         return;
     }
     const auto working = std::filesystem::path(defaultRecoveryFolder_) / L"Working";
-    if (orch_.startLiveScan({recoveryFolder_, working.wstring(), saveProgress_, resumeLoaded})) {
+    std::wstring rootError;
+    if (orch_.startLiveScan({recoveryFolder_, working.wstring(), saveProgress_, resumeLoaded}, &rootError)) {
         resultsReadySeen_ = false;
         localNote_.clear();
         ClearRowSelection();
         CloseContextMenu();
+    } else if (!rootError.empty()) {
+        MessageBoxW(nullptr, rootError.c_str(), L"Confronto non avviato", MB_OK | MB_ICONWARNING);
     }
 }
 
@@ -2847,6 +2850,14 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
         else
             DrawToggleDisabled(renderer_, fontBody_, "Cambia cartella…", fx, L.yCkpt, fw,
                                kCkptCtlH);
+        const auto& flush = L.flushBtn;
+        const char* text = forceFlush_ ? "Forza flush: ON" : "Forza flush: OFF";
+        if (st.syncRunning)
+            DrawToggleDisabled(renderer_, fontBody_, text, static_cast<int>(flush.x), L.yCkpt,
+                               static_cast<int>(flush.w), kCkptCtlH);
+        else
+            DrawToggle(renderer_, fontBody_, text, static_cast<int>(flush.x), L.yCkpt,
+                       static_cast<int>(flush.w), kCkptCtlH, forceFlush_, hit(mix, miy, flush));
     }
 
     // Hash worker count, display only: live while hashing, last run otherwise.
@@ -3268,6 +3279,10 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
                     break;
                 case 8:
                     tipText = "Cartella dei checkpoint automatici: " + ToUtf8(recoveryFolder_);
+                    break;
+                case 9:
+                    tipText = "Durante la sincronizzazione, chiede a Windows di confermare la scrittura "
+                              "di ogni copia prima della rinomina. Può rallentare la copia di molti file.";
                     break;
             }
             DrawTooltip(renderer_, fontBody_, tipText, static_cast<int>(mx),

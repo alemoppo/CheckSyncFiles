@@ -546,7 +546,8 @@ bool ScanOrchestrator::startLiveScan() {
     return startLiveScan(Recovery{});
 }
 
-bool ScanOrchestrator::startLiveScan(const Recovery& recovery) {
+bool ScanOrchestrator::startLiveScan(const Recovery& recovery, std::wstring* rootError) {
+    if (rootError) rootError->clear();
     {
         std::lock_guard<std::mutex> lk(mtx_);
         if (running_ || verifyRunning_ || syncRunning_) return false;
@@ -569,6 +570,14 @@ bool ScanOrchestrator::startLiveScan(const Recovery& recovery) {
     std::lock_guard<std::mutex> lk(mtx_);
     if (running_ || verifyRunning_ || syncRunning_) return false;
 
+    if (!useSnapshot_) {
+        const auto why = pathutil::LiveRootError(source_, dest_);
+        if (!why.empty()) {
+            statusNote_ = why;
+            if (rootError) *rootError = why;
+            return false;
+        }
+    }
     const bool managed = !recovery.workingFolder.empty();
     const bool temporary = managed &&
         (!recovery.automatic || (checkpointRows_ == 0 && checkpointSecs_ == 0));

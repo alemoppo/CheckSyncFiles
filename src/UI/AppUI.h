@@ -151,6 +151,7 @@ private:
     // standbyDone_; cancelled/failed runs never suspend).
     bool standbyAfterRun_ = false;
     bool saveProgress_ = true;
+    bool forceFlush_ = true;
     std::wstring defaultRecoveryFolder_;
     std::wstring recoveryFolder_;
     bool standbyDone_ = false;

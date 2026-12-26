@@ -82,6 +82,113 @@ std::string ReadAll(const std::wstring& path) {
 
 } // namespace
 
+TEST("safety: nested live roots block scan and every sync before any deletion", [] {
+    const auto parent = MakeTempDir(), child = parent + L"\\foto";
+    CHECK(fs::create_directory(child));
+    CHECK(WriteFileBytes(child + L"\\x.jpg", "keep", 4));
+    CHECK(WriteFileBytes(parent + L"\\other", "safe", 4));
+    for (bool reverse : {true, false}) {
+        const auto& a = reverse ? child : parent;
+        const auto& b = reverse ? parent : child;
+        ScanOrchestrator orch;
+        orch.setSource(a);
+        orch.setDest(b);
+        CHECK(!orch.startLiveScan());
+        CHECK(!orch.snapshot().running);
+        CHECK(orch.snapshot().statusNote.find(L"contiene") != std::wstring::npos);
+        const auto extra = MakeRow(Status::Extra, reverse ? L"foto\\x.jpg" : L"x.jpg", false, 0, 4);
+        ResultSet rows;
+        rows.problems.push_back(extra);
+        for (const auto& plan : {BuildSyncPlan(rows, a, b),
+                                 BuildSingleActionPlan(extra, ManualOp::DeleteAtDst, a, b, false),
+                                 BuildSelectionPlan(rows, {extra.relativePath}, a, b, false)}) {
+            CHECK(!plan.actions.empty());
+            const auto report = ExecutePlan(plan, nullptr);
+            CHECK_EQ(report.failedCount, 1u);
+            CHECK_EQ(report.doneCount, 0u);
+            CHECK(ReadAll(child + L"\\x.jpg") == "keep");
+        }
+    }
+    CHECK(ReadAll(parent + L"\\other") == "safe");
+    CHECK(!pathutil::LiveRootError(parent, child + L"\\..").empty());
+    CHECK(!pathutil::LiveRootError(child, child).empty());
+    CHECK(pathutil::LiveRootError(child, parent + L"\\foto2").empty());
+});
+
+TEST("safety: aliases of a parent directory also block nested sync", [] {
+    const auto dir = MakeTempDir(), alias = MakeTempDir() + L"\\alias";
+    CHECK(fs::create_directory(dir + L"\\sub"));
+    if (!CreateJunction(alias, dir)) {
+        test::Skip("junction unavailable");
+        return;
+    }
+    CHECK(!pathutil::LiveRootError(alias, dir + L"\\sub").empty());
+    CHECK(!pathutil::LiveRootError(alias + L"\\sub", dir).empty());
+});
+
+TEST("sync: single destructive actions require explicit confirmation on the correct side", [] {
+    const auto warning = [](const FileResult& row, ManualOp op, bool reverse = false) {
+        return SingleActionWarning(BuildSingleActionPlan(row, op, L"C:\\A", L"C:\\B", reverse));
+    };
+    CHECK(warning(MakeRow(Status::Missing, L"x"), ManualOp::CopyToDst).empty());
+    CHECK(warning(MakeRow(Status::Extra, L"x"), ManualOp::DeleteAtDst).find(L"C:\\B\\x") != std::wstring::npos);
+    CHECK(warning(MakeRow(Status::Extra, L"x", false, 0, 0, ReparseKind::SymlinkFile),
+                  ManualOp::DeleteAtDst).find(L"solo il link") != std::wstring::npos);
+    CHECK(warning(MakeRow(Status::Extra, L"x", true), ManualOp::DeleteAtDst).find(L"vuota") != std::wstring::npos);
+    const auto replace = warning(MakeRow(Status::SizeMismatch, L"x"), ManualOp::ReplaceToDst, true);
+    CHECK(replace.find(L"C:\\A\\x") < replace.find(L"C:\\B\\x"));
+    CHECK(replace.find(L"C:\\B\\x") != std::wstring::npos);
+});
+
+TEST("sync: flush failure preserves old file, OFF bypasses flush, ON preserves read-only", [] {
+    const auto a = MakeTempDir(), b = MakeTempDir();
+    const auto src = a + L"\\x", dst = b + L"\\x";
+    CHECK(WriteFileBytes(src, "new!", 4));
+    CHECK(WriteFileBytes(dst, "old", 3));
+    CHECK(SetFileAttributesW(src.c_str(), FILE_ATTRIBUTE_READONLY));
+    const auto plan = BuildSyncPlan(RunScan(a,b,ScanMode::Size).results,a,b);
+    CHECK(plan.forceFlush);
+    CHECK_EQ(plan.actions.size(), 1u);
+    if (plan.actions.empty()) return;
+    std::wstring error;
+    uint32_t code = 0;
+    int calls = 0;
+    const auto failFlush = [&](void*) { ++calls; return ERROR_DISK_FULL; };
+    CHECK(!CopyFileStaged(a,src,b,dst,plan.actions.front(),nullptr,error,&code,{},true,failFlush));
+    CHECK_EQ(calls, 1);
+    CHECK_EQ(code, static_cast<uint32_t>(ERROR_DISK_FULL));
+    CHECK(error.find(L"Flush") != std::wstring::npos);
+    CHECK(ReadAll(dst) == "old");
+    CHECK(std::distance(fs::directory_iterator(b), fs::directory_iterator{}) == 1);
+    CHECK(CopyFileStaged(a,src,b,dst,plan.actions.front(),nullptr,error,&code,{},false,failFlush));
+    CHECK_EQ(calls, 1);
+    CHECK(ReadAll(dst) == "new!");
+    CHECK(SetFileAttributesW(dst.c_str(), FILE_ATTRIBUTE_NORMAL));
+    CHECK(DeleteFileW(dst.c_str()));
+    const auto copy = BuildSyncPlan(RunScan(a,b,ScanMode::Size).results,a,b);
+    CHECK_EQ(ExecutePlan(copy,nullptr).doneCount, 1u);
+    CHECK(ReadAll(dst) == "new!");
+    CHECK(GetFileAttributesW(dst.c_str()) & FILE_ATTRIBUTE_READONLY);
+    CHECK(GetFileAttributesW(src.c_str()) & FILE_ATTRIBUTE_READONLY);
+});
+
+TEST("sync: source locked for writing reports Windows sharing violation", [] {
+    const auto a = MakeTempDir(), b = MakeTempDir();
+    const auto src = a + L"\\x";
+    CHECK(WriteFileBytes(src, "abc", 3));
+    const auto plan = BuildSyncPlan(RunScan(a,b,ScanMode::Size).results,a,b);
+    HANDLE writer = CreateFileW(src.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                                nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(writer != INVALID_HANDLE_VALUE);
+    const auto report = ExecutePlan(plan, nullptr);
+    CloseHandle(writer);
+    CHECK_EQ(report.failedCount, 1u);
+    if (report.items.empty()) return;
+    CHECK_EQ(report.items.front().winError, static_cast<uint32_t>(ERROR_SHARING_VIOLATION));
+    CHECK(report.items.front().message.find(L"Windows 32") != std::wstring::npos);
+    CHECK(fs::is_empty(b));
+});
+
 TEST("safety: partial Win32 listings cannot authorize a full or selected sync", [] {
     const auto a = MakeTempDir(), b = MakeTempDir(), work = MakeTempDir();
     for (const auto& root : {a, b}) {

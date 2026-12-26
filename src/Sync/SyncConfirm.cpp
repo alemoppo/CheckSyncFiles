@@ -5,6 +5,23 @@
 namespace bv {
 namespace sync {
 
+std::wstring SingleActionWarning(const SyncPlan& plan) {
+    if (plan.actions.empty()) return {};
+    const auto& a = plan.actions.front();
+    const bool remove = plan.actions.size() == 1 && (a.op == SyncOp::FileDelete ||
+                        a.op == SyncOp::LinkDelete || a.op == SyncOp::DirDelete);
+    if (!remove && !a.destination.present && a.op != SyncOp::FileReplace &&
+        a.op != SyncOp::LinkReplace) return {};
+    std::wstring text = remove ? L"Eliminare definitivamente da " : L"Sostituire in ";
+    text += plan.sourceIsA ? L"B" : L"A";
+    text += L"?\n" + pathutil::MakeAbsolute(plan.destRoot, a.relativePath);
+    if (!remove)
+        text += L"\n\nCon:\n" + pathutil::MakeAbsolute(plan.sourceRoot, a.relativePath);
+    if (a.op == SyncOp::DirDelete) text += L"\n\nLa cartella sarà eliminata solo se vuota.";
+    if (a.op == SyncOp::LinkDelete) text += L"\n\nVerrà eliminato solo il link.";
+    return text + L"\n\nL'operazione non si può annullare. Il Cestino non verrà usato.";
+}
+
 std::wstring SyncConfirmText(const SyncPlan& plan, const std::wstring& heading) {
     const auto& s = plan.summary;
     std::wstring t = heading + L"\n\n";

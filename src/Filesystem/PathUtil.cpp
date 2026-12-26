@@ -11,17 +11,53 @@
 namespace bv {
 namespace pathutil {
 
-bool SameRoot(const std::wstring& a, const std::wstring& b) {
-    if (a.empty() || b.empty()) return false;
-    const std::wstring ca = CanonicalForCompare(a);
-    const std::wstring cb = CanonicalForCompare(b);
-    if (!ca.empty() && !cb.empty()) return FoldForCompare(ca) == FoldForCompare(cb);
-    if (a == b) return true;
-    std::error_code ec;
-    return std::filesystem::equivalent(a, b, ec);
+namespace {
+
+bool ContainsPath(const std::wstring& parent, const std::wstring& child) {
+    return child.compare(0, parent.size(), parent) == 0 &&
+           (child.size() == parent.size() || parent.back() == L'\\' ||
+            child[parent.size()] == L'\\');
 }
 
-namespace {
+// Compare directory identities across different drive/share spellings. Some
+// SMB servers don't supply reliable IDs, so canonical paths remain essential.
+struct DirectoryId {
+    DWORD volume = 0;
+    ULONGLONG index = 0;
+    bool matches(const DirectoryId& other) const {
+        return index && volume == other.volume && index == other.index;
+    }
+};
+
+DirectoryId Identify(const std::wstring& path) {
+    HANDLE h = CreateFileW(AddLongPathPrefix(path).c_str(), 0,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return {};
+    BY_HANDLE_FILE_INFORMATION info{};
+    const bool ok = GetFileInformationByHandle(h, &info) != FALSE;
+    CloseHandle(h);
+    if (!ok || !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return {};
+    return {info.dwVolumeSerialNumber,
+            (static_cast<ULONGLONG>(info.nFileIndexHigh) << 32) | info.nFileIndexLow};
+}
+
+bool HasAncestor(std::wstring path, DirectoryId id) {
+    if (!id.index) return false;
+    size_t boundary = 3; // X:\ drive root
+    if (path.rfind(L"\\\\", 0) == 0) {
+        const auto server = path.find(L'\\', 2);
+        if (server == std::wstring::npos) return false;
+        boundary = path.find(L'\\', server + 1); // never open just the server
+    }
+    while (path.size() > boundary) {
+        const auto slash = path.rfind(L'\\');
+        if (slash == std::wstring::npos) break;
+        path.resize(slash < boundary ? boundary : slash);
+        if (id.matches(Identify(path))) return true;
+    }
+    return false;
+}
 
 // Final normalized path of an existing file/directory (resolving symlinks,
 // junctions and 8.3 names). Returns false when the path cannot be opened.
@@ -61,16 +97,11 @@ std::wstring CanonicalForCompare(const std::wstring& path) {
     if (input.empty()) return {};
 
     // GetFullPathNameW preserves UNC roots and resolves relative/./.. forms.
-    // Absolute long inputs are prefixed so paths beyond MAX_PATH also work.
-    const bool absolute =
-        input.size() >= 2 &&
-        ((input[0] == L'\\' && input[1] == L'\\') ||
-         (iswalpha(static_cast<wint_t>(input[0])) != 0 && input[1] == L':'));
-    const std::wstring fullInput = absolute ? AddLongPathPrefix(input) : input;
-    const DWORD cap = GetFullPathNameW(fullInput.c_str(), 0, nullptr, nullptr);
+    // Apply the extended prefix only after resolving dot components.
+    const DWORD cap = GetFullPathNameW(input.c_str(), 0, nullptr, nullptr);
     if (cap == 0) return {};
     std::wstring full(cap, L'\0');
-    const DWORD n = GetFullPathNameW(fullInput.c_str(), cap, full.data(), nullptr);
+    const DWORD n = GetFullPathNameW(input.c_str(), cap, full.data(), nullptr);
     if (n == 0 || n >= cap) return {};
     full.resize(n);
     full = NormalizeRoot(full);
@@ -117,17 +148,34 @@ std::wstring CanonicalForCompare(const std::wstring& path) {
     }
 }
 
+bool SameRoot(const std::wstring& a, const std::wstring& b) {
+    if (a.empty() || b.empty()) return false;
+    if (a == b) return true;
+    const auto ca = CanonicalForCompare(a), cb = CanonicalForCompare(b);
+    if (ca.empty() || cb.empty()) return false;
+    return FoldForCompare(ca) == FoldForCompare(cb) || Identify(ca).matches(Identify(cb));
+}
+
+std::wstring LiveRootError(const std::wstring& a, const std::wstring& b) {
+    const auto ca = CanonicalForCompare(a), cb = CanonicalForCompare(b);
+    if (ca.empty() || cb.empty())
+        return L"Impossibile verificare i percorsi. Controlla l'accesso a entrambe le cartelle.";
+    const auto fa = FoldForCompare(ca), fb = FoldForCompare(cb);
+    const auto idA = Identify(ca), idB = Identify(cb);
+    if (fa == fb || idA.matches(idB))
+        return L"Sorgente (A) e destinazione (B) coincidono. Scegli due cartelle diverse.";
+    if (ContainsPath(fa, fb) || ContainsPath(fb, fa) ||
+        HasAncestor(ca, idB) || HasAncestor(cb, idA))
+        return L"Una cartella contiene l'altra. Per evitare perdite di dati, scegli due cartelle non annidate.";
+    return {};
+}
+
 bool IsAtOrBelow(const std::wstring& path, const std::wstring& root) {
     if (path.empty() || root.empty()) return false;
     const std::wstring child = CanonicalForCompare(path);
     const std::wstring parent = CanonicalForCompare(root);
     if (child.empty() || parent.empty()) return true;
-    const std::wstring foldedChild = FoldForCompare(child);
-    const std::wstring foldedParent = FoldForCompare(parent);
-    if (foldedChild.size() < foldedParent.size()) return false;
-    if (foldedChild.compare(0, foldedParent.size(), foldedParent) != 0) return false;
-    if (foldedChild.size() == foldedParent.size()) return true;
-    return foldedParent.back() == L'\\' || foldedChild[foldedParent.size()] == L'\\';
+    return ContainsPath(FoldForCompare(parent), FoldForCompare(child));
 }
 
 std::wstring NormalizeRoot(const std::wstring& root) {
