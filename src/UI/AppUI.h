@@ -13,6 +13,7 @@
 #include "ScanOrchestrator.h"
 #include "Sync/SyncPlan.h"
 #include "UI/RowSelection.h"
+#include "UI/Standby.h"
 #include "UI/SyncBlockNote.h"
 
 struct TTF_Font;
@@ -146,15 +147,11 @@ private:
     // callback, so it is atomic (benign by nature, but tidy).
     std::atomic<bool> dirty_{true};
     bool quit_ = false;
-    // Standby-after-run checkbox: while checked, a successfully completed
-    // scan puts the PC to sleep once (edge-triggered per run via
-    // standbyDone_; cancelled/failed runs never suspend).
-    bool standbyAfterRun_ = false;
+    Standby standby_;
     bool saveProgress_ = true;
     bool forceFlush_ = true;
     std::wstring defaultRecoveryFolder_;
     std::wstring recoveryFolder_;
-    bool standbyDone_ = false;
     // Hover tooltips on the action-button row: id of the hovered control
     // (0 = none), the tick when the current hover started (the tooltip only
     // appears after a 450 ms delay), and whether a repaint is still pending
@@ -289,6 +286,7 @@ private:
     // ApplySingleResult, then shows the summary note (plus a dialog for full
     // syncs and failures).
     void PollSyncReport();
+    void SubmitSync(const sync::SyncPlan& plan, bool global);
     bool ctxOpen_ = false;
     int ctxX_ = 0, ctxY_ = 0, ctxW_ = 0, ctxH_ = 0, ctxRowH_ = 0;
     std::vector<CtxMenuItem> ctxItems_;

@@ -11,10 +11,85 @@
 #include "UI/ListGeometry.h"
 #include "UI/RowSelection.h"
 #include "UI/SyncBlockNote.h"
+#include "UI/Standby.h"
 
 using namespace bv;
 using namespace bv::ui;
 namespace listgeo = bv::ui::listgeo;
+
+TEST("standby: checking during sync ignores the previous successful scan", [] {
+    Standby sleep;
+    ScanOrchestrator::UiSnapshot st;
+    st.resultsReady = st.sourceOk = st.destinationOk = true;
+    ResultSet results;
+    sleep.startScan();
+    CHECK(!sleep.finishScan(st, results));
+    sleep.startSync();
+    st.syncRunning = true;
+    sleep.toggle(st);
+    CHECK(!sleep.finishScan(st, results));
+    st.syncRunning = false;
+    CHECK(!sleep.finishScan(st, results));
+    sync::SyncReport report;
+    report.doneCount = 1;
+    CHECK(sleep.finishSync(report));
+    CHECK(!sleep.finishSync(report));
+    CHECK(!sleep.finishScan(st, results));
+});
+
+TEST("standby: idle toggle only arms future runs and unchecking disarms the current scan", [] {
+    Standby sleep;
+    ScanOrchestrator::UiSnapshot st;
+    st.resultsReady = st.sourceOk = st.destinationOk = true;
+    ResultSet results;
+    sleep.toggle(st);
+    CHECK(!sleep.finishScan(st, results));
+    sleep.startScan();
+    CHECK(sleep.finishScan(st, results));
+    CHECK(!sleep.finishScan(st, results));
+    sleep.startScan();
+    st.running = true;
+    sleep.toggle(st);
+    st.running = false;
+    CHECK(!sleep.finishScan(st, results));
+    st.running = true;
+    sleep.toggle(st);
+    CHECK(!sleep.finishScan(st, results));
+    st.running = false;
+    CHECK(sleep.finishScan(st, results));
+});
+
+TEST("standby: incomplete or failed operations consume the request without suspending", [] {
+    Standby sleep;
+    ScanOrchestrator::UiSnapshot st;
+    st.resultsReady = st.sourceOk = st.destinationOk = true;
+    sleep.toggle(st);
+    ResultSet results;
+    sleep.startScan();
+    st.cancelled = true;
+    CHECK(!sleep.finishScan(st, results));
+    st.cancelled = false;
+    CHECK(!sleep.finishScan(st, results));
+    sleep.startScan();
+    results.stats.readErrors = 1;
+    CHECK(!sleep.finishScan(st, results));
+    results.stats.readErrors = 0;
+    sleep.startScan();
+    results.markIncomplete();
+    CHECK(!sleep.finishScan(st, results));
+    for (int i = 0; i < 4; ++i) {
+        sleep.startSync();
+        sync::SyncReport report;
+        report.doneCount = i == 0 ? 0 : 1;
+        report.failedCount = i == 1;
+        report.cancelled = i == 2;
+        report.diskFullAbort = i == 3;
+        CHECK(!sleep.finishSync(report));
+        report = {};
+        report.doneCount = 1;
+        CHECK(!sleep.finishSync(report));
+    }
+});
 
 namespace {
 

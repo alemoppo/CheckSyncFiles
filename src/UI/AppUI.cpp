@@ -1430,7 +1430,10 @@ void AppUI::OnMouseDown(int mx, int my) {
     if (hit(mx, my, L.snapBtn) && !running) {
         std::wstring file;
         if (BrowseSaveFile(file, L"backup_index.bin")) {
-            if (orch_.startSnapshotScan(file)) resultsReadySeen_ = false;
+            if (orch_.startSnapshotScan(file)) {
+                standby_.startScan();
+                resultsReadySeen_ = false;
+            }
         }
         dirty_.store(true);
     }
@@ -1473,7 +1476,7 @@ void AppUI::OnMouseDown(int mx, int my) {
     // Standby checkbox: toggling is always allowed, even mid-run (the main
     // use case is arming it after AVVIA and walking away).
     if (hit(mx, my, StandbyRect(winW_, L.metricsY))) {
-        standbyAfterRun_ = !standbyAfterRun_;
+        standby_.toggle(st);
         dirty_.store(true);
     }
 
@@ -1851,6 +1854,7 @@ void AppUI::RequestVerify(const CtxMenuItem& item) {
     params.percent = st.verifyPercent; // current GUI settings, not the run's
     params.pattern = st.verifyPattern;
     if (orch_.requestVerifySelection(params, std::move(paths))) {
+        standby_.clearPending();
         verifySelection_ = item.selection;
         verifySkipped_ = skipped;
         localNote_.clear();
@@ -1956,13 +1960,7 @@ void AppUI::RequestSyncAction(const CtxMenuItem& item) {
             return;
         }
     }
-    syncWasGlobal_ = false;
-    syncPlanSkipped_ = plan.skipped.size();
-    localNote_.clear();
-    if (!orch_.requestSync(plan)) {
-        localNote_ = L"Attendi il termine dell'operazione in corso.";
-    }
-    dirty_.store(true);
+    SubmitSync(plan, false);
 }
 
 void AppUI::onSyncAll() {
@@ -2006,13 +2004,7 @@ void AppUI::onSyncAll() {
         dirty_.store(true);
         return;
     }
-    syncWasGlobal_ = true;
-    syncPlanSkipped_ = plan.skipped.size();
-    localNote_.clear();
-    if (!orch_.requestSync(plan)) {
-        localNote_ = L"Attendi il termine dell'operazione in corso.";
-    }
-    dirty_.store(true);
+    SubmitSync(plan, true);
 }
 
 void AppUI::onSyncSelection(bool toA) {
@@ -2059,10 +2051,16 @@ void AppUI::ConfirmGroupSync(const sync::SyncPlan& plan, const std::wstring& hea
         return;
     }
     // Group runs always show the final report, like "Sincronizza tutto".
-    syncWasGlobal_ = true;
-    syncPlanSkipped_ = plan.skipped.size();
-    localNote_.clear();
-    if (!orch_.requestSync(plan)) {
+    SubmitSync(plan, true);
+}
+
+void AppUI::SubmitSync(const sync::SyncPlan& plan, bool global) {
+    if (orch_.requestSync(plan)) {
+        standby_.startSync();
+        syncWasGlobal_ = global;
+        syncPlanSkipped_ = plan.skipped.size();
+        localNote_.clear();
+    } else {
         localNote_ = L"Attendi il termine dell'operazione in corso.";
     }
     dirty_.store(true);
@@ -2128,19 +2126,13 @@ void AppUI::PollSyncReport() {
                  std::to_wstring(rep.skippedCount + syncPlanSkipped_) + L" saltate.";
     if (rep.diskFullAbort) localNote_ += L" Disco pieno.";
     if (rep.cancelled && !rep.diskFullAbort) localNote_ += L" Interrotta.";
+    // A modal summary must not keep an unattended PC awake waiting for OK.
+    if (standby_.finishSync(rep) && !failed) SuspendOnce();
     if (syncWasGlobal_ || failed > 0) {
         std::wstring box = localNote_;
         if (!failedLines.empty()) box += L"\nDettagli:" + failedLines;
         MessageBoxW(nullptr, box.c_str(), L"Sincronizzazione",
                     failed > 0 ? MB_ICONERROR : MB_ICONINFORMATION);
-    }
-    // Standby-after-run covers sync too: a clean sync (something completed,
-    // nothing failed, not interrupted) suspends like a clean scan. Cancelled,
-    // disk-full and failed syncs need attention, so they never suspend. After
-    // the summary dialog above, so the user sees the outcome on wake.
-    if (standbyAfterRun_ && rep.doneCount > 0 && failed == 0 && !rep.cancelled &&
-        !rep.diskFullAbort) {
-        SuspendOnce();
     }
     dirty_.store(true);
 }
@@ -2357,6 +2349,7 @@ void AppUI::startScanFromUi(bool resumeLoaded) {
     const auto working = std::filesystem::path(defaultRecoveryFolder_) / L"Working";
     std::wstring rootError;
     if (orch_.startLiveScan({recoveryFolder_, working.wstring(), saveProgress_, resumeLoaded}, &rootError)) {
+        standby_.startScan();
         resultsReadySeen_ = false;
         localNote_.clear();
         ClearRowSelection();
@@ -2617,17 +2610,7 @@ void AppUI::updateUi(const bv::ScanOrchestrator::UiSnapshot& st) {
     PollVerifyReport();
     PollSyncReport();
 
-    // Standby-after-run: fire once per successfully completed scan. Cancelled
-    // or incomplete runs never suspend (the user is either present or the run
-    // needs attention). Single-file re-verifications never touch resultsReady.
-    if (!st.resultsReady) {
-        standbyDone_ = false;
-    } else if (standbyAfterRun_ && !standbyDone_ && st.sourceOk && st.destinationOk &&
-               uiResults_.enumerationComplete &&
-               !st.cancelled) {
-        standbyDone_ = true;
-        SuspendOnce();
-    }
+    if (standby_.finishScan(st, uiResults_)) SuspendOnce();
 
     // Keep the live clock up to date even if frames are skipped.
     if (st.running) {
@@ -3075,7 +3058,7 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
         constexpr int kBox = 16;
         FillRect(renderer_, bx, by, kBox, kBox, kField);
         DrawRect(renderer_, bx, by, kBox, kBox, overStandby ? kAccentHover : kBorder);
-        if (standbyAfterRun_) {
+        if (standby_.enabled()) {
             SDL_SetRenderDrawColor(renderer_, kTextHi.r, kTextHi.g, kTextHi.b,
                                    kTextHi.a);
             SDL_RenderLine(renderer_, static_cast<float>(bx + 3), static_cast<float>(by + 3),

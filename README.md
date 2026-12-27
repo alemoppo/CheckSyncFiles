@@ -412,11 +412,12 @@ Unchanged entries can be reused; unfinished or changed entries are checked again
 **AVVIA** starts a fresh comparison. A resumed offline comparison still requires its original input
 snapshot.
 
-The "Standby
-alla fine" checkbox (status row, right end; toggling allowed even mid-run) puts the PC to sleep
-once when a scan completes successfully (cancelled/incomplete runs never suspend; the checkbox
-stays as set for the next runs). It also fires after a clean synchronization (at least one
-action completed, none failed, not interrupted).
+“Standby alla fine” applies to the current scan or synchronization. When idle,
+checking it only affects future runs. The setting stays checked until you clear it.
+A successful scan or sync requests sleep once. Failed, interrupted or incomplete
+scans, failed or cancelled syncs, syncs with no completed actions and individual
+rechecks never trigger sleep. The sync summary appears after waking so leaving
+it unattended does not block sleep.
 
 ### Sincronizzazione (A -> B, solo GUI live)
 
