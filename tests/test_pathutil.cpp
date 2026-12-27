@@ -73,6 +73,17 @@ TEST("pathutil: root normalization", [] {
     CHECK(NormalizeRoot(L"") == L"");
 });
 
+TEST("pathutil: a bare drive names its root regardless of working directory", [] {
+    CHECK(pathutil::AbsolutePath(L"D:") == L"D:\\");
+    CHECK(pathutil::AbsolutePath(L"e:") == L"e:\\");
+    const auto cwd = fs::current_path();
+    if (cwd.root_name().wstring().size() == 2) {
+        const auto drive = cwd.root_name().wstring();
+        CHECK(pathutil::AbsolutePath(drive) == drive + L"\\");
+        CHECK(pathutil::AbsolutePath(drive + L"child") == (cwd / L"child").wstring());
+    }
+});
+
 TEST("pathutil: long path prefix (UNC aware)", [] {
     using bv::pathutil::AddLongPathPrefix;
     CHECK(AddLongPathPrefix(L"C:\\x") == L"\\\\?\\C:\\x");

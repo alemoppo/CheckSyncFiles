@@ -4,7 +4,11 @@ Backup verification and synchronization for Windows in **C++17 + SDL3**.
 Comparison reads the two trees (e.g. USB drive or NAS folder via SMB).
 **GUI synchronization can replace and permanently delete files**, including on A
 for reverse actions. Check the source, destination and deletion counts before confirming.
-Changing either root requires a new comparison.
+During a scan, synchronization or recheck, the path fields, folder pickers and
+snapshot/session loaders are locked. Editing a path afterwards keeps the previous
+results visible and exportable. Restore the original paths or run a new comparison
+to enable synchronization and rechecks again. A bare drive letter such as `D:`
+means the drive root `D:\` in the GUI and CLI.
 
 Current state: **Phases 1-5 completed** (Win32 enumeration, indexing, presence/size comparison,
 CLI, SDL3 GUI with progress and thread pool, SHA-256 for content, **NTFS MFT scanner with MFT vs Win32 benchmark,
@@ -424,8 +428,9 @@ snapshot.
 checking it only affects future runs. The setting stays checked until you clear it.
 Normal comparisons, including those using a loaded snapshot, request sleep
 even with file errors or unreadable subfolders. Unreadable subfolders still
-block synchronization. If they prevent saving a snapshot or resuming a scan,
-the failed operation does not trigger sleep. Syncs also
+block synchronization. A snapshot capture requests sleep even when listing,
+hashing or writing the snapshot fails. An unsuccessful capture leaves any previous
+snapshot intact. An incomplete resume due to unreadable folders still prevents sleep. Syncs also
 request sleep after failed actions or a disk-full stop. Manual cancellation,
 aborted scans, rejected roots, empty plans and individual rechecks do not
 trigger sleep. The sync summary appears after waking.
@@ -592,8 +597,10 @@ bv_testgen <root> [--fixture] [--differing] [--stress N] [--large MB]
 
 Run `ctest --test-dir build -V` to see individual results. `bv_tests` reports
 passed/executed, failures, skips and total registrations. Check `[SKIP]` lines:
-raw MFT tests need an elevated process on NTFS, and some link or ACL tests
-depend on Windows privileges. CTest reports the executable as one test.
+raw MFT tests need an elevated process on NTFS. Symbolic link tests require
+permission to create symlinks (e.g. Developer Mode or an elevated process).
+ACL tests probe for the expected denial before checking the application.
+CTest runs the unit suite and CLI regression script separately.
 
 ## Structure
 

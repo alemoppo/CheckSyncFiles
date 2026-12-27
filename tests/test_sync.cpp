@@ -1168,19 +1168,16 @@ TEST("sync-resultset: successful copy retires the row via ApplySingleResult", []
 
 namespace {
 
-// File symlink fixture: true when created; on failure `err` tells why (the
-// caller skips when it is the documented privilege error).
+// Only a missing Windows privilege warrants a skip. Unexpected creation
+// errors must fail the test, even when the diagnostic mentions permissions.
 bool TryFileSymlink(const std::wstring& link, const std::wstring& target,
                     std::wstring& err) {
-    return CreateLink(link, target, ReparseKind::SymlinkFile, err);
+    uint32_t code = 0;
+    if (CreateLink(link, target, ReparseKind::SymlinkFile, err, &code)) return true;
+    if (code == ERROR_PRIVILEGE_NOT_HELD) test::Skip("symlink privilege unavailable (Windows 1314)");
+    else CHECK_EQ(code, static_cast<uint32_t>(ERROR_PRIVILEGE_NOT_HELD));
+    return false;
 }
-
-#define SKIP_WITHOUT_PRIVILEGE(err)                                              \
-    do {                                                                         \
-        CHECK((err).find(L"privilegi") != std::wstring::npos);                    \
-        test::Skip("symlink privilege unavailable");                             \
-        return;                                                                  \
-    } while (0)
 
 } // namespace
 
@@ -1328,7 +1325,7 @@ TEST("sync-exec: file/symlink transitions converge (or skip without rights)", []
         CHECK(WriteFileBytes(b + L"\\real.txt", "r", 1));
         std::wstring linkErr;
         if (!TryFileSymlink(b + L"\\alias", b + L"\\real.txt", linkErr)) {
-            SKIP_WITHOUT_PRIVILEGE(linkErr);
+            return;
         }
         CHECK(WriteFileBytes(a + L"\\alias", "plain", 5));
         ResultSet rs;
@@ -1346,7 +1343,7 @@ TEST("sync-exec: file/symlink transitions converge (or skip without rights)", []
         CHECK(WriteFileBytes(a + L"\\target.txt", "t", 1));
         std::wstring linkErr;
         if (!TryFileSymlink(a + L"\\alias", a + L"\\target.txt", linkErr)) {
-            SKIP_WITHOUT_PRIVILEGE(linkErr);
+            return;
         }
         CHECK(WriteFileBytes(b + L"\\alias", "plain", 5));
         ResultSet rs;
@@ -1366,10 +1363,10 @@ TEST("sync-exec: file/symlink transitions converge (or skip without rights)", []
         CHECK(WriteFileBytes(b + L"\\one.txt", "1", 1));
         std::wstring linkErr;
         if (!TryFileSymlink(a + L"\\alias", a + L"\\one.txt", linkErr)) {
-            SKIP_WITHOUT_PRIVILEGE(linkErr);
+            return;
         }
         if (!TryFileSymlink(b + L"\\alias", b + L"\\two.txt", linkErr)) {
-            SKIP_WITHOUT_PRIVILEGE(linkErr);
+            return;
         }
         ResultSet rs;
         rs.problems.push_back(MakeMismatchRow(L"alias", false, ReparseKind::SymlinkFile,
@@ -1387,7 +1384,7 @@ TEST("sync-exec: extra symlink copies B->A as a link", [] {
     CHECK(WriteFileBytes(b + L"\\real.txt", "r", 1));
     std::wstring linkErr;
     if (!TryFileSymlink(b + L"\\alias", b + L"\\real.txt", linkErr)) {
-        SKIP_WITHOUT_PRIVILEGE(linkErr);
+        return;
     }
     FileResult row;
     row.status = Status::Extra;
@@ -1412,7 +1409,7 @@ TEST("sync-exec: selection moves file symlinks (or skips without rights)", [] {
         CHECK(WriteFileBytes(b + L"\\real.txt", "r", 1));
         std::wstring linkErr;
         if (!TryFileSymlink(b + L"\\alias", b + L"\\real.txt", linkErr)) {
-            SKIP_WITHOUT_PRIVILEGE(linkErr);
+            return;
         }
         ResultSet rs;
         rs.problems.push_back(
@@ -1434,7 +1431,7 @@ TEST("sync-exec: selection moves file symlinks (or skips without rights)", [] {
         CHECK(WriteFileBytes(b + L"\\real.txt", "r", 1));
         std::wstring linkErr;
         if (!TryFileSymlink(b + L"\\alias", b + L"\\real.txt", linkErr)) {
-            SKIP_WITHOUT_PRIVILEGE(linkErr);
+            return;
         }
         CHECK(WriteFileBytes(a + L"\\alias", "plain", 5));
         ResultSet rs;
@@ -1658,10 +1655,10 @@ TEST("sync-mismatch-type: file symlinks with different targets stay files", [] {
     CHECK(WriteFileBytes(b + L"\\T\\t.txt", "x", 1));
     std::wstring linkErr;
     if (!TryFileSymlink(a + L"\\al", a + L"\\T", linkErr)) {
-        SKIP_WITHOUT_PRIVILEGE(linkErr);
+        return;
     }
     if (!TryFileSymlink(b + L"\\al", b + L"\\U", linkErr)) {
-        SKIP_WITHOUT_PRIVILEGE(linkErr);
+        return;
     }
 
     auto r = RunScan(a, b, ScanMode::Content);

@@ -2741,54 +2741,28 @@ TEST("singleverify: metadata error preserves the healthy side's size", [] {
     CHECK(WriteFileBytes(src + L"\\sub\\f.bin", "content-A", 9));
     CHECK(WriteFileBytes(dst + L"\\sub\\f.bin", "content-A", 9));
 
-    // Deny listing on B's parent: B's metadata becomes unreadable while A is
-    // fine. Probe first: if the OS does not report ACCESS_DENIED, skip (same
-    // convention as the other icacls tests) instead of asserting blindly.
-    const std::wstring dstSub = dst + L"\\sub";
-    if (!DenyListAccess(dstSub)) {
-        test::Skip("icacls non disponibile");
-        RestoreAccess(dstSub);
-        return;
-    }
-    ScopeGuard restoreB{[&] { RestoreAccess(dstSub); }};
-    {
-        const DWORD attrs = GetFileAttributesW((dstSub + L"\\f.bin").c_str());
-        if (attrs != INVALID_FILE_ATTRIBUTES || GetLastError() != ERROR_ACCESS_DENIED) {
+    // Denying LIST_DIRECTORY alone still permits a direct metadata query.
+    // Deny READ_ATTRIBUTES on the file too and probe the same API as StatSide.
+    for (bool denyA : {false, true}) {
+        const auto parent = (denyA ? src : dst) + L"\\sub";
+        const auto file = parent + L"\\f.bin";
+        ScopeGuard restore{[&] { RestoreAccess(parent); RestoreAccess(file); }};
+        if (!DenyListAccess(file, L"(RA)") || !DenyListAccess(parent, L"(RD)")) {
+            test::Skip("icacls non disponibile");
+            return;
+        }
+        WIN32_FILE_ATTRIBUTE_DATA attrs{};
+        if (GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &attrs) ||
+            GetLastError() != ERROR_ACCESS_DENIED) {
             test::Skip("ACL denial non applicata");
             return;
         }
-    }
-    {
-        const bv::SingleVerifyOutcome out =
-            bv::VerifySingleFile(MakeSingleReq(L"sub\\f.bin", src, dst));
+        const auto out = bv::VerifySingleFile(MakeSingleReq(L"sub\\f.bin", src, dst));
         CHECK(!out.cancelled);
         CHECK(out.result.status == bv::Status::AccessDenied);
-        CHECK_EQ(out.result.sizeSource, 9ull); // A healthy: preserved
-        CHECK_EQ(out.result.sizeDest, 0ull);   // B failed: default, never invented
+        CHECK_EQ(out.result.sizeSource, denyA ? 0ull : 9ull);
+        CHECK_EQ(out.result.sizeDest, denyA ? 9ull : 0ull);
     }
-
-    // Mirror: A denied, B healthy.
-    const std::wstring srcSub = src + L"\\sub";
-    RestoreAccess(dstSub);
-    if (!DenyListAccess(srcSub)) {
-        test::Skip("icacls non disponibile");
-        RestoreAccess(srcSub);
-        return;
-    }
-    ScopeGuard restoreA{[&] { RestoreAccess(srcSub); }};
-    {
-        const DWORD attrs = GetFileAttributesW((srcSub + L"\\f.bin").c_str());
-        if (attrs != INVALID_FILE_ATTRIBUTES || GetLastError() != ERROR_ACCESS_DENIED) {
-            test::Skip("ACL denial non applicata");
-            return;
-        }
-    }
-    const bv::SingleVerifyOutcome out =
-        bv::VerifySingleFile(MakeSingleReq(L"sub\\f.bin", src, dst));
-    CHECK(!out.cancelled);
-    CHECK(out.result.status == bv::Status::AccessDenied);
-    CHECK_EQ(out.result.sizeSource, 0ull);
-    CHECK_EQ(out.result.sizeDest, 9ull); // B healthy: preserved
 });
 
 TEST("singleverify: internal worker error is a consumable read error", [] {

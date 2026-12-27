@@ -173,16 +173,23 @@ void ScanOrchestrator::setStartLockedHook(std::function<void()> hook) {
     startLockedHook_ = std::move(hook);
 }
 
+bool ScanOrchestrator::inputsMatchResultsLocked() const {
+    if (!resultsReady_ || source_ != resultsSource_) return false;
+    if (!lastSnapshotPath_.empty()) return true; // capture uses only A
+    return dest_ == resultsDest_ && snapshotFile_ == resultsSnapshot_ &&
+           (!useResume_ || resumeFile_ == resultsResume_);
+}
+
 void ScanOrchestrator::setSource(std::wstring s) {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (s != source_) resultsReady_ = false;
+    if (busyLocked()) return;
     source_ = std::move(s);
     sourcePrefilled_ = false; // user-typed input owns the field from now on
 }
 
 void ScanOrchestrator::setDest(std::wstring s) {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (s != dest_) resultsReady_ = false;
+    if (busyLocked()) return;
     dest_ = std::move(s);
     destPrefilled_ = false; // user-typed input owns the field from now on
 }
@@ -214,8 +221,8 @@ void ScanOrchestrator::setVerifyPattern(PartialPattern p) {
 
 void ScanOrchestrator::useLiveSource() {
     std::lock_guard<std::mutex> lk(mtx_);
+    if (busyLocked()) return;
     if (useSnapshot_) {
-        resultsReady_ = false;
         useResume_ = false;
         resumeFile_.clear();
         paused_ = false;
@@ -227,7 +234,7 @@ void ScanOrchestrator::useLiveSource() {
 
 void ScanOrchestrator::loadSnapshot(std::wstring file) {
     std::lock_guard<std::mutex> lk(mtx_);
-    resultsReady_ = false;
+    if (busyLocked()) return;
     snapshotFile_ = std::move(file);
     useSnapshot_ = true;
     useResume_ = false; // mutually exclusive modes
@@ -240,8 +247,8 @@ void ScanOrchestrator::loadSnapshot(std::wstring file) {
 
 void ScanOrchestrator::clearSnapshot() {
     std::lock_guard<std::mutex> lk(mtx_);
+    if (busyLocked()) return;
     if (useSnapshot_) {
-        resultsReady_ = false;
         useResume_ = false;
         resumeFile_.clear();
         paused_ = false;
@@ -264,6 +271,10 @@ void ScanOrchestrator::clearSessionOut() {
 }
 
 void ScanOrchestrator::loadResumeSession(std::wstring file) {
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (busyLocked()) return;
+    }
     // Header-only peek OUTSIDE the lock: validating a session must never block
     // the UI thread on a full journal replay, and the dialog already gave us a
     // file (not the store base).
@@ -271,6 +282,7 @@ void ScanOrchestrator::loadResumeSession(std::wstring file) {
     session::ScanSession sess;
     const session::LoadOutcome outcome = session::PeekSessionHeader(base, sess);
     std::lock_guard<std::mutex> lk(mtx_);
+    if (busyLocked()) return;
     if (!outcome.ok) {
         statusNote_ = L"Sessione non valida: " + pathutil::FromUtf8(outcome.detail);
         return;
@@ -278,7 +290,6 @@ void ScanOrchestrator::loadResumeSession(std::wstring file) {
     // Validate immediately (instead of failing at AVVIA) and pre-fill empty
     // roots from the session: the user no longer retypes what is saved.
     // Explicitly typed roots always win (e.g. resuming onto a moved tree).
-    resultsReady_ = false;
     resumeFile_ = base;
     // Provenance-aware prefill: an empty field, or one still holding a
     // previous prefill, follows the newest session; a session without that
@@ -325,7 +336,7 @@ void ScanOrchestrator::loadResumeSession(std::wstring file) {
 
 void ScanOrchestrator::clearResume() {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (sourcePrefilled_ || destPrefilled_) resultsReady_ = false;
+    if (busyLocked()) return;
     useResume_ = false;
     paused_ = false;
     resumeFile_.clear();
@@ -396,6 +407,9 @@ bool ScanOrchestrator::requestVerifySelection(const SingleVerifyParams& params,
     {
         std::lock_guard<std::mutex> lk(mtx_);
         if (running_ || verifyRunning_ || syncRunning_) return false; // defensive re-check
+        if (resultsReady_ && (!inputsMatchResultsLocked() || lastUsedSnapshot_ ||
+            !lastSnapshotPath_.empty() || params.sourceRoot != resultsSource_ ||
+            params.destRoot != resultsDest_)) return false;
         verifyCancel_.store(false);
         verifyPath_ = relativePaths.front();
         const size_t total = relativePaths.size();
@@ -489,7 +503,8 @@ bool ScanOrchestrator::requestSync(const sync::SyncPlan& plan) {
         std::lock_guard<std::mutex> lk(mtx_);
         if (running_ || verifyRunning_ || syncRunning_) return false; // defensive
         if (!resultsSource_.empty() || !resultsDest_.empty()) {
-            if (!resultsReady_ || !sourceOk_ || !destinationOk_ || lastUsedSnapshot_ ||
+            if (!inputsMatchResultsLocked() || !sourceOk_ || !destinationOk_ || lastUsedSnapshot_ ||
+                !lastSnapshotPath_.empty() ||
                 !results_.enumerationComplete || cancel_.load() ||
                 plan.sourceRoot != (plan.sourceIsA ? resultsSource_ : resultsDest_) ||
                 plan.destRoot != (plan.sourceIsA ? resultsDest_ : resultsSource_))
@@ -770,7 +785,7 @@ bool ScanOrchestrator::startSnapshotScan(const std::wstring& outFile) {
     {
         std::lock_guard<std::mutex> lk(mtx_);
         if (running_ || verifyRunning_ || syncRunning_) return false;
-        if (source_.empty()) {
+        if (source_.empty() || outFile.empty()) {
             statusNote_ = L"Specificare la sorgente prima di creare uno snapshot.";
             return false;
         }
@@ -784,18 +799,26 @@ bool ScanOrchestrator::startSnapshotScan(const std::wstring& outFile) {
     std::lock_guard<std::mutex> lk(mtx_);
     if (running_ || verifyRunning_ || syncRunning_) return false; // defensive re-check
 
-    cancel_.store(false);
-    resetForRunLocked();
-    lastSnapshotPath_ = outFile;
-
     ScanOptions options;
-    options.source = source_;
+    options.source = pathutil::AbsolutePath(source_);
     options.destination.clear();
     options.mode = mode_;
     options.caseSensitive = caseSensitive_;
     options.hashThreads = threadToCount();
     options.backend = backend_;
     options.snapshotOut = outFile;
+    if (options.source.empty()) {
+        statusNote_ = L"Percorso sorgente non valido.";
+        return false;
+    }
+    if (auto why = ScanOutputError(options); !why.empty()) {
+        statusNote_ = std::move(why);
+        return false;
+    }
+    source_ = options.source;
+    cancel_.store(false);
+    resetForRunLocked();
+    lastSnapshotPath_ = outFile;
     options.cancel = &cancel_;
     options.onProgress = [this](const ScanProgress& p) {
         {
@@ -883,7 +906,7 @@ bool ScanOrchestrator::exportCsv(const std::wstring& path, const ResultSet* disp
     ScanOptions output;
     output.source = resultsSource_;
     output.destination = resultsDest_;
-    output.compareFrom = lastUsedSnapshot_ ? snapshotFile_ : L"";
+    output.compareFrom = resultsSnapshot_;
     output.snapshotOut = lastSnapshotWritten_ ? lastSnapshotPath_ : L"";
     output.resumeFrom = resultsResume_;
     output.sessionOut = lastSessionPath_;
@@ -941,6 +964,9 @@ ScanOrchestrator::UiSnapshot ScanOrchestrator::snapshot() const {
     s.checkpointAborted = checkpointAborted_;
     s.running = running_;
     s.resultsReady = resultsReady_;
+    s.inputsMatchResults = inputsMatchResultsLocked();
+    s.snapshotCapture = !lastSnapshotPath_.empty();
+    s.snapshotWritten = lastSnapshotWritten_;
     s.resultsSource = resultsSource_;
     s.resultsDest = resultsDest_;
     s.cancelled = cancel_.load();
@@ -1147,9 +1173,8 @@ void ScanOrchestrator::workerThread(ScanOptions options, bool temporaryJournal,
         resultsSource_ = options.source;
         resultsDest_ = options.destination;
         resultsResume_ = options.resumeFrom;
-        resultsReady_ = options.source == source_ &&
-            (options.destination == dest_ || !options.snapshotOut.empty()) &&
-            (options.compareFrom.empty() || options.compareFrom == snapshotFile_);
+        resultsSnapshot_ = options.compareFrom;
+        resultsReady_ = true;
         running_ = false;
         checkpointAborted_ = report.checkpointAborted;
         pauseDestination_.clear();
@@ -1179,6 +1204,9 @@ void ScanOrchestrator::workerThread(ScanOptions options, bool temporaryJournal,
         notes_ = report.notes;
         if (lastSnapshotWritten_ && !lastSnapshotPath_.empty()) {
             statusNote_ = L"Snapshot salvato: " + lastSnapshotPath_;
+        } else if (!lastSnapshotPath_.empty() && !cancel_.load()) {
+            statusNote_ = notes_.empty() ? L"Snapshot non salvato: " + lastSnapshotPath_
+                                         : notes_.front();
         } else if (lastDegraded_) {
             statusNote_ = L"Snapshot senza contenuti: confronto degradato alla dimensione.";
         } else if (lastUsedSnapshot_) {

@@ -70,9 +70,10 @@ TEST("reparse: file symlink round-trip (or privilege skip)", [] {
     const std::wstring link = root + L"\\alias.txt";
     CHECK(WriteFileBytes(target, "hello", 5));
     std::wstring err;
-    if (!CreateLink(link, target, ReparseKind::SymlinkFile, err)) {
-        CHECK_MSG(err.find(L"privilegi") != std::wstring::npos, "privilege error text");
-        test::Skip("symlink privilege unavailable");
+    uint32_t code = 0;
+    if (!CreateLink(link, target, ReparseKind::SymlinkFile, err, &code)) {
+        if (code == ERROR_PRIVILEGE_NOT_HELD) test::Skip("symlink privilege unavailable (Windows 1314)");
+        else CHECK_EQ(code, static_cast<uint32_t>(ERROR_PRIVILEGE_NOT_HELD));
         return;
     }
     CHECK(GetReparseKind(link, false) == ReparseKind::SymlinkFile);
@@ -88,9 +89,10 @@ TEST("reparse: dir symlink kind (or privilege skip)", [] {
     const std::wstring link = root + L"\\aliasdir";
     CHECK(fs::create_directory(target));
     std::wstring err;
-    if (!CreateLink(link, target, ReparseKind::SymlinkDir, err)) {
-        CHECK_MSG(err.find(L"privilegi") != std::wstring::npos, "privilege error text");
-        test::Skip("symlink privilege unavailable");
+    uint32_t code = 0;
+    if (!CreateLink(link, target, ReparseKind::SymlinkDir, err, &code)) {
+        if (code == ERROR_PRIVILEGE_NOT_HELD) test::Skip("symlink privilege unavailable (Windows 1314)");
+        else CHECK_EQ(code, static_cast<uint32_t>(ERROR_PRIVILEGE_NOT_HELD));
         return;
     }
     CHECK(GetReparseKind(link, true) == ReparseKind::SymlinkDir);

@@ -68,6 +68,9 @@ public:
 
         bool running = false;
         bool resultsReady = false;
+        bool inputsMatchResults = false;
+        bool snapshotCapture = false;
+        bool snapshotWritten = false;
         std::wstring resultsSource;
         std::wstring resultsDest;
         bool cancelled = false; // last run was interrupted by the user
@@ -79,6 +82,7 @@ public:
         // A filesystem sync is in flight (see requestSync): done/total/current
         // for the determinate progress bar and status line.
         bool syncRunning = false;
+        bool busy() const { return running || verifyRunning || syncRunning; }
         size_t syncDone = 0;
         size_t syncTotal = 0;
         std::wstring syncCurrent;
@@ -315,6 +319,9 @@ private:
     std::wstring resultsSource_;
     std::wstring resultsDest_;
     std::wstring resultsResume_;
+    std::wstring resultsSnapshot_;
+    bool busyLocked() const { return running_ || verifyRunning_ || syncRunning_; }
+    bool inputsMatchResultsLocked() const;
     // Sync state. syncCancel_ is deliberately separate (same rationale as
     // verifyCancel_): the three operations never run concurrently.
     std::atomic_bool syncCancel_{false};

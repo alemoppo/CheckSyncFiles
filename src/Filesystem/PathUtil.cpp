@@ -98,13 +98,7 @@ std::wstring CanonicalForCompare(const std::wstring& path) {
 
     // GetFullPathNameW preserves UNC roots and resolves relative/./.. forms.
     // Apply the extended prefix only after resolving dot components.
-    const DWORD cap = GetFullPathNameW(input.c_str(), 0, nullptr, nullptr);
-    if (cap == 0) return {};
-    std::wstring full(cap, L'\0');
-    const DWORD n = GetFullPathNameW(input.c_str(), cap, full.data(), nullptr);
-    if (n == 0 || n >= cap) return {};
-    full.resize(n);
-    full = NormalizeRoot(full);
+    std::wstring full = NormalizeRoot(AbsolutePath(input));
     if (full.empty()) return {};
 
     size_t rootLen = 0;
@@ -210,6 +204,11 @@ std::wstring MakeAbsolute(const std::wstring& rootAbs, const std::wstring& rel) 
 
 std::wstring AbsolutePath(const std::wstring& path) {
     if (path.empty()) return {};
+    // A bare drive in the GUI or CLI means its root, independent of the
+    // process's per-drive current directory. Keep X:relative unchanged.
+    if (path.size() == 2 && path[1] == L':' &&
+        ((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z')))
+        return path + L"\\";
     const DWORD cap = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
     if (!cap) return {};
     std::wstring full(cap, L'\0');

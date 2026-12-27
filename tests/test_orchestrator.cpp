@@ -26,6 +26,7 @@
 
 #include "Comparison/ScanMode.h"
 #include "Comparison/SingleVerify.h"
+#include "UI/Standby.h"
 #include "Comparison/ConcurrentComparer.h"
 #include "Comparison/FileComparator.h"
 #include "Comparison/HashPhase.h"
@@ -293,24 +294,92 @@ TEST("orchestrator: start, finish, then start again reaps the previous worker (n
     // called std::terminate() during one of the starts above.
 });
 
-TEST("orchestrator: changing roots invalidates the previous scan and export", [] {
+TEST("orchestrator: changing roots retains results, but blocks stale sync and rechecks", [] {
     const auto a = MakeTempDir(), b = MakeTempDir(), c = MakeTempDir();
+    CHECK(WriteFileBytes(a + L"\\one", "abc", 3));
     bv::ScanOrchestrator orch;
     orch.setSource(a);
     orch.setDest(b);
     CHECK(orch.startLiveScan());
     CHECK(WaitForRunDone(orch, 5000));
     CHECK(orch.snapshot().resultsReady);
-    const auto stale = bv::sync::BuildSyncPlan(orch.results(), a, b);
+    const auto shown = orch.takeResults();
+    const auto stale = bv::sync::BuildSyncPlan(shown, a, b);
+    CHECK_EQ(stale.actions.size(), 1u);
+    const ScanOrchestrator::SingleVerifyParams verify{L"one", a, b};
     orch.setDest(c);
-    CHECK(!orch.snapshot().resultsReady);
+    CHECK(orch.snapshot().resultsReady && !orch.snapshot().inputsMatchResults);
     CHECK(!orch.requestSync(stale));
-    CHECK(!orch.exportCsv(b + L"\\stale.csv"));
+    CHECK(!orch.requestSingleVerify(verify));
+    CHECK(!orch.exportCsv(b + L"\\stale.csv", &shown));
+    const auto csv = MakeTempDir() + L"\\old.csv";
+    CHECK(orch.exportCsv(csv, &shown));
+    CHECK(ReadFileBytes(csv).find("one") != std::string::npos);
+    orch.setDest(b);
+    CHECK(orch.snapshot().inputsMatchResults);
+    orch.setSource(c);
+    CHECK(orch.snapshot().resultsReady && !orch.snapshot().inputsMatchResults);
+    orch.setSource(a);
+    CHECK(orch.snapshot().inputsMatchResults);
+    orch.loadSnapshot(L"old.bin");
+    CHECK(orch.snapshot().resultsReady && !orch.snapshot().inputsMatchResults);
+    CHECK(!orch.requestSync(stale));
+    orch.clearSnapshot();
+    orch.setSource(a);
+    CHECK(orch.snapshot().inputsMatchResults);
+    CHECK(orch.requestSingleVerify(verify));
+});
+
+TEST("orchestrator: edits and loading a snapshot are ignored during scanning", [] {
+    const auto a = MakeTempDir(), b = MakeTempDir();
+    CHECK(WriteFileBytes(a + L"\\one", "abc", 3));
+    std::atomic_bool tried{false};
+    ScanOrchestrator orch;
+    orch.setSource(a);
+    orch.setDest(b);
+    orch.setBackend(EnumeratorBackend::Win32);
+    orch.setProgressCallback([&] {
+        if (!orch.snapshot().running || tried.exchange(true)) return;
+        orch.setSource(b);
+        orch.setDest(a);
+        orch.loadSnapshot(L"other.bin");
+    });
     CHECK(orch.startLiveScan());
     CHECK(WaitForRunDone(orch, 5000));
-    CHECK(orch.snapshot().resultsReady);
-    orch.setSource(b);
-    CHECK(!orch.snapshot().resultsReady);
+    const auto st = orch.snapshot();
+    CHECK(tried && !st.useSnapshot);
+    CHECK(st.source == a && st.dest == b && st.inputsMatchResults);
+    CHECK_EQ(orch.results().stats.missingFiles, 1ull);
+});
+
+TEST("standby: failed snapshot hashing or publication still allows sleep", [] {
+    const auto a = MakeTempDir(), work = MakeTempDir();
+    const auto file = a + L"\\one", snap = work + L"\\snapshot";
+    CHECK(WriteFileBytes(file, "abc", 3));
+    CHECK(WriteFileBytes(snap, "old", 3));
+    ScanOrchestrator orch;
+    orch.setSource(a);
+    orch.setBackend(EnumeratorBackend::Win32);
+    ui::Standby sleep;
+    sleep.toggle({});
+    for (bool lockInput : {true, false}) {
+        HANDLE h = CreateFileW((lockInput ? file : snap).c_str(), GENERIC_READ,
+                               lockInput ? 0 : FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        CHECK(h != INVALID_HANDLE_VALUE);
+        ScopeGuard close{[&] { CloseHandle(h); }};
+        CHECK(orch.startSnapshotScan(snap));
+        sleep.startScan();
+        CHECK(WaitForRunDone(orch, 5000));
+        auto st = orch.snapshot();
+        const auto results = orch.results();
+        CHECK(st.snapshotCapture && !st.snapshotWritten && !results.problems.empty());
+        CHECK(sleep.finishScan(st, results));
+        CHECK(!sleep.finishScan(st, results));
+        sleep.startScan();
+        st.cancelled = true;
+        CHECK(!sleep.finishScan(st, results));
+    }
+    CHECK(ReadFileBytes(snap) == "old");
 });
 
 TEST("orchestrator: successful live scan exposes both sides as ok", [] {
