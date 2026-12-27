@@ -45,6 +45,7 @@ const wchar_t* kUsage =
     L"  --list-problems          stampa le voci non identiche\n"
     L"  --limit <N>              numero massimo di voci stampate (default: 100)\n"
     L"  --progress               mostra l'avanzamento (fase, conteggi)\n"
+    L"  Usare uscite distinte fuori dalle cartelle confrontate, anche per cache e sessioni.\n"
     L"  --export <file>          esporta i problemi in CSV o JSON (estensione .json => JSON)\n"
     L"  --export-format <csv|json>  formato di esportazione esplicito\n"
     L"  --snapshot-out <file>    salva l'indice della sorgente (con hash in modalita content)\n"
@@ -618,6 +619,17 @@ int MainImpl(int argc, wchar_t** argv) {
         return 0;
     }
 
+    // Store absolute live roots and snapshot names in sessions, so resuming
+    // from another working directory addresses the same inputs.
+    for (auto* input : {&args.source, &args.dest, &args.compareFrom}) {
+        if (input->empty()) continue;
+        const auto absolute = bv::pathutil::AbsolutePath(*input);
+        if (absolute.empty()) {
+            std::wcerr << L"Percorso non accessibile: " << *input << L"\n";
+            return 2;
+        }
+        *input = absolute;
+    }
     if (args.compareFrom.empty() && !args.dest.empty()) {
         bool unavailable = false;
         const auto error = bv::pathutil::LiveRootError(args.source, args.dest, &unavailable);
@@ -706,7 +718,7 @@ int MainImpl(int argc, wchar_t** argv) {
                              ? L"Win32 (forza)"
                              : L"auto (MFT se NTFS)") << L"\n\n";
 
-bv::ScanController controller(options.caseSensitive);
+    bv::ScanController controller(options.caseSensitive);
     bv::ScanReport report;
 
     if (!args.compareFrom.empty()) {
@@ -719,15 +731,18 @@ bv::ScanController controller(options.caseSensitive);
     }
     {
         bv::KeepAwake awake;
-        report = controller.run(options);
+        try {
+            report = controller.run(options);
+        } catch (const std::exception& e) {
+            std::wcerr << L"Scansione interrotta: " << bv::pathutil::FromUtf8(e.what()) << L"\n";
+            return 2;
+        }
     }
 
     PrintResults(report.results);
 
-    std::wcout << L"Backend usato:        "
-               << (report.backendUsed == bv::EnumeratorBackend::Mft ? L"MFT"
-                    : report.backendUsed == bv::EnumeratorBackend::Win32 ? L"Win32"
-                                                                          : L"?") << L"\n";
+    if (!report.backendA.empty()) std::wcout << L"Backend usato (A):    " << report.backendA << L"\n";
+    if (!report.backendB.empty()) std::wcout << L"Backend usato (B):    " << report.backendB << L"\n";
 
     for (const std::wstring& note : report.notes) {
         std::wcout << L"NOTA: " << note << L"\n";
@@ -849,9 +864,10 @@ bv::ScanController controller(options.caseSensitive);
         }
     }
 
+    if (report.invalidOutput) return 1;
     if (!report.sourceOk || !report.destinationOk || !report.results.enumerationComplete)
         return 2;
-    if ((!options.exportPath.empty() && !report.exportWritten) ||
+    if (report.cacheWriteFailed || (!options.exportPath.empty() && !report.exportWritten) ||
         (!options.snapshotOut.empty() && !report.snapshotWritten) ||
         (!options.sessionOut.empty() && !report.sessionSaved))
         return 3;

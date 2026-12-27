@@ -1,6 +1,7 @@
 #include "Comparison/ConcurrentComparer.h"
 
 #include <algorithm>
+#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -109,7 +110,6 @@ ConcurrentComparer::Result ConcurrentComparer::runImpl(
     table.setCancel(cancel_); // set once here, before any worker starts (see setCancel)
     // Publish the table for live progress gauges; cleared at the end so no
     // reader can ever observe a destroyed table.
-    activeTable_.store(&table, std::memory_order_release);
     ConcurrentSink sink;
     std::vector<ContentCandidate> candidatesA;
     std::vector<ContentCandidate> candidatesB;
@@ -123,21 +123,47 @@ ConcurrentComparer::Result ConcurrentComparer::runImpl(
     std::vector<std::wstring> notesB;
     std::vector<std::wstring> gapsA, gapsB;
 
-    std::thread workerA([&] {
-        if (sourceKind_ == SourceKind::FromIndex) {
-            sourceStatus = runIndexWorker(table, sink, candidatesA);
-        } else {
-            sourceStatus = runEnumWorker(0, sourceSteps, table, sink, candidatesA, stateA,
-                                         notesA, gapsA);
+    // On any exceptional exit, outstanding jobs still need the sink and table.
+    struct Drain {
+        ThreadPool& pool;
+        std::atomic<const MatchTable*>& active;
+        ~Drain() { pool.waitAll(); active.store(nullptr, std::memory_order_release); }
+    } drain{hashPool, activeTable_};
+    activeTable_.store(&table, std::memory_order_release);
+    auto readA = [&] {
+        try {
+            if (sourceKind_ == SourceKind::FromIndex)
+                sourceStatus = runIndexWorker(table, sink, candidatesA);
+            else
+                sourceStatus = runEnumWorker(0, sourceSteps, table, sink, candidatesA, stateA,
+                                             notesA, gapsA);
+        } catch (...) {
+            table.setSideDone(0);
+            notesA.push_back(L"Enumerazione A interrotta per un errore interno.");
         }
-    });
-    std::thread workerB([&] {
-        destStatus = runEnumWorker(1, destSteps, table, sink, candidatesB, stateB, notesB, gapsB);
-    });
+    };
+    auto readB = [&] {
+        try {
+            destStatus = runEnumWorker(1, destSteps, table, sink, candidatesB, stateB, notesB, gapsB);
+        } catch (...) {
+            table.setSideDone(1);
+            notesB.push_back(L"Enumerazione B interrotta per un errore interno.");
+        }
+    };
+    std::thread workerA(readA);
+    std::thread workerB;
+    try {
+        workerB = std::thread(readB);
+    } catch (const std::system_error&) {
+        // Run B on this thread so a throttled A can always make progress.
+        readB();
+    }
+    if (workerB.joinable()) workerB.join();
     workerA.join();
-    workerB.join();
 
     Result r;
+    r.backendA = stateA.backend;
+    r.backendB = stateB.backend;
     r.sourceStatus = sourceStatus;
     r.destinationStatus = destStatus;
     r.notes.reserve(notesA.size() + notesB.size());
@@ -178,7 +204,6 @@ ConcurrentComparer::Result ConcurrentComparer::runImpl(
     for (FileResult& p : post.problems) r.results.problems.push_back(std::move(p));
     if (!clean || !r.gapDirs.empty()) r.results.markIncomplete();
     sortProblems(r.results);
-    activeTable_.store(nullptr, std::memory_order_release);
     return r;
 }
 
@@ -320,6 +345,7 @@ ConcurrentComparer::WorkerStatus ConcurrentComparer::runEnumWorker(
             break; // no step left to build: falls through to Failed below
         }
 
+        state.backend = step.name;
         const EnumAttempt attempt =
             runOneStep(side, root, *enumerator, table, sink, candidates, state);
         switch (attempt.result) {
@@ -463,35 +489,20 @@ ConcurrentComparer::WorkerStatus ConcurrentComparer::runIndexWorker(
 
 void ConcurrentComparer::finalizeMissingExtra(MatchTable& table, ResultSet& out,
                                                const std::vector<std::wstring>& gapDirs) {
-    auto remaining = table.remaining();
-    std::vector<std::wstring> foldedGaps;
-    foldedGaps.reserve(gapDirs.size());
-    for (const auto& gap : gapDirs) foldedGaps.push_back(pathutil::FoldForCompare(gap));
-    const auto underGap = [&](const std::wstring& rel) {
-        const auto key = pathutil::FoldForCompare(rel);
-        for (const auto& gap : foldedGaps) {
-            if (key == gap || (key.size() > gap.size() &&
-                key.compare(0, gap.size(), gap) == 0 && key[gap.size()] == L'\\')) return true;
-        }
-        return false;
-    };
+    const pathutil::ListingGaps gaps(gapDirs);
 
     std::vector<std::pair<std::wstring, FileEntry>> sourceItems;
     std::vector<std::pair<std::wstring, FileEntry>> destItems;
-    sourceItems.reserve(remaining.size());
-    destItems.reserve(remaining.size());
-    for (auto& kv : remaining) {
-        if (!foldedGaps.empty() && underGap(kv.second.relativePath)) {
+    sourceItems.reserve(table.pendingSideA());
+    destItems.reserve(table.pendingSideB());
+    table.drain([&](int side, FileEntry&& entry) {
+        if (gaps.contains(entry.relativePath)) {
             ++out.stats.suppressedUnderGaps;
-            continue;
+            return;
         }
-        std::wstring key = CanonicalKey(kv.second.relativePath, caseSensitive_);
-        if (kv.first == 0) {
-            sourceItems.emplace_back(std::move(key), std::move(kv.second));
-        } else {
-            destItems.emplace_back(std::move(key), std::move(kv.second));
-        }
-    }
+        std::wstring key = CanonicalKey(entry.relativePath, caseSensitive_);
+        (side == 0 ? sourceItems : destItems).emplace_back(std::move(key), std::move(entry));
+    });
     auto byKey = [](const std::pair<std::wstring, FileEntry>& a,
                     const std::pair<std::wstring, FileEntry>& b) { return a.first < b.first; };
     std::sort(sourceItems.begin(), sourceItems.end(), byKey);

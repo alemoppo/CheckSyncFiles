@@ -10,6 +10,7 @@
 #include <string>
 #include <system_error>
 #include <unordered_set>
+#include <unordered_map>
 #include <vector>
 
 #ifdef WIN32_LEAN_AND_MEAN
@@ -331,10 +332,11 @@ struct CachedText {
     SDL_Texture* tex;
     int w, h;
 };
-std::vector<CachedText> g_textCache;
+std::unordered_multimap<size_t, CachedText> g_textCache;
 
 void FlushTextCache() {
-    for (auto& e : g_textCache) {
+    for (auto& pair : g_textCache) {
+        auto& e = pair.second;
         if (e.tex) SDL_DestroyTexture(e.tex);
     }
     g_textCache.clear();
@@ -351,7 +353,10 @@ SDL_Texture* TextTextureCached(SDL_Renderer* ren, TTF_Font* font, const std::str
     const uint32_t crgba = (static_cast<uint32_t>(col.r) << 24) |
                            (static_cast<uint32_t>(col.g) << 16) |
                            (static_cast<uint32_t>(col.b) << 8) | col.a;
-    for (const auto& e : g_textCache) {
+    const auto key = std::hash<std::string>{}(s) ^ crgba ^ std::hash<TTF_Font*>{}(font);
+    const auto range = g_textCache.equal_range(key);
+    for (auto it = range.first; it != range.second; ++it) {
+        const auto& e = it->second;
         if (e.font == font && e.color == crgba && e.s == s) {
             w = e.w;
             h = e.h;
@@ -374,7 +379,7 @@ SDL_Texture* TextTextureCached(SDL_Renderer* ren, TTF_Font* font, const std::str
     }
 
     if (g_textCache.size() > 512) FlushTextCache(); // crude cap, rare in practice
-    g_textCache.push_back({font, crgba, s, tex, w, h});
+    g_textCache.emplace(key, CachedText{font, crgba, s, tex, w, h});
     return tex;
 }
 
@@ -1006,7 +1011,10 @@ int AppUI::run() {
         if (visible && (changed || !wasVisible || st.running || tipPending_))
             render(st);
         wasVisible = visible;
-        SDL_Delay(10);
+        // Wake immediately on input. Background workers set dirty_, so keep
+        // a bounded timeout for completion notifications even when minimized.
+        SDL_WaitEventTimeout(nullptr, visible && (st.running || st.syncRunning ||
+                             st.verifyRunning || tipPending_) ? 25 : 80);
     }
 
     orch_.shutdown();
@@ -2000,7 +2008,7 @@ void AppUI::onSyncAll() {
     if (MessageBoxW(nullptr,
                     sync::SyncConfirmText(plan, L"Sincronizza tutto: rendi B uguale ad A.").c_str(),
                     L"Sincronizza tutto (A -> B)",
-                    MB_OKCANCEL | MB_ICONWARNING) != IDOK) {
+                    MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONWARNING) != IDOK) {
         dirty_.store(true);
         return;
     }
@@ -2046,7 +2054,7 @@ void AppUI::ConfirmGroupSync(const sync::SyncPlan& plan, const std::wstring& hea
         return;
     }
     if (MessageBoxW(nullptr, sync::SyncConfirmText(plan, heading).c_str(), title.c_str(),
-                    MB_OKCANCEL | MB_ICONWARNING) != IDOK) {
+                    MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONWARNING) != IDOK) {
         dirty_.store(true);
         return;
     }
@@ -2089,7 +2097,8 @@ void AppUI::PollSyncReport() {
     for (const auto& item : rep.items) {
         if (!item.ok || item.cancelled) unfinished.insert(item.relativePath);
     }
-    for (const bv::sync::SyncActionResult& it : rep.items) {
+    for (auto iter = rep.items.rbegin(); iter != rep.items.rend(); ++iter) {
+        const auto& it = *iter; // the last action defines the final type
         if (it.ok && !it.cancelled) {
             // A replace can require a delete followed by a write at the same path.
             if (!unfinished.insert(it.relativePath).second) continue;
@@ -2099,6 +2108,12 @@ void AppUI::PollSyncReport() {
             FileResult fresh;
             fresh.status = Status::Identical;
             fresh.relativePath = it.relativePath;
+            using Op = sync::SyncOp;
+            const bool removed = it.op == Op::FileDelete || it.op == Op::DirDelete ||
+                                 it.op == Op::LinkDelete;
+            fresh.resolution = removed ? FileResult::Resolution::Removed
+                                       : FileResult::Resolution::Matched;
+            fresh.isDirectory = it.finalDirectory;
             freshRows.push_back(std::move(fresh));
         } else if (it.skipped || it.cancelled) {
             // No table change: skipped content stays visible on purpose.
@@ -2124,6 +2139,7 @@ void AppUI::PollSyncReport() {
     localNote_ = L"Sincronizzazione: " + std::to_wstring(rep.doneCount) + L" completate, " +
                  std::to_wstring(failed) + L" fallite, " +
                  std::to_wstring(rep.skippedCount + syncPlanSkipped_) + L" saltate.";
+    if (rep.notExecuted) localNote_ += L" Non eseguite: " + std::to_wstring(rep.notExecuted) + L".";
     if (rep.diskFullAbort) localNote_ += L" Disco pieno.";
     if (rep.cancelled && !rep.diskFullAbort) localNote_ += L" Interrotta.";
     // A modal summary must not keep an unattended PC awake waiting for OK.
@@ -2526,7 +2542,7 @@ void AppUI::syncResultsCache(const bv::ScanOrchestrator::UiSnapshot& st) {
         filteredKeys_.clear();
         allVisibleSelected_ = false;
         anyVisibleSelected_ = false;
-        uiResults_ = orch_.results();
+        uiResults_ = orch_.takeResults();
         resultsSourceRoot_ = st.resultsSource;
         resultsDestRoot_ = st.resultsDest;
         resultsOffline_ = st.lastUsedSnapshot;
@@ -2542,7 +2558,18 @@ void AppUI::syncResultsCache(const bv::ScanOrchestrator::UiSnapshot& st) {
         CloseContextMenu();
         rebuildFilteredCache();
     }
-    if (!st.resultsReady) resultsReadySeen_ = false;
+    if (!st.resultsReady) {
+        resultsReadySeen_ = false;
+        if (!uiResults_.problems.empty() || !resultsSourceRoot_.empty() || !resultsDestRoot_.empty()) {
+            filteredCache_.clear();
+            filteredKeys_.clear();
+            uiResults_ = {};
+            resultsSourceRoot_.clear();
+            resultsDestRoot_.clear();
+            ClearRowSelection();
+            CloseContextMenu();
+        }
+    }
 }
 
 void AppUI::rebuildFilteredCache() {
@@ -2637,7 +2664,7 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
     std::wstring footerMetrics;
 
     // Title
-    DrawText(renderer_, fontBold_, "Backup Verifier — Verifica backup (sola lettura)",
+    DrawText(renderer_, fontBold_, "Backup Verifier — Confronto e sincronizzazione",
              kMargin, 10, kTextHi);
 
     // ---- Sorgente row ----

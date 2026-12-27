@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstring>
+#include <optional>
 #include <vector>
 
 #include "PathUtil.h"
@@ -232,7 +233,8 @@ std::wstring ReadLinkTarget(const std::wstring& absPath, ReparseKind* kindOut,
 }
 
 bool CreateLink(const std::wstring& linkPath, const std::wstring& target, ReparseKind kind,
-                std::wstring& error) {
+                std::wstring& error, uint32_t* winError) {
+    if (winError) *winError = 0;
     const std::wstring link = Prefixed(linkPath);
     if (kind == ReparseKind::SymlinkFile || kind == ReparseKind::SymlinkDir) {
         DWORD flags = (kind == ReparseKind::SymlinkDir) ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0;
@@ -241,7 +243,8 @@ bool CreateLink(const std::wstring& linkPath, const std::wstring& target, Repars
             error.clear();
             return true;
         }
-        error = L"creazione symlink fallita (servono privilegi o Modalita sviluppatore): " +
+        if (winError) *winError = GetLastError();
+        error = L"creazione symlink fallita (verificare spazio e privilegi): " +
                 linkPath;
         return false;
     }
@@ -249,6 +252,7 @@ bool CreateLink(const std::wstring& linkPath, const std::wstring& target, Repars
         // No Win32 CreateJunction API: empty dir + FSCTL_SET_REPARSE_POINT.
         // Never retag (or remove on failure) a directory created by someone else.
         if (!CreateDirectoryW(link.c_str(), nullptr)) {
+            if (winError) *winError = GetLastError();
             error = L"creazione cartella per junction fallita: " + linkPath;
             return false;
         }
@@ -276,6 +280,7 @@ bool CreateLink(const std::wstring& linkPath, const std::wstring& target, Repars
         memcpy(reinterpret_cast<uint8_t*>(dst) + subBytes + 2, print.data(), printBytes);
         HANDLE h = OpenLinkItself(linkPath, GENERIC_WRITE);
         if (h == INVALID_HANDLE_VALUE) {
+            if (winError) *winError = GetLastError();
             error = L"apertura junction fallita: " + linkPath;
             RemoveDirectoryW(link.c_str());
             return false;
@@ -287,6 +292,7 @@ bool CreateLink(const std::wstring& linkPath, const std::wstring& target, Repars
         const DWORD code = ok ? 0 : GetLastError();
         CloseHandle(h);
         if (!ok) {
+            if (winError) *winError = code;
             RemoveDirectoryW(link.c_str());
             error = L"scrittura junction fallita (codice " + std::to_wstring(code) + L"): " +
                     linkPath;
@@ -299,35 +305,37 @@ bool CreateLink(const std::wstring& linkPath, const std::wstring& target, Repars
     return false;
 }
 
-// Root-relative split of an absolute target inside `root` (both normalized,
-// case-insensitive): "C:\A\real" under "C:\A" -> "real". Empty when outside.
-std::wstring SplitInsideRoot(const std::wstring& target, const std::wstring& root) {
+// Split an absolute target inside `root` after normalizing both paths.
+// An empty relative target denotes the root itself; nullopt means outside.
+std::optional<std::wstring> SplitInsideRoot(const std::wstring& target, const std::wstring& root) {
     const std::wstring nRoot = pathutil::NormalizeRoot(root);
     const std::wstring nTarget = pathutil::NormalizeRoot(target);
     if (nRoot.empty() || nTarget.empty()) return {};
     const std::wstring fRoot = pathutil::FoldForCompare(nRoot);
     const std::wstring fTarget = pathutil::FoldForCompare(nTarget);
-    if (fTarget.size() <= fRoot.size()) return {};
+    if (fTarget == fRoot) return std::wstring{};
+    if (fTarget.size() < fRoot.size()) return {};
     if (fTarget.compare(0, fRoot.size(), fRoot) != 0) return {};
+    if (nRoot.back() == L'\\') return nTarget.substr(nRoot.size());
     if (fTarget[fRoot.size()] != L'\\') return {};
     return nTarget.substr(nRoot.size() + 1);
 }
 
 std::wstring NormalizeLinkTargetForCompare(const std::wstring& target,
                                            const std::wstring& ownRoot) {
-    const std::wstring rel = SplitInsideRoot(target, ownRoot);
-    if (!rel.empty()) return std::wstring(L"<root>\\") + rel;
+    const auto rel = SplitInsideRoot(target, ownRoot);
+    if (rel) return std::wstring(L"<root>\\") + *rel;
     return target;
 }
 
 std::wstring RebaseLinkTargetForWrite(const std::wstring& target,
                                       const std::wstring& fromRoot,
                                       const std::wstring& toRoot) {
-    const std::wstring rel = SplitInsideRoot(target, fromRoot);
-    if (rel.empty()) return target;
+    const auto rel = SplitInsideRoot(target, fromRoot);
+    if (!rel) return target;
     const std::wstring nTo = pathutil::NormalizeRoot(toRoot);
     if (nTo.empty()) return target;
-    return nTo + L"\\" + rel;
+    return pathutil::MakeAbsolute(nTo, *rel);
 }
 
 uint64_t StatLinkItself(const std::wstring& absPath) {

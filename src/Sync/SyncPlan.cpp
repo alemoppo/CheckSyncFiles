@@ -1,6 +1,7 @@
 #include "Sync/SyncPlan.h"
 
 #include <algorithm>
+#include <iterator>
 #include <unordered_set>
 
 #include "Filesystem/PathUtil.h"
@@ -30,6 +31,15 @@ bool IsSupportedLink(ReparseKind k) {
 }
 
 void Tally(SyncPlan& plan, const SyncAction& a) {
+    // Type changes may remove an existing leaf inside a single operation.
+    if (a.destination.present &&
+        (a.op == SyncOp::DirCreate ||
+         (a.op == SyncOp::FileReplace && a.destination.kind != ReparseKind::None) ||
+         (a.op == SyncOp::LinkReplace && a.destination.kind == ReparseKind::None))) {
+        if (a.destination.kind == ReparseKind::None) ++plan.summary.deleteFiles;
+        else ++plan.summary.deleteLinks;
+        plan.removedLeaves.push_back(a.relativePath);
+    }
     switch (a.op) {
         case SyncOp::FileCopy:
             ++plan.summary.copyFiles;
@@ -218,17 +228,14 @@ void FinishPlan(SyncPlan& plan, Groups& g, std::vector<std::wstring>& dirAncesto
               [](const std::wstring& a, const std::wstring& b) {
                   return a.size() > b.size();
               });
+    std::unordered_set<std::wstring> knownDirs;
+    for (const auto& action : g.deleteDirs)
+        knownDirs.insert(pathutil::FoldForCompare(action.relativePath));
     for (const std::wstring& dir : dirAncestors) {
         // claimedRels is folded: fold the candidate too (case-insensitive).
-        if (IsClaimedBySource(claimedRels, pathutil::FoldForCompare(dir))) continue;
-        bool known = false;
-        for (const SyncAction& d : g.deleteDirs) {
-            if (d.relativePath == dir) {
-                known = true;
-                break;
-            }
-        }
-        if (known) continue;
+        auto key = pathutil::FoldForCompare(dir);
+        if (IsClaimedBySource(claimedRels, key) || !knownDirs.insert(std::move(key)).second)
+            continue;
         SyncAction a;
         a.op = SyncOp::DirDelete;
         a.relativePath = dir;
@@ -248,11 +255,8 @@ void FinishPlan(SyncPlan& plan, Groups& g, std::vector<std::wstring>& dirAncesto
 
     plan.actions.reserve(g.createDirs.size() + g.deletes.size() + g.deleteDirs.size() +
                          g.fileWrites.size() + g.linkWrites.size());
-    plan.actions.insert(plan.actions.end(), g.createDirs.begin(), g.createDirs.end());
-    plan.actions.insert(plan.actions.end(), g.deletes.begin(), g.deletes.end());
-    plan.actions.insert(plan.actions.end(), g.deleteDirs.begin(), g.deleteDirs.end());
-    plan.actions.insert(plan.actions.end(), g.fileWrites.begin(), g.fileWrites.end());
-    plan.actions.insert(plan.actions.end(), g.linkWrites.begin(), g.linkWrites.end());
+    for (auto* group : {&g.createDirs, &g.deletes, &g.deleteDirs, &g.fileWrites, &g.linkWrites})
+        std::move(group->begin(), group->end(), std::back_inserter(plan.actions));
 }
 
 } // namespace

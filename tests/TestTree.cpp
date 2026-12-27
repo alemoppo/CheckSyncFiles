@@ -92,6 +92,21 @@ void CreateDifferingTrees(const std::wstring& root) {
     WriteContent(dst + L"\\sub\\f.txt", L"f");
 }
 
+std::wstring NewStressDirectory(const std::wstring& parent) {
+    std::error_code ec;
+    const auto base = parent.empty() ? fs::temp_directory_path(ec)
+                                     : fs::absolute(fs::path(parent), ec).lexically_normal();
+    if (ec || base.empty() || base == base.root_path()) return {};
+    for (auto dir = base; dir != dir.root_path(); dir = dir.parent_path()) {
+        const DWORD attrs = GetFileAttributesW(dir.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY) ||
+            (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return {};
+    }
+    const auto child = base / (L"bv-test-" + std::to_wstring(GetCurrentProcessId()) +
+                               L"-" + std::to_wstring(GetTickCount64()));
+    return fs::create_directory(child, ec) ? child.wstring() : std::wstring{};
+}
+
 size_t CreateStressTree(const std::wstring& root, size_t count) {
     fs::create_directories(root);
     size_t created = 0;

@@ -29,6 +29,7 @@ enum class Status : uint8_t {
 };
 
 struct FileResult {
+    enum class Resolution { Unspecified, Matched, Removed };
     Status status = Status::Identical;
     std::wstring relativePath;
     std::wstring fullPath;      // percorso assoluto (sourceRoot o destRoot + relativePath)
@@ -47,6 +48,7 @@ struct FileResult {
     ReparseKind srcReparseKind = ReparseKind::None;
     bool dstIsDirectory = false; // destination-side type (matched + Extra rows)
     bool incompleteScan = false; // keep the guard when a manual action takes just one row
+    Resolution resolution = Resolution::Unspecified; // outcome of a GUI update
 
     // Digests captured during content verification (Content mode). Both are set
     // for ContentMismatch; on a read error only the verifying side may have one.

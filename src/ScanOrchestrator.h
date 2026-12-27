@@ -227,6 +227,7 @@ public:
     // The completed results (moved into the snapshot's caller once, when a run
     // finishes; cheap to copy, kept out of UiSnapshot to bound per-frame cost).
     ResultSet results() const;
+    ResultSet takeResults(); // GUI takes ownership; export then uses its displayed rows
     // The slowest-directories tops of the last run (same one-shot pattern as
     // results(): plain data vectors, copied once, never per-frame).
     profiling::DirTimingReport dirTiming() const;
@@ -313,6 +314,7 @@ private:
     size_t verifyTotal_ = 0;
     std::wstring resultsSource_;
     std::wstring resultsDest_;
+    std::wstring resultsResume_;
     // Sync state. syncCancel_ is deliberately separate (same rationale as
     // verifyCancel_): the three operations never run concurrently.
     std::atomic_bool syncCancel_{false};

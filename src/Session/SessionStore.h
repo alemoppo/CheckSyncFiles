@@ -1,6 +1,6 @@
 #pragma once
 
-// BVSS v2 persistent session store (Phase 0).
+// BVSS v3 persistent session store.
 //
 // A session lives in a sidecar PAIR next to the scan inputs:
 //
@@ -13,11 +13,12 @@
 // append-only and is NEVER rewritten in place, so a crash mid-append can only
 // damage its tail (detected per-record via length+CRC32 and truncated); the
 // context is rewritten atomically (tmp + flush + rename) on every checkpoint
-// with the previous good copy kept as .prev. A crash therefore never destroys
-// the last valid checkpoint: at worst the tail record is dropped.
+// with the previous context kept as .prev. A full rewrite assigns a new
+// generation; after interrupted publication an unrelated journal is discarded.
 //
-// BVSS v2 context (JSON, UTF-8):
-//   { "magic":"BVSS", "schema":2, "sessionId":"…", "createdAt":uint,
+// BVSS v3 context (JSON, UTF-8), including a positive journalGeneration:
+//   { "magic":"BVSS", "schema":3, "sessionId":"…", "createdAt":uint,
+//     "journalGeneration":uint,
 //     "sourceA":"…", "sourceB":"…",
 //     "settings":{ "mode":"presence|size|content", "caseSensitive":bool,
 //                  "backend":"auto|win32|mft",
@@ -32,21 +33,21 @@
 //     "journal":{ "file":"<name>.bvj", "records":uint, "bytes":uint,
 //                 "crc32":uint } }
 //
-// BVSS v2 journal record (all integers little-endian):
+// BVSS v3 journal record (all integers little-endian):
 //   u32 magic 0x4A535642 ("BVSJ"), u32 payloadLen, u32 crc32(payload),
 //   payload: u32 pathLen + UTF-8 path,
 //            u8 verdict, u8 flags(bit0 hasHashA, bit1 hasHashB, bit2 isDir),
 //            u8 pattern, s32 verifiedPercent,
 //            u64 sizeA, u64 mtimeA, [32 hashA if flag],
 //            u64 sizeB, u64 mtimeB, [32 hashB if flag]
-//            [versionA if bit3], [versionB if bit4]
+//            [versionA if bit3], [versionB if bit4], u64 journalGeneration
 //   version: u32 volume, u64 fileId, u64 changeTime.
-//   Legacy v1 records carry neither version and are still readable.
+//   Legacy v1/v2 have no generation. Only a verified declared prefix is reused.
 //
 // Loader policy: unknown JSON fields are ignored (additive growth); unknown
 // schema > kSchemaVersion is rejected (VersionMismatch); a truncated or
 // CRC-bad journal tail stops the replay and is reported via
-// LoadOutcome::journalTruncated (recovered prefix is kept, never discarded).
+// LoadOutcome::journalTruncated. A mismatched generation or trailer invalidates reuse.
 
 #include <cstddef>
 #include <cstdint>
@@ -87,9 +88,8 @@ const char* SessionErrorName(SessionError e);
 
 // Full save: writes <base>.bvj (journal bytes, atomic tmp+rename) then
 // <base>.bvss (context incl. journal trailer, rotating the old context to
-// .prev). Order matters: on crash the context is older-or-equal, so the
-// loader may see journal extras (valid rows, reported) but never trusts a
-// context newer than the journal without flagging truncation.
+// .prev). A failed context publication attempts to restore the previous
+// journal. Generation checks protect reload even if rollback was interrupted.
 bool SaveSession(const std::wstring& basePath, const ScanSession& session,
                  std::wstring& error);
 

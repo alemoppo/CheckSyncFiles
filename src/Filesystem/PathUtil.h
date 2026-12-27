@@ -2,6 +2,7 @@
 
 #include <string>
 #include <vector>
+#include <unordered_set>
 
 namespace bv {
 namespace pathutil {
@@ -29,6 +30,9 @@ bool IsAtOrBelow(const std::wstring& path, const std::wstring& root);
 // Returns an empty string for an empty input.
 std::wstring NormalizeRoot(const std::wstring& root);
 
+// Resolve relative paths and dot components without following links.
+std::wstring AbsolutePath(const std::wstring& path);
+
 // Joins a relative path and a single path component with '\\'.
 // JoinRel(L"", L"a") == L"a", JoinRel(L"a", L"b") == L"a\\b".
 std::wstring JoinRel(const std::wstring& rel, const std::wstring& name);
@@ -44,6 +48,24 @@ std::wstring AddLongPathPrefix(const std::wstring& abs);
 // case-insensitive; this mirrors NTFS behaviour (uppercase, invariant locale).
 // Used as the key normalization for case-insensitive matching.
 std::wstring FoldForCompare(const std::wstring& s);
+
+class ListingGaps {
+    std::unordered_set<std::wstring> paths_;
+public:
+    explicit ListingGaps(const std::vector<std::wstring>& paths) {
+        for (const auto& p : paths) paths_.insert(FoldForCompare(p));
+    }
+    bool contains(const std::wstring& rel) const {
+        if (paths_.empty()) return false;
+        auto key = FoldForCompare(rel);
+        for (;;) {
+            if (paths_.count(key)) return true;
+            const auto slash = key.rfind(L'\\');
+            if (slash == std::wstring::npos) return false;
+            key.resize(slash);
+        }
+    }
+};
 
 // True if the sorted (ascending) `keys` list contains an entry that is a strict
 // descendant of `dirKey`, i.e. starts with dirKey + "\\". Used to suppress

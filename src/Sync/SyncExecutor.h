@@ -18,6 +18,7 @@ struct SyncActionResult {
     bool ok = false;
     bool skipped = false;   // safe no-op: shared content, already converged, ...
     bool cancelled = false; // user cancel or disk-full abort
+    bool finalDirectory = false;
     uint32_t winError = 0;  // captured by the failing filesystem operation
     std::wstring message;   // details for failures / notable no-ops
 };
@@ -27,6 +28,7 @@ struct SyncReport {
     size_t doneCount = 0;
     size_t failedCount = 0;
     size_t skippedCount = 0;
+    size_t notExecuted = 0;
     bool cancelled = false;    // user asked to stop: remaining actions untouched
     bool diskFullAbort = false; // remaining actions untouched, no rollback
     bool rootsRejected = false; // plan could not start

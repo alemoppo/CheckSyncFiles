@@ -293,6 +293,26 @@ TEST("orchestrator: start, finish, then start again reaps the previous worker (n
     // called std::terminate() during one of the starts above.
 });
 
+TEST("orchestrator: changing roots invalidates the previous scan and export", [] {
+    const auto a = MakeTempDir(), b = MakeTempDir(), c = MakeTempDir();
+    bv::ScanOrchestrator orch;
+    orch.setSource(a);
+    orch.setDest(b);
+    CHECK(orch.startLiveScan());
+    CHECK(WaitForRunDone(orch, 5000));
+    CHECK(orch.snapshot().resultsReady);
+    const auto stale = bv::sync::BuildSyncPlan(orch.results(), a, b);
+    orch.setDest(c);
+    CHECK(!orch.snapshot().resultsReady);
+    CHECK(!orch.requestSync(stale));
+    CHECK(!orch.exportCsv(b + L"\\stale.csv"));
+    CHECK(orch.startLiveScan());
+    CHECK(WaitForRunDone(orch, 5000));
+    CHECK(orch.snapshot().resultsReady);
+    orch.setSource(b);
+    CHECK(!orch.snapshot().resultsReady);
+});
+
 TEST("orchestrator: successful live scan exposes both sides as ok", [] {
     const std::wstring src = MakeTempDir();
     const std::wstring dst = MakeTempDir();
@@ -460,7 +480,8 @@ static void CheckPeriodicCheckpointFailure(bool preservePrevious) {
     orch.setBeforePeriodicCheckpointHook([&](const std::wstring& base, bool hasCheckpoint) {
         if (hasCheckpoint != preservePrevious) return;
         std::error_code ec;
-        faultCreated = fs::create_directory(bv::session::ContextPath(base) + L".tmp", ec);
+        faultCreated = fs::create_directory(hasCheckpoint ? bv::session::PrevPath(base)
+                                                         : bv::session::ContextPath(base), ec);
     });
     orch.setProgressCallback([&] {
         const auto st = orch.snapshot();

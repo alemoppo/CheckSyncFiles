@@ -27,9 +27,11 @@ int g_counter = 0;
 
 std::wstring MakeTempDir() {
     const fs::path tmp = fs::temp_directory_path();
-    const fs::path dir = tmp / (L"bvtestutil_" + std::to_wstring(GetCurrentProcessId()) +
-                                L"_" + std::to_wstring(g_counter++));
-    fs::create_directories(dir);
+    fs::path dir;
+    do {
+        dir = tmp / (L"bvtestutil_" + std::to_wstring(GetCurrentProcessId()) +
+                     L"_" + std::to_wstring(g_counter++));
+    } while (!fs::create_directory(dir)); // PID reuse: never adopt an old test tree
     CleanupList().push_back(dir);
     return dir.wstring();
 }

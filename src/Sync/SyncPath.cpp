@@ -34,13 +34,13 @@ std::wstring ResolveWithinRoot(const std::wstring& root, const std::wstring& rel
     }
     const std::wstring nRoot = pathutil::NormalizeRoot(root);
     if (nRoot.empty()) return {};
-    const std::wstring abs = nRoot + L"\\" + flat;
+    const std::wstring abs = pathutil::MakeAbsolute(nRoot, flat);
     // Folded prefix + separator boundary containment.
     const std::wstring fRoot = pathutil::FoldForCompare(nRoot);
     const std::wstring fAbs = pathutil::FoldForCompare(abs);
     if (fAbs.size() <= fRoot.size()) return {};
     if (fAbs.compare(0, fRoot.size(), fRoot) != 0) return {};
-    if (fAbs[fRoot.size()] != L'\\') return {};
+    if (fRoot.back() != L'\\' && fAbs[fRoot.size()] != L'\\') return {};
     return abs;
 }
 
@@ -59,8 +59,10 @@ std::wstring CheckParentChain(const std::wstring& root, const std::wstring& abs,
     }
     if (abs.size() <= nRoot.size()) return L"percorso fuori radice";
     std::wstring rest = abs.substr(nRoot.size());
-    if (rest.empty() || rest[0] != L'\\') return L"percorso fuori radice";
-    rest.erase(0, 1);
+    if (nRoot.back() != L'\\') {
+        if (rest.empty() || rest[0] != L'\\') return L"percorso fuori radice";
+        rest.erase(0, 1);
+    }
     // All components but the leaf: each existing one must be a plain dir.
     std::wstring cur = nRoot;
     size_t i = 0;
@@ -68,7 +70,7 @@ std::wstring CheckParentChain(const std::wstring& root, const std::wstring& abs,
         size_t j = i;
         while (j < rest.size() && rest[j] != L'\\') ++j;
         const bool last = (j == rest.size());
-        cur += L"\\" + rest.substr(i, j - i);
+        cur = pathutil::MakeAbsolute(cur, rest.substr(i, j - i));
         if (!last) {
             const DWORD attrs = GetFileAttributesW(pathutil::AddLongPathPrefix(cur).c_str());
             if (attrs == INVALID_FILE_ATTRIBUTES) {

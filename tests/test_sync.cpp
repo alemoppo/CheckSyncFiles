@@ -282,6 +282,7 @@ TEST("sync: zero available bytes block deletes before copies, unknown space perm
     const auto full = ExecutePlan(plan, nullptr, {}, {},
         [](const std::wstring&) { return std::optional<uint64_t>{0}; });
     CHECK(full.diskFullAbort);
+    CHECK_EQ(full.notExecuted, plan.actions.size());
     CHECK_EQ(full.doneCount, 0u);
     CHECK(ReadFileBytes(b + L"\\old") == "old");
     CHECK(!fs::exists(b + L"\\new"));
@@ -701,6 +702,11 @@ TEST("sync-plan: selection mismatch rows follow the source side in both directio
         CHECK_EQ(ba.actions.size(), 1ull);
         CHECK(ba.actions[0].op == SyncOp::DirCreate);
         CHECK(!ba.sourceIsA);
+        CHECK_EQ(ba.summary.deleteFiles, 1ull);
+        const auto text = SyncConfirmText(ba, L"Conferma");
+        CHECK(text.find(L"C:\\A\\foo") != std::wstring::npos);
+        CHECK(text.find(L"C:\\B") != std::wstring::npos);
+        CHECK(text.find(L"ATTENZIONE") != std::wstring::npos);
         CHECK_EQ(ba.summary.bytesToCopy, 0ull); // sizeDest of the dir side
     }
     // A file / B file symlink: A->B plain replace (the executor unlinks the
@@ -713,10 +719,12 @@ TEST("sync-plan: selection mismatch rows follow the source side in both directio
             BuildSelectionPlan(rs, {L"x"}, L"C:\\A", L"C:\\B", /*toA=*/false);
         CHECK_EQ(ab.actions.size(), 1ull);
         CHECK(ab.actions[0].op == SyncOp::FileReplace);
+        CHECK_EQ(ab.summary.deleteLinks, 1ull);
         const SyncPlan ba =
             BuildSelectionPlan(rs, {L"x"}, L"C:\\A", L"C:\\B", /*toA=*/true);
         CHECK_EQ(ba.actions.size(), 1ull);
         CHECK(ba.actions[0].op == SyncOp::LinkReplace);
+        CHECK_EQ(ba.summary.deleteFiles, 1ull);
     }
     // A file symlink / B file: the mirror image, srcReparseKind drives it.
     {
@@ -1704,6 +1712,25 @@ TEST("sync-resultset: missing/extra file/dir retire to the right counters", [] {
     // Extra rows become absent and bump nothing.
     CHECK_EQ(rs.stats.identicalFiles, 1ull);
     CHECK_EQ(rs.stats.identicalDirs, 1ull);
+});
+
+TEST("sync-resultset: B to A copies an Extra and deletes a Missing", [] {
+    ResultSet rs;
+    rs.problems.push_back(MakeRow(Status::Extra, L"copy", false));
+    rs.problems.push_back(MakeRow(Status::Missing, L"delete", false));
+    rs.stats.extraFiles = rs.stats.missingFiles = 1;
+    FileResult copied, removed;
+    copied.relativePath = L"copy";
+    removed.relativePath = L"delete";
+    copied.status = removed.status = Status::Identical;
+    copied.resolution = FileResult::Resolution::Matched;
+    removed.resolution = FileResult::Resolution::Removed;
+    CHECK_EQ(ApplySingleResults(rs, {copied}), 1u);
+    CHECK_EQ(rs.stats.identicalFiles, 1ull);
+    CHECK(ApplySingleResult(rs, removed));
+    CHECK_EQ(rs.stats.identicalFiles, 1ull);
+    CHECK_EQ(rs.stats.extraFiles + rs.stats.missingFiles, 0ull);
+    CHECK(rs.problems.empty());
 });
 
 TEST("sync-resultset: directory counters retire correctly", [] {

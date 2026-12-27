@@ -100,28 +100,11 @@ static bool GetRecordRaw(uint64_t rec, std::vector<uint8_t>& buf) {
     return ReadMftBytes(rec * g_seg, buf.data(), (DWORD)g_seg);
 }
 
-static bool ApplyFixup(uint8_t* rec, size_t n) {
-    if (n < 42 || *(uint32_t*)rec != 0x454C4946u) return false;
-    uint16_t usOff = *(uint16_t*)(rec + 4), usSize = *(uint16_t*)(rec + 6);
-    uint16_t rsize = *(uint16_t*)(rec + 28);
-    if (usOff == 0 || usSize < 2 || rsize < 42 || rsize > n) return false;
-    uint16_t usn = *(uint16_t*)(rec + usOff);
-    uint32_t sectors = rsize / 512u;
-    if ((uint32_t)usSize < sectors + 1u) return false;
-    for (uint32_t i = 1; i <= sectors; ++i) {
-        size_t pos = (size_t)i * 512u - 2u;
-        if (pos + 2 > n) break;
-        uint16_t* p = (uint16_t*)(rec + pos);
-        if (*p == usn) *p = *(uint16_t*)(rec + usOff + 2u * i);
-    }
-    return true;
-}
-
 // NTFS INDEX_BLOCK (INDX) multi-sector fixup -- IDENTICAL COPY of the low-level
 // logic in src/Filesystem/MftEnumerator.cpp and tools/mftdiag.cpp; keep the
 // three copies in sync. INDEX_BLOCK uses the same USA trick as FILE records
 // but with an INDEX_RECORD_HEADER (magic "INDX", usa_ofs@+4, usa_count@+6,
-// lsn@+8, vcn@+0x10), so it must not borrow ApplyFixup(). Returns false for a
+// lsn@+8, vcn@+0x10). Returns false for a
 // corrupt block (out-of-bounds USA, missing USN/tail words, tail != USN).
 static bool UndoFixupIndexBlock(uint8_t* block, size_t blockSize, uint32_t bytesPerSector) {
     if (blockSize < 48 || bytesPerSector < 1 || bytesPerSector > blockSize ||

@@ -9,8 +9,18 @@ namespace bv {
 ThreadPool::ThreadPool(unsigned int nThreads) : nThreads_(nThreads) {
     startedWall_ = profiling::QpcNow();
     workers_.reserve(nThreads_);
-    for (unsigned int i = 0; i < nThreads_; ++i) {
-        workers_.emplace_back(std::thread(&ThreadPool::workerLoop, this));
+    try {
+        for (unsigned int i = 0; i < nThreads_; ++i)
+            workers_.emplace_back(&ThreadPool::workerLoop, this);
+    } catch (...) {
+        // A failed constructor does not run our destructor.
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            stopping_ = true;
+        }
+        cv_.notify_all();
+        for (auto& worker : workers_) worker.join();
+        throw;
     }
 }
 

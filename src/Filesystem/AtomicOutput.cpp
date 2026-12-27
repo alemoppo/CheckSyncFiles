@@ -8,15 +8,7 @@
 namespace bv {
 
 AtomicOutput::AtomicOutput(const std::wstring& path) : stream(this) {
-    const DWORD cap = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
-    if (cap) {
-        std::wstring full(cap, L'\0');
-        const DWORD n = GetFullPathNameW(path.c_str(), cap, full.data(), nullptr);
-        if (n && n < cap) {
-            full.resize(n);
-            target_ = pathutil::AddLongPathPrefix(full);
-        }
-    }
+    target_ = pathutil::AddLongPathPrefix(pathutil::AbsolutePath(path));
     const auto slash = target_.find_last_of(L'\\');
     ULONGLONG id;
     if (slash != std::wstring::npos && slash + 1 < target_.size() &&
@@ -59,17 +51,38 @@ AtomicOutput::int_type AtomicOutput::overflow(int_type ch) {
     return traits_type::not_eof(ch);
 }
 
-bool AtomicOutput::commit(std::wstring& error) {
+bool AtomicOutput::commit(std::wstring& error, bool exclusive, const std::wstring& backup) {
     if (!handle_ || !stream.flush() || !FlushFileBuffers(handle_)) {
         error = L"Scrittura su disco non confermata: " + target_;
         return false;
     }
     const BOOL closed = CloseHandle(handle_);
     handle_ = nullptr;
-    if (!closed || !MoveFileExW(temp_.c_str(), target_.c_str(),
-                                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    if (!closed) {
+        error = L"Chiusura fallita: " + target_;
+        return false;
+    }
+    bool moved = false;
+    if (!backup.empty()) {
+        const auto attrs = GetFileAttributesW(target_.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES &&
+            (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+            error = L"Il journal esistente non è un file ordinario: " + target_;
+            return false;
+        }
+        moved = MoveFileExW(target_.c_str(), backup.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE;
+        if (!moved && GetLastError() != ERROR_FILE_NOT_FOUND) {
+            error = L"Impossibile conservare la versione precedente: " + target_;
+            return false;
+        }
+    }
+    const DWORD flags = MOVEFILE_WRITE_THROUGH |
+        (exclusive || !backup.empty() ? 0 : MOVEFILE_REPLACE_EXISTING);
+    if (!MoveFileExW(temp_.c_str(), target_.c_str(), flags)) {
         const auto code = GetLastError();
         error = L"Salvataggio fallito (Windows " + std::to_wstring(code) + L"): " + target_;
+        if (moved && !MoveFileExW(backup.c_str(), target_.c_str(), MOVEFILE_WRITE_THROUGH))
+            error += L"; versione precedente: " + backup;
         return false;
     }
     temp_.clear();

@@ -53,6 +53,7 @@ public:
     enum class WorkerStatus : uint8_t { Success, Failed, Cancelled };
 
     struct Result {
+        std::wstring backendA, backendB;
         ResultSet results;
         WorkerStatus sourceStatus = WorkerStatus::Failed;
         WorkerStatus destinationStatus = WorkerStatus::Failed;
@@ -150,6 +151,7 @@ public:
 
 private:
     struct WorkerState {
+        std::wstring backend;
         uint64_t lastFiles = 0; // per-worker cumulative progress baselines
         uint64_t lastDirs = 0;
         uint64_t lastBytes = 0;

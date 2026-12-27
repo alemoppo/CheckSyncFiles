@@ -323,6 +323,60 @@ TEST("snapshot: corrupt file is rejected cleanly", [] {
     CHECK(!err.empty());
 });
 
+TEST("snapshot: locked file aborts capture, preserves previous bytes and reports the row", [] {
+    ScanOptions cap;
+    cap.source = MakeTempDir();
+    cap.snapshotOut = MakeTempDir() + L"\\snap";
+    cap.mode = ScanMode::Content;
+    cap.backend = EnumeratorBackend::Win32;
+    cap.hashThreads = 2;
+    CHECK(WriteFileBytes(cap.snapshotOut, "old", 3));
+    const auto path = cap.source + L"\\locked";
+    CHECK(WriteFileBytes(path, "abc", 3));
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    const auto r = ScanController(false).run(cap);
+    CloseHandle(h);
+    CHECK(!r.sourceOk && !r.snapshotWritten && !r.results.enumerationComplete);
+    CHECK_EQ(r.results.problems.size(), 1ull);
+    CHECK(r.results.problems.front().relativePath == L"locked");
+    CHECK(ReadFileBytes(cap.snapshotOut) == "old");
+});
+
+TEST("snapshot: capture persists cache and preserves source spelling offline", [] {
+    ScanOptions cap, off;
+    const auto work = MakeTempDir();
+    cap.source = MakeTempDir();
+    off.destination = MakeTempDir();
+    CHECK(WriteFileBytes(cap.source + L"\\Foo.txt", "a", 1));
+    CHECK(WriteFileBytes(off.destination + L"\\foo.txt", "a", 1));
+    cap.mode = off.mode = ScanMode::Content;
+    cap.backend = off.backend = EnumeratorBackend::Win32;
+    cap.hashCacheFile = work + L"\\cache";
+    off.compareFrom = cap.snapshotOut = work + L"\\snap";
+    cap.caseSensitive = true;
+    CHECK(ScanController(true).run(cap).snapshotWritten);
+    CHECK(fs::exists(cap.hashCacheFile));
+    auto r = ScanController(false).run(off);
+    CHECK_EQ(r.results.stats.identicalFiles, 1ull);
+    CHECK(r.results.problems.empty());
+});
+
+TEST("sync: drive roots and exact targets rebase without touching the old tree", [] {
+    CHECK(RebaseLinkTargetForWrite(L"D:\\real", L"D:\\", L"E:\\copy") == L"E:\\copy\\real");
+    CHECK(RebaseLinkTargetForWrite(L"D:\\old", L"D:\\old", L"E:\\copy") == L"E:\\copy");
+    CHECK(RebaseLinkTargetForWrite(L"D:\\older", L"D:\\old", L"E:\\copy") == L"D:\\older");
+});
+
+TEST("diagnostics: generator owns only a fresh child", [] {
+    const auto dir = MakeTempDir();
+    CHECK(WriteFileBytes(dir + L"\\mine", "yes", 3));
+    const auto child = testgen::NewStressDirectory(dir);
+    CHECK(!child.empty() && fs::path(child).parent_path() == fs::path(dir));
+    CHECK(fs::remove(child));
+    CHECK(ReadFileBytes(dir + L"\\mine") == "yes");
+});
+
 TEST("offline: compareFrom verifies content against snapshot digests", [] {
     const auto dir = MakeTempDir();
     const std::wstring src = dir + L"\\src";
@@ -868,6 +922,20 @@ ConcurrentComparer::Result RunConcurrent(
                            fromIndex, cancel);
     return cmp.runWithFactories(std::move(srcFactories), std::move(dstFactories), pool);
 }
+
+TEST("concurrent comparer: throwing enumerator leaves an incomplete result", [] {
+    auto fail = []() -> std::unique_ptr<IFileEnumerator> {
+        throw std::runtime_error("injected enumerator startup failure");
+    };
+    const auto src = MakeTempDir(), dst = MakeTempDir();
+    CHECK(WriteFileBytes(src + L"\\file", "abc", 3));
+    auto result = RunConcurrent(src, dst, ScanMode::Size, false, 0,
+                                ConcurrentComparer::SourceKind::Live, {}, {fail});
+    CHECK(result.destinationStatus == ConcurrentComparer::WorkerStatus::Failed);
+    CHECK(!result.results.enumerationComplete);
+    CHECK_EQ(result.results.stats.missingFiles, 0ull);
+    CHECK(!result.notes.empty());
+});
 
 bool SameResults(const ResultSet& a, const ResultSet& b) {
     const Stats& x = a.stats;

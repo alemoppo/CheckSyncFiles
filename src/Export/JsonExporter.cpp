@@ -49,7 +49,8 @@ const char* VerifyPatternToken(PartialPattern pattern) {
 
 bool WriteJson(const std::wstring& filePath, const ResultSet& result,
                const profiling::DirTimingReport& timing, uint64_t hashCacheHits,
-               const VerifyInfo& verify, std::wstring& error) {
+               const VerifyInfo& verify, std::wstring& error,
+               ScanMode requested, ScanMode effective) {
     AtomicOutput output(filePath);
     auto& out = output.stream;
     if (!out) {
@@ -68,7 +69,13 @@ bool WriteJson(const std::wstring& filePath, const ResultSet& result,
             return false;
         }
     }
+    const auto name = [](ScanMode mode) {
+        return mode == ScanMode::Content ? "content" : mode == ScanMode::Size ? "size" : "presence";
+    };
     out << "\n],\"complete\":" << (result.enumerationComplete ? "true" : "false")
+        << ",\"mode_requested\":\"" << name(requested) << "\""
+        << ",\"mode_effective\":\"" << name(effective) << "\""
+        << ",\"degraded\":" << (requested != effective ? "true" : "false")
         << ",\"listing_gaps\":" << result.listingGaps
         << ",\"suppressed_under_gaps\":" << result.stats.suppressedUnderGaps
         << ",\"slowest_dirs\":{";
@@ -83,7 +90,9 @@ bool WriteJson(const std::wstring& filePath, const ResultSet& result,
     // effective read was full): requested percent, resolved pattern, and
     // whether Random was resolved for this run.
     out << ",\"verify\":{\"mode\":\""
-        << (verify.percentEffective < 100 ? "partial" : "full") << "\""
+        << (effective != ScanMode::Content ? "none" :
+            verify.percentEffective < 100 ? "partial" : "full") << "\""
+        << ",\"percent_effective\":" << (effective == ScanMode::Content ? verify.percentEffective : 0)
         << ",\"percent_requested\":" << verify.percentRequested
         << ",\"pattern\":\"" << VerifyPatternToken(verify.pattern) << "\""
         << ",\"random\":" << (verify.patternRandom ? "true" : "false") << "}}}\n";

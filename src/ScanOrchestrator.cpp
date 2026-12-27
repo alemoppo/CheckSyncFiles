@@ -32,7 +32,6 @@ void RemoveSessionFiles(const fs::path& directory) {
         for (const auto& path : {session::ContextPath(base), session::JournalPath(base),
                                  session::PrevPath(base)}) {
             DeleteFileW(path.c_str());
-            DeleteFileW((path + L".tmp").c_str());
         }
     }
 }
@@ -176,12 +175,14 @@ void ScanOrchestrator::setStartLockedHook(std::function<void()> hook) {
 
 void ScanOrchestrator::setSource(std::wstring s) {
     std::lock_guard<std::mutex> lk(mtx_);
+    if (s != source_) resultsReady_ = false;
     source_ = std::move(s);
     sourcePrefilled_ = false; // user-typed input owns the field from now on
 }
 
 void ScanOrchestrator::setDest(std::wstring s) {
     std::lock_guard<std::mutex> lk(mtx_);
+    if (s != dest_) resultsReady_ = false;
     dest_ = std::move(s);
     destPrefilled_ = false; // user-typed input owns the field from now on
 }
@@ -214,6 +215,7 @@ void ScanOrchestrator::setVerifyPattern(PartialPattern p) {
 void ScanOrchestrator::useLiveSource() {
     std::lock_guard<std::mutex> lk(mtx_);
     if (useSnapshot_) {
+        resultsReady_ = false;
         useResume_ = false;
         resumeFile_.clear();
         paused_ = false;
@@ -225,6 +227,7 @@ void ScanOrchestrator::useLiveSource() {
 
 void ScanOrchestrator::loadSnapshot(std::wstring file) {
     std::lock_guard<std::mutex> lk(mtx_);
+    resultsReady_ = false;
     snapshotFile_ = std::move(file);
     useSnapshot_ = true;
     useResume_ = false; // mutually exclusive modes
@@ -238,6 +241,7 @@ void ScanOrchestrator::loadSnapshot(std::wstring file) {
 void ScanOrchestrator::clearSnapshot() {
     std::lock_guard<std::mutex> lk(mtx_);
     if (useSnapshot_) {
+        resultsReady_ = false;
         useResume_ = false;
         resumeFile_.clear();
         paused_ = false;
@@ -274,6 +278,7 @@ void ScanOrchestrator::loadResumeSession(std::wstring file) {
     // Validate immediately (instead of failing at AVVIA) and pre-fill empty
     // roots from the session: the user no longer retypes what is saved.
     // Explicitly typed roots always win (e.g. resuming onto a moved tree).
+    resultsReady_ = false;
     resumeFile_ = base;
     // Provenance-aware prefill: an empty field, or one still holding a
     // previous prefill, follows the newest session; a session without that
@@ -320,6 +325,7 @@ void ScanOrchestrator::loadResumeSession(std::wstring file) {
 
 void ScanOrchestrator::clearResume() {
     std::lock_guard<std::mutex> lk(mtx_);
+    if (sourcePrefilled_ || destPrefilled_) resultsReady_ = false;
     useResume_ = false;
     paused_ = false;
     resumeFile_.clear();
@@ -482,6 +488,13 @@ bool ScanOrchestrator::requestSync(const sync::SyncPlan& plan) {
     {
         std::lock_guard<std::mutex> lk(mtx_);
         if (running_ || verifyRunning_ || syncRunning_) return false; // defensive
+        if (!resultsSource_.empty() || !resultsDest_.empty()) {
+            if (!resultsReady_ || !sourceOk_ || !destinationOk_ || lastUsedSnapshot_ ||
+                !results_.enumerationComplete || cancel_.load() ||
+                plan.sourceRoot != (plan.sourceIsA ? resultsSource_ : resultsDest_) ||
+                plan.destRoot != (plan.sourceIsA ? resultsDest_ : resultsSource_))
+                return false;
+        }
         syncCancel_.store(false);
         syncRunning_ = true;
         syncReady_ = false;
@@ -489,7 +502,13 @@ bool ScanOrchestrator::requestSync(const sync::SyncPlan& plan) {
         syncDone_ = 0;
         syncTotal_ = plan.actions.size();
         syncCurrent_.clear();
-        syncThread_ = std::thread(&ScanOrchestrator::syncThread, this, plan);
+        try {
+            syncThread_ = std::thread(&ScanOrchestrator::syncThread, this, plan);
+        } catch (const std::exception&) {
+            syncRunning_ = false;
+            statusNote_ = L"Impossibile avviare il thread di sincronizzazione.";
+            return false;
+        }
     }
     notify();
     return true;
@@ -538,6 +557,7 @@ void ScanOrchestrator::syncThread(sync::SyncPlan plan) {
     }
     {
         std::lock_guard<std::mutex> lk(mtx_);
+        if (syncCancel_.load()) report.cancelled = true;
         pendingSync_ = std::move(report);
         syncReady_ = true;
         syncRunning_ = false;
@@ -573,7 +593,17 @@ bool ScanOrchestrator::startLiveScan(const Recovery& recovery, std::wstring* roo
     std::lock_guard<std::mutex> lk(mtx_);
     if (running_ || verifyRunning_ || syncRunning_) return false;
 
+    // Freeze absolute paths before a file dialog can change the working
+    // directory. Do not resolve junctions: sync must still reject those roots.
+    const auto absDest = pathutil::AbsolutePath(dest_);
+    const auto absSource = pathutil::AbsolutePath(source_);
+    if (absDest.empty() || (!useSnapshot_ && absSource.empty())) {
+        statusNote_ = L"Percorso di scansione non valido.";
+        return false;
+    }
+    dest_ = absDest;
     if (!useSnapshot_) {
+        source_ = absSource;
         const auto why = pathutil::LiveRootError(source_, dest_);
         if (!why.empty()) {
             statusNote_ = why;
@@ -723,9 +753,16 @@ bool ScanOrchestrator::startLiveScan(const Recovery& recovery, std::wstring* roo
     } else {
         options.hashProfiler = nullptr;
     }
-    worker_ = std::thread(&ScanOrchestrator::workerThread, this, std::move(options),
-                          temporary, std::move(finalAutomaticBase), std::move(recoveryLease),
-                          std::move(resumeLease));
+    try {
+        worker_ = std::thread(&ScanOrchestrator::workerThread, this, std::move(options),
+                              temporary, std::move(finalAutomaticBase), std::move(recoveryLease),
+                              std::move(resumeLease));
+    } catch (const std::exception&) {
+        running_ = false;
+        activeRecoveryBase_.clear();
+        statusNote_ = L"Impossibile avviare il thread di scansione.";
+        return false;
+    }
     return true;
 }
 
@@ -775,8 +812,14 @@ bool ScanOrchestrator::startSnapshotScan(const std::wstring& outFile) {
     } else {
         options.hashProfiler = nullptr;
     }
-    worker_ = std::thread(&ScanOrchestrator::workerThread, this, std::move(options),
-                          false, std::wstring{}, std::shared_ptr<void>{}, std::shared_ptr<void>{});
+    try {
+        worker_ = std::thread(&ScanOrchestrator::workerThread, this, std::move(options),
+                              false, std::wstring{}, std::shared_ptr<void>{}, std::shared_ptr<void>{});
+    } catch (const std::exception&) {
+        running_ = false;
+        statusNote_ = L"Impossibile avviare il thread dello snapshot.";
+        return false;
+    }
     return true;
 }
 
@@ -837,8 +880,16 @@ bool ScanOrchestrator::exportCsv(const std::wstring& path, const ResultSet* disp
         statusNote_ = L"Eseguire prima una scansione.";
         return false;
     }
-    std::wstring err;
-    if (exporting::WriteCsv(path, displayed ? *displayed : results_, err)) {
+    ScanOptions output;
+    output.source = resultsSource_;
+    output.destination = resultsDest_;
+    output.compareFrom = lastUsedSnapshot_ ? snapshotFile_ : L"";
+    output.snapshotOut = lastSnapshotWritten_ ? lastSnapshotPath_ : L"";
+    output.resumeFrom = resultsResume_;
+    output.sessionOut = lastSessionPath_;
+    output.exportPath = path;
+    std::wstring err = ScanOutputError(output);
+    if (err.empty() && exporting::WriteCsv(path, displayed ? *displayed : results_, err)) {
         statusNote_ = L"Esportazione salvata: " + path;
         return true;
     }
@@ -911,6 +962,11 @@ ScanOrchestrator::UiSnapshot ScanOrchestrator::snapshot() const {
     s.lastUsedSnapshot = lastUsedSnapshot_;
     s.statusNote = statusNote_;
     return s;
+}
+
+ResultSet ScanOrchestrator::takeResults() {
+    std::lock_guard<std::mutex> lk(mtx_);
+    return std::move(results_);
 }
 
 ResultSet ScanOrchestrator::results() const {
@@ -988,7 +1044,14 @@ void ScanOrchestrator::workerThread(ScanOptions options, bool temporaryJournal,
                                     std::shared_ptr<void> resumeLease) {
     KeepAwake awake;
     ScanController controller(options.caseSensitive);
-    ScanReport report = controller.run(options);
+    ScanReport report;
+    try {
+        report = controller.run(options);
+    } catch (...) {
+        report.sourceOk = false;
+        report.results.markIncomplete();
+        report.notes.push_back(L"Scansione interrotta per un errore interno.");
+    }
     std::wstring pauseDestination;
     {
         std::lock_guard<std::mutex> lk(mtx_);
@@ -1054,7 +1117,6 @@ void ScanOrchestrator::workerThread(ScanOptions options, bool temporaryJournal,
                                  session::JournalPath(options.sessionOut),
                                  session::PrevPath(options.sessionOut)}) {
             DeleteFileW(path.c_str());
-            DeleteFileW((path + L".tmp").c_str());
         }
         if (report.sessionPath == options.sessionOut) {
             report.sessionSaved = false;
@@ -1084,7 +1146,10 @@ void ScanOrchestrator::workerThread(ScanOptions options, bool temporaryJournal,
         results_ = std::move(report.results);
         resultsSource_ = options.source;
         resultsDest_ = options.destination;
-        resultsReady_ = true;
+        resultsResume_ = options.resumeFrom;
+        resultsReady_ = options.source == source_ &&
+            (options.destination == dest_ || !options.snapshotOut.empty()) &&
+            (options.compareFrom.empty() || options.compareFrom == snapshotFile_);
         running_ = false;
         checkpointAborted_ = report.checkpointAborted;
         pauseDestination_.clear();

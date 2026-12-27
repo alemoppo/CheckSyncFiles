@@ -25,6 +25,7 @@ std::wstring SingleActionWarning(const SyncPlan& plan) {
 std::wstring SyncConfirmText(const SyncPlan& plan, const std::wstring& heading) {
     const auto& s = plan.summary;
     std::wstring t = heading + L"\n\n";
+    t += L"Sorgente: " + plan.sourceRoot + L"\nDestinazione: " + plan.destRoot + L"\n\n";
     t += L"File da copiare: " + std::to_wstring(s.copyFiles) + L"\n";
     t += L"File da sostituire: " + std::to_wstring(s.replaceFiles) + L"\n";
     t += L"File da eliminare: " + std::to_wstring(s.deleteFiles) + L"\n";
@@ -37,6 +38,14 @@ std::wstring SyncConfirmText(const SyncPlan& plan, const std::wstring& heading) 
     // run is never touched); warn explicitly how many elements go away there.
     // A->B plans and "Sincronizza tutto" keep the identical text as before.
     const size_t totalDeletes = s.deleteFiles + s.deleteDirs + s.deleteLinks;
+    if (!plan.removedLeaves.empty()) {
+        t += L"Cambi di tipo con eliminazione in ";
+        t += plan.sourceIsA ? L"B:" : L"A:";
+        for (size_t i = 0; i < plan.removedLeaves.size() && i < 8; ++i)
+            t += L"\n- " + pathutil::MakeAbsolute(plan.destRoot, plan.removedLeaves[i]);
+        if (plan.removedLeaves.size() > 8) t += L"\n- ...";
+        t += L"\n";
+    }
     if (!plan.sourceIsA && totalDeletes > 0) {
         if (totalDeletes == 1) {
             t += L"ATTENZIONE: 1 elemento verrà eliminato in A.\n";

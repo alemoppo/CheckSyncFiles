@@ -13,7 +13,8 @@ public:
     AtomicOutput(const AtomicOutput&) = delete;
     AtomicOutput& operator=(const AtomicOutput&) = delete;
     std::ostream stream;
-    bool commit(std::wstring& error);
+    bool commit(std::wstring& error, bool exclusive = false,
+                const std::wstring& backup = {});
 
 private:
     int sync() override;
