@@ -104,6 +104,7 @@ TEST("safety: nested live roots block scan and every sync before any deletion", 
                                  BuildSelectionPlan(rows, {extra.relativePath}, a, b, false)}) {
             CHECK(!plan.actions.empty());
             const auto report = ExecutePlan(plan, nullptr);
+            CHECK(report.rootsRejected);
             CHECK_EQ(report.failedCount, 1u);
             CHECK_EQ(report.doneCount, 0u);
             CHECK(ReadAll(child + L"\\x.jpg") == "keep");
@@ -111,7 +112,11 @@ TEST("safety: nested live roots block scan and every sync before any deletion", 
     }
     CHECK(ReadAll(parent + L"\\other") == "safe");
     CHECK(!pathutil::LiveRootError(parent, child + L"\\..").empty());
-    CHECK(!pathutil::LiveRootError(child, child).empty());
+    bool unavailable = false;
+    CHECK(!pathutil::LiveRootError(child, L"", &unavailable).empty());
+    CHECK(unavailable);
+    CHECK(!pathutil::LiveRootError(child, child, &unavailable).empty());
+    CHECK(!unavailable);
     CHECK(pathutil::LiveRootError(child, parent + L"\\foto2").empty());
 });
 

@@ -13,6 +13,7 @@
 #include <string>
 
 #include "ScanController.h"
+#include "KeepAwake.h"
 #include "Filesystem/PathUtil.h"
 #include "Profiling/HashProfile.h"
 #include "Session/SessionStore.h"
@@ -618,10 +619,11 @@ int MainImpl(int argc, wchar_t** argv) {
     }
 
     if (args.compareFrom.empty() && !args.dest.empty()) {
-        const auto error = bv::pathutil::LiveRootError(args.source, args.dest);
+        bool unavailable = false;
+        const auto error = bv::pathutil::LiveRootError(args.source, args.dest, &unavailable);
         if (!error.empty()) {
             std::wcerr << error << L"\n";
-            return 1;
+            return unavailable ? 2 : 1;
         }
     }
 
@@ -715,7 +717,10 @@ bv::ScanController controller(options.caseSensitive);
     if (!options.destination.empty()) {
         std::wcout << L"Enumerazione destinazione + confronto...\n";
     }
-    report = controller.run(options);
+    {
+        bv::KeepAwake awake;
+        report = controller.run(options);
+    }
 
     PrintResults(report.results);
 

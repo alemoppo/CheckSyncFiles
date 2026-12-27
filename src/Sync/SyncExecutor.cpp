@@ -133,6 +133,7 @@ SyncReport ExecutePlan(const SyncPlan& plan, const std::atomic_bool* cancel,
     if (total) {
         const auto why = pathutil::LiveRootError(plan.sourceRoot, plan.destRoot);
         if (!why.empty()) {
+            report.rootsRejected = true;
             report.items.push_back(Fail(plan.actions.front().op, L"", why));
             report.failedCount = 1;
             return report;
@@ -149,7 +150,7 @@ SyncReport ExecutePlan(const SyncPlan& plan, const std::atomic_bool* cancel,
         report.items.push_back(std::move(r));
         ++done;
     };
-    const auto abortRemaining = [&](size_t from, bool cancelled, bool diskFull,
+    const auto abortRemaining = [&](size_t from, bool diskFull,
                                     const std::wstring& why) {
         for (size_t i = from; i < plan.actions.size(); ++i) {
             SyncActionResult r;
@@ -159,7 +160,7 @@ SyncReport ExecutePlan(const SyncPlan& plan, const std::atomic_bool* cancel,
             r.message = why;
             report.items.push_back(std::move(r));
         }
-        report.cancelled = cancelled;
+        report.cancelled = !diskFull;
         report.diskFullAbort = diskFull;
         done = total;
     };
@@ -184,7 +185,7 @@ SyncReport ExecutePlan(const SyncPlan& plan, const std::atomic_bool* cancel,
     for (size_t i = 0; i < plan.actions.size(); ++i) {
         const SyncAction& a = plan.actions[i];
         if (WasCancelled(cancel)) {
-            abortRemaining(i, /*cancelled=*/true, /*diskFull=*/false,
+            abortRemaining(i, /*diskFull=*/false,
                            L"interrotta dall'utente");
             return report;
         }
@@ -214,7 +215,7 @@ SyncReport ExecutePlan(const SyncPlan& plan, const std::atomic_bool* cancel,
             continue;
         }
         if (WasCancelled(cancel)) {
-            abortRemaining(i, true, false, L"interrotta dall'utente");
+            abortRemaining(i, false, L"interrotta dall'utente");
             return report;
         }
         switch (a.op) {
@@ -222,12 +223,12 @@ SyncReport ExecutePlan(const SyncPlan& plan, const std::atomic_bool* cancel,
             case SyncOp::FileReplace: {
                 SyncActionResult r = RunCopy(plan, a, srcAbs, dstAbs, cancel, onStagedChunkHashed);
                 if (r.cancelled) {
-                    abortRemaining(i, true, false, L"interrotta dall'utente");
+                    abortRemaining(i, false, L"interrotta dall'utente");
                     return report;
                 }
                 if (!r.ok && IsDiskFullCode(r.winError)) {
                     finishItem(std::move(r));
-                    abortRemaining(i + 1, /*cancelled=*/true, /*diskFull=*/true,
+                    abortRemaining(i + 1, /*diskFull=*/true,
                                    L"interrotta: disco pieno");
                     return report;
                 }
@@ -256,7 +257,7 @@ SyncReport ExecutePlan(const SyncPlan& plan, const std::atomic_bool* cancel,
                     r.winError = winError;
                     finishItem(std::move(r));
                     if (IsDiskFullCode(winError)) {
-                        abortRemaining(i + 1, true, true, L"interrotta: disco pieno");
+                        abortRemaining(i + 1, true, L"interrotta: disco pieno");
                         return report;
                     }
                 }
@@ -268,7 +269,7 @@ SyncReport ExecutePlan(const SyncPlan& plan, const std::atomic_bool* cancel,
                     SyncActionResult r = Fail(a.op, a.relativePath, o.message);
                     r.cancelled = true;
                     finishItem(std::move(r));
-                    abortRemaining(i + 1, /*cancelled=*/true, /*diskFull=*/false,
+                    abortRemaining(i + 1, /*diskFull=*/false,
                                    L"interrotta dall'utente");
                     return report;
                 }

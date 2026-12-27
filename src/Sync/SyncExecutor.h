@@ -29,6 +29,7 @@ struct SyncReport {
     size_t skippedCount = 0;
     bool cancelled = false;    // user asked to stop: remaining actions untouched
     bool diskFullAbort = false; // remaining actions untouched, no rollback
+    bool rootsRejected = false; // plan could not start
 };
 
 // (done, total, currentRel) progress callback, called on the worker thread.

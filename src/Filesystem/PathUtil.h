@@ -10,7 +10,8 @@ namespace pathutil {
 bool SameRoot(const std::wstring& a, const std::wstring& b);
 
 // Empty only when the two live roots can be used together.
-std::wstring LiveRootError(const std::wstring& a, const std::wstring& b);
+std::wstring LiveRootError(const std::wstring& a, const std::wstring& b,
+                           bool* unavailable = nullptr);
 
 // Resolves a path to an absolute canonical form (long path prefix and UNC
 // aware) for case-insensitive containment/identity checks. Missing tail

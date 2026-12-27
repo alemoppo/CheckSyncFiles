@@ -1,4 +1,5 @@
 #include "ScanOrchestrator.h"
+#include "KeepAwake.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -431,6 +432,7 @@ bool ScanOrchestrator::takeVerifyReport(VerifyReport& out) {
 
 void ScanOrchestrator::verifyThread(SingleVerifyRequest req,
                                     std::vector<std::wstring> paths) {
+    KeepAwake awake;
     VerifyReport report;
     report.total = paths.size();
     try {
@@ -503,6 +505,7 @@ bool ScanOrchestrator::takeSyncReport(sync::SyncReport& out) {
 }
 
 void ScanOrchestrator::syncThread(sync::SyncPlan plan) {
+    KeepAwake awake;
     // Same no-terminate discipline as verifyThread: on throw, publish a
     // coherent report instead of crossing the thread boundary.
     sync::SyncReport report;
@@ -983,6 +986,7 @@ void ScanOrchestrator::workerThread(ScanOptions options, bool temporaryJournal,
                                     std::wstring finalAutomaticBase,
                                     std::shared_ptr<void> recoveryLease,
                                     std::shared_ptr<void> resumeLease) {
+    KeepAwake awake;
     ScanController controller(options.caseSensitive);
     ScanReport report = controller.run(options);
     std::wstring pauseDestination;

@@ -156,8 +156,9 @@ bool SameRoot(const std::wstring& a, const std::wstring& b) {
     return FoldForCompare(ca) == FoldForCompare(cb) || Identify(ca).matches(Identify(cb));
 }
 
-std::wstring LiveRootError(const std::wstring& a, const std::wstring& b) {
+std::wstring LiveRootError(const std::wstring& a, const std::wstring& b, bool* unavailable) {
     const auto ca = CanonicalForCompare(a), cb = CanonicalForCompare(b);
+    if (unavailable) *unavailable = ca.empty() || cb.empty();
     if (ca.empty() || cb.empty())
         return L"Impossibile verificare i percorsi. Controlla l'accesso a entrambe le cartelle.";
     const auto fa = FoldForCompare(ca), fb = FoldForCompare(cb);

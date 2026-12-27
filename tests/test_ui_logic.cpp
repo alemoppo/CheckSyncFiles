@@ -12,10 +12,26 @@
 #include "UI/RowSelection.h"
 #include "UI/SyncBlockNote.h"
 #include "UI/Standby.h"
+#include "KeepAwake.h"
 
 using namespace bv;
 using namespace bv::ui;
 namespace listgeo = bv::ui::listgeo;
+
+TEST("power: worker prevents idle sleep only during its operation", [] {
+    const auto original = SetThreadExecutionState(ES_CONTINUOUS);
+    EXECUTION_STATE active = 0;
+    {
+        bv::KeepAwake awake;
+        active = SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+    }
+    const auto restored = SetThreadExecutionState(ES_CONTINUOUS | original);
+    CHECK(original != 0);
+    CHECK(active & ES_SYSTEM_REQUIRED);
+    CHECK(!(active & ES_DISPLAY_REQUIRED));
+    CHECK(restored != 0);
+    CHECK(!(restored & ES_SYSTEM_REQUIRED));
+});
 
 TEST("standby: checking during sync ignores the previous successful scan", [] {
     Standby sleep;
@@ -59,7 +75,7 @@ TEST("standby: idle toggle only arms future runs and unchecking disarms the curr
     CHECK(sleep.finishScan(st, results));
 });
 
-TEST("standby: incomplete or failed operations consume the request without suspending", [] {
+TEST("standby: completed scans tolerate file errors but not cancellation or incomplete results", [] {
     Standby sleep;
     ScanOrchestrator::UiSnapshot st;
     st.resultsReady = st.sourceOk = st.destinationOk = true;
@@ -72,23 +88,39 @@ TEST("standby: incomplete or failed operations consume the request without suspe
     CHECK(!sleep.finishScan(st, results));
     sleep.startScan();
     results.stats.readErrors = 1;
+    results.stats.changedDuringScan = 1;
+    results.stats.accessDenied = 1;
+    st.hashingErrors = 1;
+    CHECK(sleep.finishScan(st, results));
     CHECK(!sleep.finishScan(st, results));
-    results.stats.readErrors = 0;
     sleep.startScan();
     results.markIncomplete();
     CHECK(!sleep.finishScan(st, results));
-    for (int i = 0; i < 4; ++i) {
+});
+
+TEST("standby: sync errors and disk full allow sleep, cancellation and rejected roots do not", [] {
+    Standby sleep;
+    sleep.toggle({});
+    auto checkReport = [&](sync::SyncReport report, bool expected) {
         sleep.startSync();
-        sync::SyncReport report;
-        report.doneCount = i == 0 ? 0 : 1;
-        report.failedCount = i == 1;
-        report.cancelled = i == 2;
-        report.diskFullAbort = i == 3;
+        CHECK(sleep.finishSync(report) == expected);
         CHECK(!sleep.finishSync(report));
-        report = {};
-        report.doneCount = 1;
-        CHECK(!sleep.finishSync(report));
-    }
+    };
+    sync::SyncReport report;
+    checkReport(report, false);
+    report.failedCount = 1;
+    report.rootsRejected = true;
+    checkReport(report, false);
+    report.rootsRejected = false;
+    checkReport(report, true);
+    report.diskFullAbort = true;
+    checkReport(report, true);
+    report.doneCount = 1;
+    checkReport(report, true);
+    report.diskFullAbort = false;
+    checkReport(report, true);
+    report.cancelled = true;
+    checkReport(report, false);
 });
 
 namespace {

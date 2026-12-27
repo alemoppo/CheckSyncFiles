@@ -26,19 +26,16 @@ public:
     bool finishScan(const ScanOrchestrator::UiSnapshot& st, const ResultSet& results) {
         if (pending_ != Pending::Scan || st.running || !st.resultsReady) return false;
         clearPending();
-        const auto& stats = results.stats;
         return !st.syncRunning && !st.verifyRunning && !st.cancelled &&
                st.sourceOk && st.destinationOk && results.enumerationComplete &&
-               !st.checkpointAborted && st.checkpointWarning.empty() &&
-               !st.hashingErrors && !stats.readErrors && !stats.accessDenied &&
-               !stats.changedDuringScan;
+               !st.checkpointAborted;
     }
 
     bool finishSync(const sync::SyncReport& report) {
         if (pending_ != Pending::Sync) return false;
         clearPending();
-        return report.doneCount > 0 && !report.failedCount &&
-               !report.cancelled && !report.diskFullAbort;
+        return !report.cancelled && !report.rootsRejected &&
+               (report.doneCount || report.failedCount || report.diskFullAbort);
     }
 };
 

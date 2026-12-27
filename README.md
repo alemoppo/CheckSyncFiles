@@ -414,10 +414,13 @@ snapshot.
 
 “Standby alla fine” applies to the current scan or synchronization. When idle,
 checking it only affects future runs. The setting stays checked until you clear it.
-A successful scan or sync requests sleep once. Failed, interrupted or incomplete
-scans, failed or cancelled syncs, syncs with no completed actions and individual
-rechecks never trigger sleep. The sync summary appears after waking so leaving
-it unattended does not block sleep.
+Completed scans request sleep even with individual file errors. Syncs also
+request sleep after failed actions or a disk-full stop. Manual cancellation,
+incomplete scans, rejected roots, empty plans and individual rechecks do not
+trigger sleep. The sync summary appears after waking.
+
+Regardless of the checkbox, GUI scans, rechecks, syncs and CLI scans ask Windows
+to prevent idle sleep while working. Display timeout and manual sleep remain available.
 
 ### Sincronizzazione (A -> B, solo GUI live)
 
@@ -511,7 +514,8 @@ bv_cli --source <path> --dest <path> [--mode presence|size|content]
 ```
 
 Exit codes: `0` for a completed run (comparison differences are reported in the results),
-`1` for invalid command-line arguments, `2` for an incomplete scan and `3` for failure to
+`1` for invalid arguments (including identical or nested roots), `2` for an incomplete
+scan or an unreachable root, and `3` for failure to
 write a requested export, snapshot or session after a completed scan.
 
 Sessions use schema 2 to record file versions for Content verification.

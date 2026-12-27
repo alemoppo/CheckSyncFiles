@@ -2127,7 +2127,7 @@ void AppUI::PollSyncReport() {
     if (rep.diskFullAbort) localNote_ += L" Disco pieno.";
     if (rep.cancelled && !rep.diskFullAbort) localNote_ += L" Interrotta.";
     // A modal summary must not keep an unattended PC awake waiting for OK.
-    if (standby_.finishSync(rep) && !failed) SuspendOnce();
+    if (standby_.finishSync(rep)) SuspendOnce();
     if (syncWasGlobal_ || failed > 0) {
         std::wstring box = localNote_;
         if (!failedLines.empty()) box += L"\nDettagli:" + failedLines;
