@@ -98,6 +98,31 @@ TEST("standby: completed scans tolerate file errors but not cancellation or inco
     CHECK(!sleep.finishScan(st, results));
 });
 
+TEST("standby: unreadable subfolders allow sleep without making results complete", [] {
+    Standby sleep;
+    ScanOrchestrator::UiSnapshot st;
+    st.resultsReady = st.sourceOk = st.destinationOk = true;
+    sleep.toggle(st);
+    ResultSet results;
+    results.markIncomplete();
+    results.listingGaps = 2;
+    sleep.startScan();
+    CHECK(sleep.finishScan(st, results));
+    CHECK(!results.enumerationComplete);
+    CHECK(!sleep.finishScan(st, results));
+    sleep.startScan();
+    st.cancelled = true;
+    CHECK(!sleep.finishScan(st, results));
+    st.cancelled = false;
+    sleep.startScan();
+    st.destinationOk = false;
+    CHECK(!sleep.finishScan(st, results));
+    st.destinationOk = true;
+    sleep.startScan();
+    st.checkpointAborted = true;
+    CHECK(!sleep.finishScan(st, results));
+});
+
 TEST("standby: sync errors and disk full allow sleep, cancellation and rejected roots do not", [] {
     Standby sleep;
     sleep.toggle({});

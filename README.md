@@ -414,9 +414,10 @@ snapshot.
 
 “Standby alla fine” applies to the current scan or synchronization. When idle,
 checking it only affects future runs. The setting stays checked until you clear it.
-Completed scans request sleep even with individual file errors. Syncs also
+Scans that reach the end request sleep even with file errors or unreadable
+subfolders. Unreadable subfolders still block synchronization. Syncs also
 request sleep after failed actions or a disk-full stop. Manual cancellation,
-incomplete scans, rejected roots, empty plans and individual rechecks do not
+aborted scans, rejected roots, empty plans and individual rechecks do not
 trigger sleep. The sync summary appears after waking.
 
 Regardless of the checkbox, GUI scans, rechecks, syncs and CLI scans ask Windows

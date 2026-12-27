@@ -27,8 +27,8 @@ public:
         if (pending_ != Pending::Scan || st.running || !st.resultsReady) return false;
         clearPending();
         return !st.syncRunning && !st.verifyRunning && !st.cancelled &&
-               st.sourceOk && st.destinationOk && results.enumerationComplete &&
-               !st.checkpointAborted;
+               st.sourceOk && st.destinationOk && !st.checkpointAborted &&
+               (results.enumerationComplete || results.listingGaps > 0);
     }
 
     bool finishSync(const sync::SyncReport& report) {
