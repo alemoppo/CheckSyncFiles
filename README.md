@@ -414,8 +414,10 @@ snapshot.
 
 “Standby alla fine” applies to the current scan or synchronization. When idle,
 checking it only affects future runs. The setting stays checked until you clear it.
-Scans that reach the end request sleep even with file errors or unreadable
-subfolders. Unreadable subfolders still block synchronization. Syncs also
+Normal comparisons, including those using a loaded snapshot, request sleep
+even with file errors or unreadable subfolders. Unreadable subfolders still
+block synchronization. If they prevent saving a snapshot or resuming a scan,
+the failed operation does not trigger sleep. Syncs also
 request sleep after failed actions or a disk-full stop. Manual cancellation,
 aborted scans, rejected roots, empty plans and individual rechecks do not
 trigger sleep. The sync summary appears after waking.
