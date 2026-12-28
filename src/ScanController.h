@@ -35,7 +35,7 @@ void HashSourceIndex(FileIndex& index, const std::wstring& root, ThreadPool& poo
                      profiling::HashProfiler* prof = nullptr,
                      // Optional slowest-directories hash sink (run side A: the
                      // source tree). Forces FileTimings collection for the feed.
-                     profiling::DirHashTop* dirHash = nullptr);
+                     profiling::DirHashTop* dirHash = nullptr, ResultSet* errors = nullptr);
 
 // High level phases of a run, reported through ScanProgress.
 enum class ScanPhase : uint8_t {
@@ -148,7 +148,13 @@ struct ScanOptions {
     std::function<void(const std::wstring&, bool hasCheckpoint)> beforePeriodicCheckpoint;
 };
 
+// Compare all actual file names, including session sidecars, before opening any output.
+std::wstring ScanOutputError(const ScanOptions& options);
+
 struct ScanReport {
+    bool invalidOutput = false;
+    bool cacheWriteFailed = false;
+    std::wstring backendA, backendB;
     ResultSet results;
     bool sourceOk = true;
     bool destinationOk = true;

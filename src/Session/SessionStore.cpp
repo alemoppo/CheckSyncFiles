@@ -7,7 +7,9 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <bcrypt.h>
 
+#include "Filesystem/AtomicOutput.h"
 #include "Filesystem/PathUtil.h"
 #include "Session/SessionJson.h"
 #include "Session/SessionLogic.h"
@@ -197,9 +199,10 @@ bool DecodePayload(const char* data, size_t n, JournalEntry& out) {
 }
 
 // Appends one framed record (header + payload) to `out`.
-void EncodeRecord(const JournalEntry& e, std::string& out) {
+void EncodeRecord(const JournalEntry& e, std::string& out, uint64_t generation) {
     std::string payload;
     EncodePayload(e, payload);
+    if (generation) PutU64(payload, generation);
     PutU32(out, kRecordMagic);
     PutU32(out, static_cast<uint32_t>(payload.size()));
     PutU32(out, Crc32Of(payload.data(), payload.size()));
@@ -246,50 +249,22 @@ bool FlushToDisk(const std::wstring& path, std::wstring& error) {
 
 bool WriteAtomic(const std::wstring& finalPath, const std::string& bytes,
                  bool keepPrev, std::wstring& error, bool exclusive = false) {
-    const std::wstring tmp = exclusive
-        ? finalPath + L"." + pathutil::FromUtf8(GenerateSessionId()) + L".tmp"
-        : finalPath + L".tmp";
-    {
-        std::ofstream f(fs::path(tmp), std::ios::binary | std::ios::trunc);
-        if (!f) {
-            error = L"cannot open for writing: " + tmp;
-            return false;
-        }
-        f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-        f.close();
-        if (!f) {
-            error = L"write failed: " + tmp;
-            if (exclusive) DeleteFileW(tmp.c_str());
-            return false;
-        }
-    }
-    if (!FlushToDisk(tmp, error)) {
-        DeleteFileW(tmp.c_str());
-        return false;
-    }
-    if (exclusive) {
-        if (MoveFileExW(tmp.c_str(), finalPath.c_str(), MOVEFILE_WRITE_THROUGH))
-            return true;
-        DeleteFileW(tmp.c_str());
-        error = L"impossibile pubblicare il file: " + finalPath;
+    AtomicOutput output(finalPath);
+    output.stream.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    if (!output.stream) {
+        error = L"cannot open for writing: " + finalPath;
         return false;
     }
     std::error_code ec;
     if (keepPrev && fs::exists(finalPath, ec)) {
-        fs::rename(finalPath, finalPath + kPrevSuffix, ec);
-        if (ec) {
-            error = L"cannot rotate prev for: " + finalPath;
-            fs::remove(tmp, ec);
-            return false;
-        }
+        const auto previous = finalPath + kPrevSuffix;
+        AtomicOutput backup(previous);
+        std::string prior;
+        if (!ReadAll(finalPath, prior, error)) return false;
+        backup.stream.write(prior.data(), static_cast<std::streamsize>(prior.size()));
+        if (!backup.commit(error)) return false;
     }
-    fs::rename(tmp, finalPath, ec);
-    if (ec) {
-        error = L"cannot rename tmp to: " + finalPath;
-        fs::remove(tmp, ec);
-        return false;
-    }
-    return true;
+    return output.commit(error, exclusive);
 }
 
 // ---------------------------------------------------------------------------
@@ -424,12 +399,14 @@ bool GetBool(const Value* obj, const char* key, bool& out) {
 }
 
 std::string BuildContext(const ScanSession& s, const std::string& journalName,
-                         uint64_t journalRecords, uint64_t journalBytes, uint32_t journalCrc) {
+                         uint64_t journalRecords, uint64_t journalBytes, uint32_t journalCrc,
+                         uint64_t generation) {
     Value root = Value::MakeObject();
     auto& o = *root.obj;
     o["magic"] = Value::String("BVSS");
-    o["schema"] = Value::Int((int64_t)s.schemaVersion);
+    o["schema"] = Value::Int(generation ? kSchemaVersion : s.schemaVersion);
     o["sessionId"] = Value::String(s.sessionId);
+    if (generation) o["journalGeneration"] = Value::Int(static_cast<int64_t>(generation));
     o["createdAt"] = Value::Int((int64_t)s.createdAtUnix);
     o["sourceA"] = Value::String(pathutil::ToUtf8(s.sourceA));
     o["sourceB"] = Value::String(pathutil::ToUtf8(s.sourceB));
@@ -533,6 +510,15 @@ bool ParseContext(const std::string& text, ScanSession& out, SessionError& error
     }
     ScanSession s;
     s.schemaVersion = (uint32_t)schema->integer;
+    if (s.schemaVersion >= 3) {
+        int64_t gen = 0;
+        if (!GetNonNegInt(&root, "journalGeneration", gen) || gen == 0) {
+            error = SessionError::CorruptHeader;
+            detail = "invalid journal generation";
+            return false;
+        }
+        s.journalGeneration = static_cast<uint64_t>(gen);
+    }
     s.sessionId = root.find("sessionId") ? root.find("sessionId")->asString() : "";
     int64_t createdAt = 0;
     if (!GetNonNegInt(&root, "createdAt", createdAt)) {
@@ -733,9 +719,10 @@ bool LoadContextOnly(const std::wstring& basePath, ScanSession& sess, uint64_t& 
 }
 
 // Reads only the context trailer (declared record count, byte size, CRC)
-// without touching the journal file. Falls back to .prev like LoadSession.
-bool ReadTrailer(const std::wstring& basePath, uint64_t& records, uint64_t& bytes,
-                 uint32_t& crc, std::wstring& error) {
+// without touching the journal file. Append only to this run's current context.
+bool ReadTrailer(const std::wstring& basePath, const ScanSession& expected,
+                 uint64_t& records, uint64_t& bytes,
+                 uint32_t& crc, uint64_t& generation, std::wstring& error) {
     ScanSession dummy;
     LoadOutcome o;
     uint64_t rec = 0, byt = 0;
@@ -745,7 +732,16 @@ bool ReadTrailer(const std::wstring& basePath, uint64_t& records, uint64_t& byte
                                                    : L"append: existing context unreadable";
         return false;
     }
+    if (o.fellBackToPrev || dummy.sessionId != expected.sessionId ||
+        dummy.schemaVersion != expected.schemaVersion ||
+        dummy.sourceA != expected.sourceA || dummy.sourceB != expected.sourceB ||
+        dummy.sourceSnapshot != expected.sourceSnapshot ||
+        !CheckResumeCompatible(dummy.settings, expected.settings).compatible) {
+        error = L"Il checkpoint è cambiato: aggiornamento del journal annullato.";
+        return false;
+    }
     records = rec;
+    generation = dummy.journalGeneration;
     bytes = byt;
     crc = c;
     return true;
@@ -768,13 +764,44 @@ std::wstring StripSessionSuffix(std::wstring path) {
 }
 
 bool SaveSession(const std::wstring& basePath, const ScanSession& session, std::wstring& error) {
-    std::string journal;
-    for (const auto& e : session.journal) EncodeRecord(e, journal);
-    if (!WriteAtomic(JournalPath(basePath), journal, false, error)) return false;
-    const uint32_t crc = Crc32Of(journal.data(), journal.size());
+    uint64_t nonce = 0;
+    if (BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&nonce), sizeof nonce,
+                        BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0 || !(nonce & INT64_MAX)) {
+        error = L"Impossibile generare l'identificativo del journal.";
+        return false;
+    }
+    // Explicit legacy round trips keep their original wire format. New scans
+    // always start from a fresh ScanSession with the current schema.
+    const uint64_t generation = session.schemaVersion >= 3 ? nonce & INT64_MAX : 0;
+    const auto path = JournalPath(basePath);
+    AtomicOutput journal(path);
+    uint32_t crc = Crc32Init();
+    uint64_t bytes = 0;
+    std::string record;
+    for (const auto& e : session.journal) {
+        record.clear();
+        EncodeRecord(e, record, generation);
+        journal.stream.write(record.data(), static_cast<std::streamsize>(record.size()));
+        if (!journal.stream) {
+            error = L"Scrittura journal fallita: " + path;
+            return false;
+        }
+        crc = Crc32Update(crc, record.data(), record.size());
+        bytes += record.size();
+    }
     const std::string ctx = BuildContext(session, JournalFileName(basePath),
-                                         session.journal.size(), journal.size(), crc);
-    return WriteAtomic(ContextPath(basePath), ctx, true, error);
+                                         session.journal.size(), bytes, Crc32Final(crc), generation);
+    const auto backup = path + L"." + std::to_wstring(nonce) + L".bak";
+    if (!journal.commit(error, false, backup)) return false;
+    if (!WriteAtomic(ContextPath(basePath), ctx, true, error)) {
+        if (!MoveFileExW(backup.c_str(), path.c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) &&
+            GetLastError() != ERROR_FILE_NOT_FOUND)
+            error += L"; journal precedente: " + backup;
+        return false;
+    }
+    DeleteFileW(backup.c_str());
+    return true;
 }
 
 bool CopySession(const std::wstring& from, const std::wstring& to, std::wstring& error) {
@@ -808,7 +835,8 @@ bool CopySession(const std::wstring& from, const std::wstring& to, std::wstring&
         error = L"impossibile pubblicare il journal (verificare spazio e nome): " + journal;
         return false;
     }
-    const auto text = BuildContext(context, JournalFileName(to), records, bytes, crc);
+    const auto text = BuildContext(context, JournalFileName(to), records, bytes, crc,
+                                   context.journalGeneration);
     if (!WriteAtomic(ContextPath(to), text, false, error, true)) {
         DeleteFileW(journal.c_str());
         return false;
@@ -821,10 +849,12 @@ bool AppendJournal(const std::wstring& basePath, const ScanSession& contextSessi
                    const std::vector<JournalEntry>& entries, std::wstring& error) {
     uint64_t declRecords = 0, declBytes = 0;
     uint32_t declCrc = 0;
-    if (!ReadTrailer(basePath, declRecords, declBytes, declCrc, error)) return false;
+    uint64_t generation = 0;
+    if (!ReadTrailer(basePath, contextSession, declRecords, declBytes, declCrc, generation, error))
+        return false;
 
     std::string addition;
-    for (const auto& e : entries) EncodeRecord(e, addition);
+    for (const auto& e : entries) EncodeRecord(e, addition, generation);
 
     // Reconcile the file size with the trailer WITHOUT reading the journal:
     // any byte past declBytes is an orphaned tail of this run's own earlier
@@ -898,7 +928,7 @@ bool AppendJournal(const std::wstring& basePath, const ScanSession& contextSessi
     const uint32_t newCrc =
         Crc32Final(Crc32Update(declCrc ^ 0xFFFFFFFFu, addition.data(), addition.size()));
     const std::string newCtx = BuildContext(contextSession, JournalFileName(basePath), newRecords,
-                                            newBytes, newCrc);
+                                            newBytes, newCrc, generation);
     return WriteAtomic(ContextPath(basePath), newCtx, true, error);
 }
 
@@ -919,11 +949,9 @@ LoadOutcome LoadSession(const std::wstring& basePath, ScanSession& out) {
     uint32_t declCrc = 0;
     ScanSession sess;
     if (!LoadContextOnly(basePath, sess, declRecords, declBytes, declCrc, r)) return r;
-    // Replay the journal: stop at the first short read, bad magic, length
-    // overrun or CRC mismatch. Everything before is kept.
-    std::string journal;
-    std::wstring ioErr;
-    if (!ReadAll(JournalPath(basePath), journal, ioErr)) {
+    // Stream records and verify the declared prefix in the same pass.
+    std::ifstream journal(fs::path(JournalPath(basePath)), std::ios::binary);
+    if (!journal) {
         if (declRecords == 0 && declBytes == 0) {
             out = sess; // fresh session, journal not yet created
             r.ok = true;
@@ -935,73 +963,76 @@ LoadOutcome LoadSession(const std::wstring& basePath, ScanSession& out) {
         out = sess;
         return r;
     }
-    size_t off = 0;
+    uint64_t off = 0;
     uint32_t running = Crc32Init();
-    std::vector<JournalEntry> rows;
     bool tailBad = false;
-    while (off < journal.size()) {
-        if (journal.size() - off < kRecordHeaderSize) {
+    bool mismatch = declRecords == 0 && (declBytes != 0 || declCrc != 0);
+    std::string payload;
+    while (!mismatch && journal.peek() != EOF) {
+        char header[kRecordHeaderSize];
+        if (!journal.read(header, sizeof header)) {
             tailBad = true; // partial header: crash mid-append
             break;
         }
-        Reader h{journal.data() + off, kRecordHeaderSize, true};
+        Reader h{header, sizeof header, true};
         uint32_t magic = 0, len = 0, crc = 0;
         h.u32(magic);
         h.u32(len);
         h.u32(crc);
-        if (!h.ok || magic != kRecordMagic) {
+        if (!h.ok || magic != kRecordMagic || len > 1024 * 1024) {
             tailBad = true;
             break;
         }
-        if (journal.size() - off - kRecordHeaderSize < len) {
-            tailBad = true; // partial payload: crash mid-append
-            break;
-        }
-        const char* payload = journal.data() + off + kRecordHeaderSize;
-        if (Crc32Of(payload, len) != crc) {
+        payload.resize(len);
+        if (!journal.read(payload.data(), len) || Crc32Of(payload.data(), len) != crc) {
             tailBad = true;
             break;
+        }
+        size_t body = len;
+        if (sess.journalGeneration) {
+            if (body < 8) { mismatch = true; break; }
+            body -= 8;
+            Reader tag{payload.data() + body, 8, true};
+            uint64_t generation = 0;
+            if (!tag.u64(generation) || generation != sess.journalGeneration) {
+                mismatch = true;
+                break;
+            }
         }
         JournalEntry e;
-        if (!DecodePayload(payload, len, e)) {
+        if (!DecodePayload(payload.data(), body, e)) {
             tailBad = true;
             break;
         }
-        running = Crc32Update(running, journal.data() + off, kRecordHeaderSize + len);
-        rows.push_back(std::move(e));
+        running = Crc32Update(running, header, sizeof header);
+        running = Crc32Update(running, payload.data(), len);
+        sess.journal.push_back(std::move(e));
         off += kRecordHeaderSize + len;
+        if (sess.journal.size() == declRecords)
+            mismatch = off != declBytes || Crc32Final(running) != declCrc;
     }
-    sess.journal = std::move(rows);
+    // Legacy records have no generation. Trust only a complete, verified prefix.
+    if (!sess.journalGeneration) {
+        if (sess.journal.size() < declRecords) mismatch = true;
+        if (sess.journal.size() > declRecords) {
+            sess.journal.resize(static_cast<size_t>(declRecords));
+            tailBad = true;
+        }
+    }
+    if (mismatch) sess.journal.clear();
     r.journalRecovered = sess.journal.size();
     // Cross-check against the trailer: fewer valid rows than declared, a bad
     // tail, or a CRC mismatch over the declared prefix all mean truncation.
     // (Valid extras beyond the declared count are kept: they are finalized
     // rows written before a context-save crash.)
-    if (tailBad || r.journalRecovered < declRecords) {
+    if (mismatch) {
+        r.journalTruncated = true;
+        r.detail = "journal/context mismatch: full recheck required";
+    } else if (tailBad || journal.bad() || r.journalRecovered < declRecords) {
         r.journalTruncated = true;
         r.detail = "journal tail damaged or incomplete";
-    } else {
-        // Recompute the CRC over exactly the declared prefix and compare.
-        size_t scan = 0;
-        uint32_t check = Crc32Init();
-        for (uint64_t i = 0; i < declRecords && scan < journal.size(); ++i) {
-            Reader h{journal.data() + scan, kRecordHeaderSize, true};
-            uint32_t magic = 0, len = 0, crc = 0;
-            h.u32(magic);
-            h.u32(len);
-            h.u32(crc);
-            if (!h.ok || magic != kRecordMagic ||
-                journal.size() - scan - kRecordHeaderSize < len)
-                break;
-            check = Crc32Update(check, journal.data() + scan, kRecordHeaderSize + len);
-            scan += kRecordHeaderSize + len;
-        }
-        if (scan < declBytes || Crc32Final(check) != declCrc) {
-            r.journalTruncated = true;
-            r.detail = "journal trailer mismatch";
-        } else if (r.journalRecovered > declRecords) {
-            r.detail = "journal holds records newer than the context";
-        }
+    } else if (r.journalRecovered > declRecords) {
+        r.detail = "journal holds records newer than the context";
     }
     out = std::move(sess);
     r.ok = true;

@@ -44,7 +44,9 @@ double NowSeconds() {
 // instead of a bogus digest.
 struct HashSlot {
     std::array<uint8_t, 32> digest{};
-    bool skipped = false;
+    bool skipped = true;
+    bool changed = false;
+    bool denied = false;
 };
 
 // Configuration error report (mirrors the mutual-exclusion return in run()).
@@ -67,6 +69,24 @@ ScanReport ConfigError(ScanMode mode, const std::wstring& message) {
 // ConcurrentComparer::sortProblems, which is private to the comparer).
 void SortResultProblems(ResultSet& out, bool caseSensitive) {
     if (out.problems.size() < 2) return;
+    // A resumed child may have been reused while its parent came from the
+    // remainder. Suppress ancestors only after merging both sets of rows.
+    const auto key = [caseSensitive](const std::wstring& rel) {
+        return caseSensitive ? rel : pathutil::FoldForCompare(rel);
+    };
+    std::unordered_set<std::wstring> missingParents, extraParents;
+    for (const auto& p : out.problems) {
+        if (p.status != Status::Missing && p.status != Status::Extra) continue;
+        auto& parents = p.status == Status::Missing ? missingParents : extraParents;
+        for (size_t i = p.relativePath.find(L'\\'); i != std::wstring::npos;
+             i = p.relativePath.find(L'\\', i + 1))
+            parents.insert(key(p.relativePath.substr(0, i)));
+    }
+    auto& rows = out.problems;
+    rows.erase(std::remove_if(rows.begin(), rows.end(), [&](const FileResult& p) {
+        return p.isDirectory && ((p.status == Status::Missing && missingParents.count(key(p.relativePath))) ||
+                                 (p.status == Status::Extra && extraParents.count(key(p.relativePath))));
+    }), rows.end());
     std::vector<std::pair<std::wstring, FileResult>> items;
     items.reserve(out.problems.size());
     for (FileResult& r : out.problems) {
@@ -119,6 +139,7 @@ bool SameSessionBase(const std::wstring& a, const std::wstring& b) {
 struct SideBuild {
     FileIndex::BuildResult build;
     bool ok = false;
+    bool usedMft = false;
 };
 
 SideBuild BuildSideIndex(FileIndex& idx, const std::wstring& root, bool acceptMft,
@@ -133,6 +154,7 @@ SideBuild BuildSideIndex(FileIndex& idx, const std::wstring& root, bool acceptMf
         win32.setDirListSink(dirSink);
         if (MftEnumerator::IsSupported(root)) {
             out.build = idx.build(root, mft, progress, cancel);
+            out.usedMft = out.build.ok;
             out.ok = out.build.ok;
             if (!out.ok) out.build = idx.build(root, win32, progress, cancel);
             out.ok = out.build.ok;
@@ -171,7 +193,8 @@ void HashSourceIndex(FileIndex& index, const std::wstring& root, ThreadPool& poo
                      std::atomic<size_t>& cacheHits,
                      const std::function<void(uint64_t done, uint64_t total)>& onProgress,
                      std::function<void()> onBatchSubmitted,
-                     profiling::HashProfiler* prof, profiling::DirHashTop* dirHash) {
+                     profiling::HashProfiler* prof, profiling::DirHashTop* dirHash,
+                     ResultSet* errors) {
     // The entry map is immutable during capture. setHash updates a separate map.
     std::vector<const FileEntry*> files;
     files.reserve(index.size());
@@ -185,6 +208,10 @@ void HashSourceIndex(FileIndex& index, const std::wstring& root, ThreadPool& poo
     while (done < total && !(cancel && cancel->load(std::memory_order_relaxed))) {
         const size_t n = std::min<size_t>(256, total - done);
         std::vector<HashSlot> slots(n);
+        struct DrainSlots {
+            ThreadPool& pool;
+            ~DrainSlots() { pool.waitAll(); }
+        } drain{pool};
         for (size_t i = 0; i < n; ++i) {
             // Capture the stable vector index, not a reference to the element:
             // `files` is fully built before the loop and never modified, and the
@@ -208,19 +235,73 @@ void HashSourceIndex(FileIndex& index, const std::wstring& root, ThreadPool& poo
                                      slot.digest, true, cache, cacheHits, &session,
                                      profiling::Side::Source, cancel, dirHash);
                 slot.skipped = changed || status != hashing::HashStatus::Ok;
+                slot.changed = changed;
+                slot.denied = status == hashing::HashStatus::NoAccess;
             });
         }
         if (onBatchSubmitted) onBatchSubmitted();
         pool.waitAll();
         for (size_t i = 0; i < n; ++i) {
-            if (!slots[i].skipped) index.setHash(files[done + i]->relativePath, slots[i].digest);
+            const auto& file = *files[done + i];
+            const auto& slot = slots[i];
+            if (!slot.skipped) index.setHash(file.relativePath, slot.digest);
+            else if (errors && !(cancel && cancel->load())) {
+                FileResult row;
+                row.relativePath = file.relativePath;
+                row.fullPath = pathutil::MakeAbsolute(root, file.relativePath);
+                row.sizeSource = file.size;
+                row.status = slot.changed ? Status::ChangedDuringScan :
+                    slot.denied ? Status::AccessDenied : Status::ReadError;
+                if (slot.changed) ++errors->stats.changedDuringScan;
+                else if (slot.denied) ++errors->stats.accessDenied;
+                else ++errors->stats.readErrors;
+                row.errorMessage = L"Snapshot non salvato: impronta non disponibile.";
+                errors->problems.push_back(std::move(row));
+            }
         }
         done += n;
         if (onProgress) onProgress(done, total);
     }
 }
 
+std::wstring ScanOutputError(const ScanOptions& options) {
+    std::unordered_set<std::wstring> used;
+    const auto key = [](const std::wstring& p) {
+        return pathutil::FoldForCompare(pathutil::CanonicalForCompare(p));
+    };
+    const auto files = [](const std::wstring& base) {
+        return std::vector<std::wstring>{session::ContextPath(base), session::JournalPath(base),
+                                         session::PrevPath(base)};
+    };
+    if (!options.compareFrom.empty()) used.insert(key(options.compareFrom));
+    if (!options.resumeFrom.empty() && !SameSessionBase(options.resumeFrom, options.sessionOut))
+        for (const auto& p : files(options.resumeFrom)) used.insert(key(p));
+    std::vector<std::wstring> outputs{options.snapshotOut, options.exportPath, options.hashCacheFile};
+    if (!options.sessionOut.empty())
+        for (const auto& p : files(options.sessionOut)) outputs.push_back(p);
+    for (const auto& p : outputs) {
+        if (p.empty()) continue;
+        std::error_code ec;
+        const auto status = std::filesystem::symlink_status(std::filesystem::path(p), ec);
+        if (std::filesystem::is_symlink(status))
+            return L"Il percorso di uscita è un collegamento: " + p;
+        const auto canonical = key(p);
+        if (canonical.empty() || !used.insert(canonical).second)
+            return L"Percorso di uscita ambiguo, non accessibile o già utilizzato: " + p;
+        if ((options.compareFrom.empty() && pathutil::IsAtOrBelow(p, options.source)) ||
+            pathutil::IsAtOrBelow(p, options.destination))
+            return L"Salvare i file di lavoro fuori dalle cartelle confrontate: " + p;
+    }
+    return {};
+}
+
 ScanReport ScanController::run(const ScanOptions& options) {
+    if (auto why = ScanOutputError(options); !why.empty()) {
+        auto invalid = ConfigError(options.mode, why);
+        invalid.invalidOutput = true;
+        invalid.notes.push_back(why);
+        return invalid;
+    }
     ScanReport report;
     report.backendUsed = EnumeratorBackend::Win32;
     report.modeUsed = options.mode;
@@ -270,7 +351,12 @@ ScanReport ScanController::run(const ScanOptions& options) {
     const bool verifyWasRandom =
         (options.verifyLevel.pattern == PartialPattern::Random);
     PartialPattern verifyResolved = options.verifyLevel.pattern;
-    if (verifyWasRandom && mode == ScanMode::Content) {
+    session::ScanSession savedHeader;
+    if (verifyWasRandom && haveResume &&
+        session::PeekSessionHeader(options.resumeFrom, savedHeader).ok &&
+        savedHeader.settings.verify.percentEffective < 100) {
+        verifyResolved = savedHeader.settings.verify.pattern;
+    } else if (verifyWasRandom && mode == ScanMode::Content) {
         try {
             std::random_device rd;
             verifyResolved =
@@ -301,12 +387,9 @@ ScanReport ScanController::run(const ScanOptions& options) {
         std::wstring cacheErr;
         cache.reset(new hashing::HashCache(options.hashCacheFile, cacheErr));
         if (!cacheErr.empty()) {
-            FileResult r;
-            r.status = Status::ReadError;
-            r.isDirectory = true;
-            r.errorMessage = std::move(cacheErr);
-            report.results.problems.push_back(std::move(r));
-            ++report.results.stats.readErrors;
+            report.notes.push_back(cacheErr);
+            report.cacheWriteFailed = true;
+            cache.reset(); // never overwrite an unrecognized existing file
         }
     }
 
@@ -484,8 +567,9 @@ ScanReport ScanController::run(const ScanOptions& options) {
         if (periodic && options.beforePeriodicCheckpoint)
             options.beforePeriodicCheckpoint(options.sessionOut, checkpointBootstrapped);
         if (!checkpointBootstrapped) {
-            ctx.journal = checkpointPending; // copy: kept on failure for retry
+            ctx.journal.swap(checkpointPending);
             ok = session::SaveSession(options.sessionOut, ctx, werr);
+            if (!ok) ctx.journal.swap(checkpointPending);
         } else {
             ok = session::AppendJournal(options.sessionOut, ctx, checkpointPending, werr);
         }
@@ -503,7 +587,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
     // Background pump: every 100 ms, flush when requested (row-count trigger
     // from the progress callbacks) or when the time interval elapsed. Stops on
     // request or cancellation; the final save is the main thread's job.
-    auto pumpMain = [&]() {
+    auto pumpLoop = [&]() {
         while (!checkpointStop.load(std::memory_order_relaxed) && !checkpointFailed.load()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             if (checkpointStop.load(std::memory_order_relaxed)) break;
@@ -521,6 +605,23 @@ ScanReport ScanController::run(const ScanOptions& options) {
             }
         }
     };
+    auto pumpMain = [&]() {
+        try {
+            pumpLoop();
+        } catch (...) {
+            checkpointFailed.store(true);
+            checkpointError = L"Errore interno durante il checkpoint.";
+            notifyCheckpointError(checkpointError, true);
+        }
+    };
+    struct StopPump {
+        std::atomic_bool& stop;
+        std::thread& worker;
+        ~StopPump() {
+            stop.store(true);
+            if (worker.joinable()) worker.join();
+        }
+    } stopOnException{checkpointStop, checkpointThread};
 
     // Row-count trigger for the progress callbacks (cheap: one atomic load and
     // a flag store; the pump thread does the file I/O).
@@ -566,10 +667,12 @@ ScanReport ScanController::run(const ScanOptions& options) {
             report.results.problems.push_back(std::move(r));
         }
     };
+    std::wstring snapshotWriteError;
     const double t1 = NowSeconds();
     if (haveCompare) {
         std::wstring err;
         if (indexio::ReadSnapshot(options.compareFrom, sourceIndex, loadedRoot, err)) {
+            report.backendA = L"Snapshot";
             report.usedSnapshot = true;
             report.results.stats.sourceFiles = sourceIndex.stats().files;
             report.results.stats.sourceDirs = sourceIndex.stats().dirs;
@@ -617,8 +720,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
                     build = sourceIndex.build(options.source, win32, sourceProgress,
                                               options.cancel);
                     sourceOk = build.ok;
-                    report.backendUsed = sourceOk ? EnumeratorBackend::Win32
-                                                  : EnumeratorBackend::Mft;
+                    report.backendUsed = EnumeratorBackend::Win32;
                 } else {
                     report.backendUsed = EnumeratorBackend::Mft;
                 }
@@ -634,6 +736,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
             sourceOk = build.ok;
         }
         report.sourceOk = sourceOk;
+        report.backendA = report.backendUsed == EnumeratorBackend::Mft ? L"MFT" : L"Win32";
         report.results.stats.sourceFiles = build.stats.files;
         report.results.stats.sourceDirs = build.stats.dirs;
         report.results.stats.bytesSource = build.stats.bytes;
@@ -664,7 +767,11 @@ ScanReport ScanController::run(const ScanOptions& options) {
                 const double th0 = NowSeconds();
                 HashSourceIndex(sourceIndex, options.source, sourcePool, options.cancel,
                                 cache.get(), hits, hashProgress, {}, hashProf,
-                                &dirTiming.hash);
+                                &dirTiming.hash, &report.results);
+                if (!report.results.problems.empty() || sourcePool.taskErrors()) {
+                    report.sourceOk = false;
+                    report.notes.push_back(L"Snapshot non salvato: verifica dei contenuti incompleta.");
+                }
                 hashThreadsActive.store(0, std::memory_order_relaxed);
                 report.secondsHashing += NowSeconds() - th0;
                 report.hashCacheHits += hits.load();
@@ -689,18 +796,11 @@ ScanReport ScanController::run(const ScanOptions& options) {
                 report.sourceOk = false;
             }
 
-            std::wstring werr;
             if (report.sourceOk) {
                 report.snapshotWritten =
-                    indexio::WriteSnapshot(options.snapshotOut, sourceIndex, options.source, werr);
-                if (!report.snapshotWritten) {
-                    FileResult r;
-                    r.status = Status::ReadError;
-                    r.isDirectory = true;
-                    r.errorMessage = std::move(werr);
-                    report.results.problems.push_back(std::move(r));
-                    ++report.results.stats.readErrors;
-                }
+                    indexio::WriteSnapshot(options.snapshotOut, sourceIndex, options.source,
+                                           snapshotWriteError);
+                if (!report.snapshotWritten) report.notes.push_back(snapshotWriteError);
             }
         }
     }
@@ -739,7 +839,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
                 keepCreatedAt = resumeSession.createdAtUnix;
             }
             session::ScanSettings current;
-            current.mode = options.mode;
+            current.mode = report.modeUsed;
             current.caseSensitive = caseSensitive_;
             current.backend = BackendName(options.backend);
             current.verify = report.verify;
@@ -768,6 +868,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
                         BuildSideIndex(destIndex, options.destination, acceptMft, &dirTiming.b,
                                        destProgress, options.cancel);
                     report.destinationOk = buildB.ok;
+                    report.backendB = buildB.usedMft ? L"MFT" : L"Win32";
                     report.results.stats.destFiles = buildB.build.stats.files;
                     report.results.stats.destDirs = buildB.build.stats.dirs;
                     report.results.stats.bytesDest = buildB.build.stats.bytes;
@@ -788,6 +889,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
                         BuildSideIndex(sourceIndex, options.source, acceptMft, &dirTiming.a,
                                        sourceProgress, options.cancel);
                     report.sourceOk = buildA.ok;
+                    report.backendA = buildA.usedMft ? L"MFT" : L"Win32";
                     report.results.stats.sourceFiles = buildA.build.stats.files;
                     report.results.stats.sourceDirs = buildA.build.stats.dirs;
                     report.results.stats.bytesSource = buildA.build.stats.bytes;
@@ -854,6 +956,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
             report.results.problems.push_back(std::move(r));
             ++report.results.stats.readErrors;
         } else {
+            std::vector<session::JournalEntry>().swap(resumeSession.journal);
             report.usedSession = true;
             report.sessionReused = plan.reused;
             report.sessionStale = plan.stale;
@@ -888,7 +991,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
                 if (checkpointOn) {
                     // Reused rows enter the pending queue so the incremental
                     // final save contains the whole journal.
-                    checkpointPending = sessionReusedEntries;
+                    checkpointPending = sessionReusedEntries; // retained for gap filtering below
                     checkpointStats = plan.reusedStats;
                     checkpointUsed = true;
                     checkpointStop.store(false, std::memory_order_relaxed);
@@ -971,6 +1074,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
                     cr.sourceStatus == ConcurrentComparer::WorkerStatus::Success;
                 report.destinationOk =
                     cr.destinationStatus == ConcurrentComparer::WorkerStatus::Success;
+                if (!cr.backendB.empty()) report.backendB = cr.backendB;
                 report.results = std::move(cr.results);
                 for (const auto& gap : cr.gapDirs) recordGap(gap);
                 if (cr.gapDirs.empty()) {
@@ -978,23 +1082,11 @@ ScanReport ScanController::run(const ScanOptions& options) {
                         report.results.problems.push_back(std::move(p));
                     report.results.stats += plan.reusedStats;
                 } else {
-                    std::vector<std::wstring> foldedGaps;
-                    foldedGaps.reserve(cr.gapDirs.size());
-                    for (const auto& gap : cr.gapDirs)
-                        foldedGaps.push_back(pathutil::FoldForCompare(gap));
-                    const auto underGap = [&](const std::wstring& path) {
-                        const auto folded = pathutil::FoldForCompare(path);
-                        for (const auto& g : foldedGaps) {
-                            if (folded == g || (folded.size() > g.size() &&
-                                folded.compare(0, g.size(), g) == 0 && folded[g.size()] == L'\\'))
-                                return true;
-                        }
-                        return false;
-                    };
+                    const pathutil::ListingGaps gaps(cr.gapDirs);
                     Stats retained;
                     report.sessionReused = 0;
                     for (const auto& entry : sessionReusedEntries) {
-                        if (underGap(entry.relativePath)) continue;
+                        if (gaps.contains(entry.relativePath)) continue;
                         FileEntry a, b;
                         const bool hasA = sourceIndex.find(entry.relativePath, a);
                         const bool hasB = destIndex.find(entry.relativePath, b);
@@ -1004,7 +1096,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
                     }
                     report.results.stats += retained;
                     for (auto& p : plan.reusedProblems)
-                        if (!underGap(p.relativePath)) report.results.problems.push_back(std::move(p));
+                        if (!gaps.contains(p.relativePath)) report.results.problems.push_back(std::move(p));
                     report.notes.push_back(L"resume non disponibile: cartelle non leggibili");
                     report.results.markIncomplete();
                 }
@@ -1022,17 +1114,6 @@ ScanReport ScanController::run(const ScanOptions& options) {
                                         m.completedTasks);
                 }
 
-                if (cache) {
-                    std::wstring werr;
-                    if (!cache->Save(werr) && !werr.empty()) {
-                        FileResult r;
-                        r.status = Status::ReadError;
-                        r.isDirectory = true;
-                        r.errorMessage = std::move(werr);
-                        report.results.problems.push_back(std::move(r));
-                        ++report.results.stats.readErrors;
-                    }
-                }
             }
         }
     } else if (!haveResume && haveDest && report.sourceOk &&
@@ -1099,7 +1180,9 @@ ScanReport ScanController::run(const ScanOptions& options) {
 
         if (!sourceFromIndex) {
             report.sourceOk = cr.sourceStatus == ConcurrentComparer::WorkerStatus::Success;
+            report.backendA = cr.backendA;
         }
+        report.backendB = cr.backendB;
         report.destinationOk = cr.destinationStatus == ConcurrentComparer::WorkerStatus::Success;
         report.results = std::move(cr.results);
         for (const auto& gap : cr.gapDirs) recordGap(gap);
@@ -1115,18 +1198,26 @@ ScanReport ScanController::run(const ScanOptions& options) {
                                 m.submittedTasks, m.completedTasks);
         }
 
-        if (cache) {
-            std::wstring werr;
-            if (!cache->Save(werr) && !werr.empty()) {
-                FileResult r;
-                r.status = Status::ReadError;
-                r.isDirectory = true;
-                r.errorMessage = std::move(werr);
-                report.results.problems.push_back(std::move(r));
-                ++report.results.stats.readErrors;
-            }
+    }
+    report.backendUsed = report.backendA == L"MFT" || report.backendB == L"MFT"
+        ? EnumeratorBackend::Mft : EnumeratorBackend::Win32;
+    if (cache && cache->dirty()) {
+        std::wstring error;
+        if (!cache->Save(error)) {
+            report.cacheWriteFailed = true;
+            report.notes.push_back(error);
         }
     }
+    if (!snapshotWriteError.empty()) {
+        FileResult error;
+        error.status = Status::ReadError;
+        error.isDirectory = true;
+        error.fullPath = options.snapshotOut;
+        error.errorMessage = std::move(snapshotWriteError);
+        ++report.results.stats.readErrors;
+        report.results.problems.push_back(std::move(error));
+    }
+    if (report.hashingErrors) report.results.markIncomplete();
 
     // ---------------------------------------------------------------------
     // 2.5 Session capture (Phase 1): persist every finalized row of a fully
@@ -1275,7 +1366,7 @@ ScanReport ScanController::run(const ScanOptions& options) {
         const bool ok = fmt == exporting::ExportFormat::Json
                             ? exporting::WriteJson(options.exportPath, report.results,
                                                    report.dirTiming, report.hashCacheHits,
-                                                   report.verify, werr)
+                                                   report.verify, werr, options.mode, report.modeUsed)
                             : exporting::WriteCsv(options.exportPath, report.results, werr);
         report.exportWritten = ok;
         report.exportError = std::move(werr);

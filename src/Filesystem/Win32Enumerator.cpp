@@ -77,7 +77,7 @@ bool Win32Enumerator::enumerate(const std::wstring& root,
         const auto clk = [&]() -> uint64_t { return timeDirs ? profiling::QpcNow() : 0; };
         uint64_t listTicks = 0;
 
-        const std::wstring pattern = pathutil::AddLongPathPrefix(f.abs + L"\\*");
+        const std::wstring pattern = pathutil::AddLongPathPrefix(pathutil::MakeAbsolute(f.abs, L"*"));
         WIN32_FIND_DATAW fd;
         uint64_t t = clk();
         HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
@@ -150,7 +150,7 @@ bool Win32Enumerator::enumerate(const std::wstring& root,
                 ReparseKind kind = ReparseKind::None;
                 std::wstring target;
                 uint64_t linkSize = 0, linkMtime = 0;
-                if (ResolveLinkEntry(f.abs + L"\\" + name, isDir, kind, target, linkSize,
+                if (ResolveLinkEntry(pathutil::MakeAbsolute(f.abs, name), isDir, kind, target, linkSize,
                                      linkMtime)) {
                     e.reparseKind = kind;
                     e.linkTarget = std::move(target);
@@ -176,7 +176,7 @@ bool Win32Enumerator::enumerate(const std::wstring& root,
 
             // Directory reparse points are not followed (loop safety).
             if (isDir && !isReparse) {
-                stack.push_back({f.abs + L"\\" + name, childRel});
+                stack.push_back({pathutil::MakeAbsolute(f.abs, name), childRel});
             }
         }
 

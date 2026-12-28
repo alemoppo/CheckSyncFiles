@@ -142,10 +142,11 @@ void HashOneCandidateInto(const ContentCandidate& c, bool offlineSource, FileInd
     bool hasDst = false;
     if (offlineSource) {
         // Source device absent: use the digest captured in the snapshot.
-        hasSrc = index->getHash(c.relativePath, srcDigest);
+        hasSrc = index->getHash(c.sourceSpelling.empty() ? c.relativePath : c.sourceSpelling, srcDigest);
         srcStatus = hasSrc ? hashing::HashStatus::Ok : hashing::HashStatus::ReadError;
     } else {
-        hashing::HashOneSide(pathutil::MakeAbsolute(sourceRoot, c.relativePath), c.sizeSource,
+        hashing::HashOneSide(pathutil::MakeAbsolute(sourceRoot,
+                             c.sourceSpelling.empty() ? c.relativePath : c.sourceSpelling), c.sizeSource,
                              c.srcMtime, changed, srcStatus, srcDigest, true, cache, cacheHits,
                              session, profiling::Side::Source, cancel, dirHash, &plan,
                              eff.percent, eff.pattern, rowSink ? &versionA : nullptr);

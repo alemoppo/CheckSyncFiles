@@ -23,3 +23,5 @@ if(BUILD_TESTGEN)
 endif()
 
 add_test(NAME unit COMMAND bv_tests)
+add_test(NAME cli COMMAND ${CMAKE_COMMAND} "-DCLI=$<TARGET_FILE:bv_cli>"
+         -P "${CMAKE_CURRENT_SOURCE_DIR}/cli_regression.cmake")

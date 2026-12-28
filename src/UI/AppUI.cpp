@@ -10,6 +10,7 @@
 #include <string>
 #include <system_error>
 #include <unordered_set>
+#include <unordered_map>
 #include <vector>
 
 #ifdef WIN32_LEAN_AND_MEAN
@@ -331,10 +332,11 @@ struct CachedText {
     SDL_Texture* tex;
     int w, h;
 };
-std::vector<CachedText> g_textCache;
+std::unordered_multimap<size_t, CachedText> g_textCache;
 
 void FlushTextCache() {
-    for (auto& e : g_textCache) {
+    for (auto& pair : g_textCache) {
+        auto& e = pair.second;
         if (e.tex) SDL_DestroyTexture(e.tex);
     }
     g_textCache.clear();
@@ -351,7 +353,10 @@ SDL_Texture* TextTextureCached(SDL_Renderer* ren, TTF_Font* font, const std::str
     const uint32_t crgba = (static_cast<uint32_t>(col.r) << 24) |
                            (static_cast<uint32_t>(col.g) << 16) |
                            (static_cast<uint32_t>(col.b) << 8) | col.a;
-    for (const auto& e : g_textCache) {
+    const auto key = std::hash<std::string>{}(s) ^ crgba ^ std::hash<TTF_Font*>{}(font);
+    const auto range = g_textCache.equal_range(key);
+    for (auto it = range.first; it != range.second; ++it) {
+        const auto& e = it->second;
         if (e.font == font && e.color == crgba && e.s == s) {
             w = e.w;
             h = e.h;
@@ -374,7 +379,7 @@ SDL_Texture* TextTextureCached(SDL_Renderer* ren, TTF_Font* font, const std::str
     }
 
     if (g_textCache.size() > 512) FlushTextCache(); // crude cap, rare in practice
-    g_textCache.push_back({font, crgba, s, tex, w, h});
+    g_textCache.emplace(key, CachedText{font, crgba, s, tex, w, h});
     return tex;
 }
 
@@ -467,13 +472,14 @@ void DrawTextRight(SDL_Renderer* ren, TTF_Font* font, const std::string& s, int 
     SDL_RenderTexture(ren, t, nullptr, &d);
 }
 
-void DrawPickerButton(SDL_Renderer* ren, TTF_Font* font, const SDL_FRect& r, bool hover) {
+void DrawPickerButton(SDL_Renderer* ren, TTF_Font* font, const SDL_FRect& r, bool hover,
+                      bool enabled) {
     FillRect(ren, static_cast<int>(r.x), static_cast<int>(r.y),
-             static_cast<int>(r.w), static_cast<int>(r.h), hover ? kAccentHover : kPanel);
+             static_cast<int>(r.w), static_cast<int>(r.h), enabled && hover ? kAccentHover : kPanel);
     DrawRect(ren, static_cast<int>(r.x), static_cast<int>(r.y),
              static_cast<int>(r.w), static_cast<int>(r.h), kBorder);
     DrawTextCenterIn(ren, font, "Sfoglia", static_cast<int>(r.x), static_cast<int>(r.y),
-                     static_cast<int>(r.w), static_cast<int>(r.h), kTextHi);
+                     static_cast<int>(r.w), static_cast<int>(r.h), enabled ? kTextHi : kTextLo);
 }
 
 void DrawToggle(SDL_Renderer* ren, TTF_Font* font, const std::string& label,
@@ -1006,7 +1012,10 @@ int AppUI::run() {
         if (visible && (changed || !wasVisible || st.running || tipPending_))
             render(st);
         wasVisible = visible;
-        SDL_Delay(10);
+        // Wake immediately on input. Background workers set dirty_, so keep
+        // a bounded timeout for completion notifications even when minimized.
+        SDL_WaitEventTimeout(nullptr, visible && (st.running || st.syncRunning ||
+                             st.verifyRunning || tipPending_) ? 25 : 80);
     }
 
     orch_.shutdown();
@@ -1233,6 +1242,10 @@ void AppUI::OnMouseDown(int mx, int my) {
     const bool running = st.running;
     const bool offline = st.useSnapshot;
 
+    if (st.busy() && (hit(mx, my, L.sourceField) || hit(mx, my, L.destField) ||
+                      hit(mx, my, L.sourceBrowse) || hit(mx, my, L.destBrowse)))
+        return;
+
     // Browse buttons first (they should not steal focus).
     if (hit(mx, my, L.sourceBrowse)) {
         std::wstring picked;
@@ -1427,7 +1440,7 @@ void AppUI::OnMouseDown(int mx, int my) {
         dirty_.store(true);
         return;
     }
-    if (hit(mx, my, L.snapBtn) && !running) {
+    if (hit(mx, my, L.snapBtn) && !st.busy()) {
         std::wstring file;
         if (BrowseSaveFile(file, L"backup_index.bin")) {
             if (orch_.startSnapshotScan(file)) {
@@ -1447,7 +1460,7 @@ void AppUI::OnMouseDown(int mx, int my) {
         }
         dirty_.store(true);
     }
-    if (hit(mx, my, L.caricaBtn) && !running) {
+    if (hit(mx, my, L.caricaBtn) && !st.busy()) {
         onLoadSnapshot();
         dirty_.store(true);
     }
@@ -1459,7 +1472,7 @@ void AppUI::OnMouseDown(int mx, int my) {
         onChangeRecoveryFolder();
         dirty_.store(true);
     }
-    if (hit(mx, my, L.resumeBtn) && !running) {
+    if (hit(mx, my, L.resumeBtn) && !st.busy()) {
         onLoadResumeSession();
         dirty_.store(true);
     }
@@ -1643,7 +1656,7 @@ void AppUI::OnRightClick(int mx, int my) {
     const Layout L = ComputeLayout(winW_, winH_);
     if (hit(mx, my, L.resumeBtn)) {
         const auto st = orch_.snapshot();
-        if (!st.running && st.useResume) {
+        if (!st.busy() && st.useResume) {
             using Kind = CtxMenuItem::Kind;
             ctxItems_.push_back({"Scegli un altro file…", {}, Kind::ChooseResume});
             ctxItems_.push_back({"Annulla ripresa", {}, Kind::ClearResume});
@@ -1805,7 +1818,7 @@ void AppUI::OnContextMenuClick(int mx, int my) {
         case Kind::ContinueScan: break;
         case Kind::ChooseResume: chooseResumeSession(); break;
         case Kind::ClearResume:
-            if (!orch_.snapshot().running) orch_.clearResume();
+            if (!orch_.snapshot().busy()) orch_.clearResume();
             break;
         case Kind::Explorer: {
             std::error_code ec;
@@ -1819,8 +1832,8 @@ void AppUI::OnContextMenuClick(int mx, int my) {
 }
 
 bool AppUI::CanVerify(const bv::ScanOrchestrator::UiSnapshot& st) const {
-    return st.resultsReady && resultsReadySeen_ && !resultsOffline_ && !st.running &&
-           !st.verifyRunning && !st.syncRunning && !resultsSourceRoot_.empty() &&
+    return st.inputsMatchResults && resultsReadySeen_ && !resultsOffline_ && !st.busy() &&
+           !resultsSourceRoot_.empty() &&
            !resultsDestRoot_.empty();
 }
 
@@ -1977,7 +1990,7 @@ void AppUI::onSyncAll() {
         dirty_.store(true);
         return;
     }
-    if (!st.resultsReady || !resultsReadySeen_ || !st.sourceOk || !st.destinationOk ||
+    if (!st.inputsMatchResults || !resultsReadySeen_ || !st.sourceOk || !st.destinationOk ||
         resultsSourceRoot_.empty() || resultsDestRoot_.empty()) {
         localNote_ = L"Serve un confronto completato tra cartelle live.";
         dirty_.store(true);
@@ -2000,7 +2013,7 @@ void AppUI::onSyncAll() {
     if (MessageBoxW(nullptr,
                     sync::SyncConfirmText(plan, L"Sincronizza tutto: rendi B uguale ad A.").c_str(),
                     L"Sincronizza tutto (A -> B)",
-                    MB_OKCANCEL | MB_ICONWARNING) != IDOK) {
+                    MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONWARNING) != IDOK) {
         dirty_.store(true);
         return;
     }
@@ -2046,7 +2059,7 @@ void AppUI::ConfirmGroupSync(const sync::SyncPlan& plan, const std::wstring& hea
         return;
     }
     if (MessageBoxW(nullptr, sync::SyncConfirmText(plan, heading).c_str(), title.c_str(),
-                    MB_OKCANCEL | MB_ICONWARNING) != IDOK) {
+                    MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONWARNING) != IDOK) {
         dirty_.store(true);
         return;
     }
@@ -2071,7 +2084,7 @@ SyncBlock AppUI::GroupSyncBlock(const bv::ScanOrchestrator::UiSnapshot& st) cons
     // the click inert instead of surfacing an Offline/NoResults note.
     return ClassifyGroupSync(
         resultsOffline_, st.running, st.verifyRunning, st.syncRunning,
-        st.resultsReady && resultsReadySeen_, st.sourceOk, st.destinationOk,
+        st.inputsMatchResults && resultsReadySeen_, st.sourceOk, st.destinationOk,
         !resultsSourceRoot_.empty() && !resultsDestRoot_.empty());
 }
 
@@ -2089,7 +2102,8 @@ void AppUI::PollSyncReport() {
     for (const auto& item : rep.items) {
         if (!item.ok || item.cancelled) unfinished.insert(item.relativePath);
     }
-    for (const bv::sync::SyncActionResult& it : rep.items) {
+    for (auto iter = rep.items.rbegin(); iter != rep.items.rend(); ++iter) {
+        const auto& it = *iter; // the last action defines the final type
         if (it.ok && !it.cancelled) {
             // A replace can require a delete followed by a write at the same path.
             if (!unfinished.insert(it.relativePath).second) continue;
@@ -2099,6 +2113,12 @@ void AppUI::PollSyncReport() {
             FileResult fresh;
             fresh.status = Status::Identical;
             fresh.relativePath = it.relativePath;
+            using Op = sync::SyncOp;
+            const bool removed = it.op == Op::FileDelete || it.op == Op::DirDelete ||
+                                 it.op == Op::LinkDelete;
+            fresh.resolution = removed ? FileResult::Resolution::Removed
+                                       : FileResult::Resolution::Matched;
+            fresh.isDirectory = it.finalDirectory;
             freshRows.push_back(std::move(fresh));
         } else if (it.skipped || it.cancelled) {
             // No table change: skipped content stays visible on purpose.
@@ -2124,6 +2144,7 @@ void AppUI::PollSyncReport() {
     localNote_ = L"Sincronizzazione: " + std::to_wstring(rep.doneCount) + L" completate, " +
                  std::to_wstring(failed) + L" fallite, " +
                  std::to_wstring(rep.skippedCount + syncPlanSkipped_) + L" saltate.";
+    if (rep.notExecuted) localNote_ += L" Non eseguite: " + std::to_wstring(rep.notExecuted) + L".";
     if (rep.diskFullAbort) localNote_ += L" Disco pieno.";
     if (rep.cancelled && !rep.diskFullAbort) localNote_ += L" Interrotta.";
     // A modal summary must not keep an unattended PC awake waiting for OK.
@@ -2204,7 +2225,7 @@ void AppUI::OnKeyDown(unsigned int key, bool repeat) {
         }
         return;
     }
-    if (!inField) return;
+    if (!inField || st.busy()) return;
 
     const bool ctrl = (SDL_GetModState() & SDL_KMOD_CTRL) != 0;
     const bool shift = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
@@ -2321,7 +2342,7 @@ void AppUI::OnTextInput(const char* text) {
     // handled in OnKeyDown, so never let them type into the field.
     if (SDL_GetModState() & SDL_KMOD_CTRL) return;
     bv::ScanOrchestrator::UiSnapshot st = orch_.snapshot();
-    if (!st.sourceFocus && !st.destFocus) return;
+    if (st.busy() || (!st.sourceFocus && !st.destFocus)) return;
     const std::wstring ws = FromUtf8(text);
     if (ws.empty()) return;
     std::wstring buf = st.sourceFocus ? st.source : st.dest;
@@ -2341,6 +2362,7 @@ void AppUI::OnTextInput(const char* text) {
 
 void AppUI::startScanFromUi(bool resumeLoaded) {
     const auto st = orch_.snapshot();
+    if (st.busy()) return;
     if (defaultRecoveryFolder_.empty()) {
         localNote_ = L"Cartella di lavoro per il salvataggio dei progressi non disponibile.";
         dirty_.store(true);
@@ -2363,7 +2385,7 @@ void AppUI::startScanFromUi(bool resumeLoaded) {
 // then disabled and the scan uses "compareFrom"), or switch back to a live
 // source when a snapshot is already selected.
 void AppUI::onLoadSnapshot() {
-    if (orch_.snapshot().running) return;
+    if (orch_.snapshot().busy()) return;
 
     if (orch_.snapshot().useSnapshot) {
         // Second click: back to a live source enumeration.
@@ -2408,7 +2430,7 @@ void AppUI::onChangeRecoveryFolder() {
 }
 
 void AppUI::onLoadResumeSession() {
-    if (orch_.snapshot().running) return;
+    if (orch_.snapshot().busy()) return;
 
     if (orch_.snapshot().useResume) {
         startScanFromUi(true);
@@ -2419,7 +2441,7 @@ void AppUI::onLoadResumeSession() {
 
 void AppUI::chooseResumeSession() {
     const auto st = orch_.snapshot();
-    if (st.running) return;
+    if (st.busy()) return;
     if (st.sourceFocus || st.destFocus) {
         orch_.setSourceFocus(false);
         orch_.setDestFocus(false);
@@ -2526,7 +2548,7 @@ void AppUI::syncResultsCache(const bv::ScanOrchestrator::UiSnapshot& st) {
         filteredKeys_.clear();
         allVisibleSelected_ = false;
         anyVisibleSelected_ = false;
-        uiResults_ = orch_.results();
+        uiResults_ = orch_.takeResults();
         resultsSourceRoot_ = st.resultsSource;
         resultsDestRoot_ = st.resultsDest;
         resultsOffline_ = st.lastUsedSnapshot;
@@ -2542,7 +2564,18 @@ void AppUI::syncResultsCache(const bv::ScanOrchestrator::UiSnapshot& st) {
         CloseContextMenu();
         rebuildFilteredCache();
     }
-    if (!st.resultsReady) resultsReadySeen_ = false;
+    if (!st.resultsReady) {
+        resultsReadySeen_ = false;
+        if (!uiResults_.problems.empty() || !resultsSourceRoot_.empty() || !resultsDestRoot_.empty()) {
+            filteredCache_.clear();
+            filteredKeys_.clear();
+            uiResults_ = {};
+            resultsSourceRoot_.clear();
+            resultsDestRoot_.clear();
+            ClearRowSelection();
+            CloseContextMenu();
+        }
+    }
 }
 
 void AppUI::rebuildFilteredCache() {
@@ -2637,21 +2670,22 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
     std::wstring footerMetrics;
 
     // Title
-    DrawText(renderer_, fontBold_, "Backup Verifier — Verifica backup (sola lettura)",
+    DrawText(renderer_, fontBold_, "Backup Verifier — Confronto e sincronizzazione",
              kMargin, 10, kTextHi);
 
     // ---- Sorgente row ----
     DrawTextVCenter(renderer_, fontBody_, "Sorgente (A):", L.labelX, L.y1, kFieldH, kTextLo);
     FillRect(renderer_, L.fieldX, L.y1, L.fieldW, kFieldH, kField);
     std::wstring srcText = st.source;
-    RGBA srcCol = kTextHi;
+    const bool editable = !st.busy();
+    RGBA srcCol = editable ? kTextHi : kTextLo;
     if (st.useSnapshot) {
         srcText = L"[snap] " + BaseName(st.snapshotFile);
         srcCol = kTextLo;
     }
     DrawRect(renderer_, L.fieldX, L.y1, L.fieldW, kFieldH,
-             st.useSnapshot ? kBorder : (st.sourceFocus ? kAccent : kBorder));
-    if (st.sourceFocus && !st.useSnapshot) {
+             editable && !st.useSnapshot && st.sourceFocus ? kAccent : kBorder);
+    if (editable && st.sourceFocus && !st.useSnapshot) {
         // Selection highlight behind the text (classic input behavior).
         caret_ = std::min(caret_, st.source.size());
         selAnchor_ = std::min(selAnchor_, st.source.size());
@@ -2665,7 +2699,7 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
         }
     }
     DrawTextVCenter(renderer_, fontBody_, ToUtf8(srcText), L.fieldX + 6, L.y1, kFieldH, srcCol);
-    if (st.sourceFocus && !st.useSnapshot) {
+    if (editable && st.sourceFocus && !st.useSnapshot) {
         const int cx = CaretPixelX(fontBody_, st.source, caret_,
                                    static_cast<int>(L.fieldX) + 6);
         FillRect(renderer_, cx, L.y1 + 4, 1, kFieldH - 8, kTextHi);
@@ -2673,13 +2707,13 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
     float mx = 0, my = 0;
     SDL_GetMouseState(&mx, &my);
     const bool overSrcBrowse = hit(static_cast<int>(mx), static_cast<int>(my), L.sourceBrowse);
-    DrawPickerButton(renderer_, fontBody_, L.sourceBrowse, overSrcBrowse);
+    DrawPickerButton(renderer_, fontBody_, L.sourceBrowse, overSrcBrowse, editable);
 
     // ---- Destinazione row ----
     DrawTextVCenter(renderer_, fontBody_, "Destinaz (B):", L.labelX, L.y2, kFieldH, kTextLo);
     FillRect(renderer_, L.fieldX, L.y2, L.fieldW, kFieldH, kField);
-    DrawRect(renderer_, L.fieldX, L.y2, L.fieldW, kFieldH, st.destFocus ? kAccent : kBorder);
-    if (st.destFocus) {
+    DrawRect(renderer_, L.fieldX, L.y2, L.fieldW, kFieldH, editable && st.destFocus ? kAccent : kBorder);
+    if (editable && st.destFocus) {
         caret_ = std::min(caret_, st.dest.size());
         selAnchor_ = std::min(selAnchor_, st.dest.size());
         const size_t lo = std::min(selAnchor_, caret_);
@@ -2691,14 +2725,15 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
             FillRect(renderer_, x0, L.y2 + 4, x1 - x0, kFieldH - 8, kAccent);
         }
     }
-    DrawTextVCenter(renderer_, fontBody_, ToUtf8(st.dest), L.fieldX + 6, L.y2, kFieldH, kTextHi);
-    if (st.destFocus) {
+    DrawTextVCenter(renderer_, fontBody_, ToUtf8(st.dest), L.fieldX + 6, L.y2, kFieldH,
+                    editable ? kTextHi : kTextLo);
+    if (editable && st.destFocus) {
         const int cx = CaretPixelX(fontBody_, st.dest, caret_,
                                    static_cast<int>(L.fieldX) + 6);
         FillRect(renderer_, cx, L.y2 + 4, 1, kFieldH - 8, kTextHi);
     }
     const bool overDstBrowse = hit(static_cast<int>(mx), static_cast<int>(my), L.destBrowse);
-    DrawPickerButton(renderer_, fontBody_, L.destBrowse, overDstBrowse);
+    DrawPickerButton(renderer_, fontBody_, L.destBrowse, overDstBrowse, editable);
 
     // ---- Back-end ----
     DrawTextVCenter(renderer_, fontBody_, "Back-end:", L.labelX, L.y3, 26, kTextLo);
@@ -2882,7 +2917,7 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
     DrawTextCenterIn(renderer_, fontBold_, startLabel,
                      static_cast<int>(L.startBtn.x), static_cast<int>(L.startBtn.y),
                      static_cast<int>(L.startBtn.w), static_cast<int>(L.startBtn.h), kTextHi);
-    const bool overSnap = !running && hit(static_cast<int>(mx), static_cast<int>(my), L.snapBtn);
+    const bool overSnap = editable && hit(static_cast<int>(mx), static_cast<int>(my), L.snapBtn);
     const bool overExport =
         !running && !st.verifyRunning && !st.syncRunning &&
         hit(static_cast<int>(mx), static_cast<int>(my), L.exportBtn);
@@ -2893,7 +2928,7 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
              static_cast<int>(L.snapBtn.w), static_cast<int>(L.snapBtn.h), kBorder);
     DrawTextCenterIn(renderer_, fontBold_, "SNAPSHOT",
                      static_cast<int>(L.snapBtn.x), static_cast<int>(L.snapBtn.y),
-                     static_cast<int>(L.snapBtn.w), static_cast<int>(L.snapBtn.h), kTextHi);
+                     static_cast<int>(L.snapBtn.w), static_cast<int>(L.snapBtn.h), editable ? kTextHi : kTextLo);
     FillRect(renderer_, static_cast<int>(L.exportBtn.x), static_cast<int>(L.exportBtn.y),
              static_cast<int>(L.exportBtn.w), static_cast<int>(L.exportBtn.h),
              overExport ? kAccentHover : kPanel);
@@ -2904,7 +2939,7 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
                      static_cast<int>(L.exportBtn.w), static_cast<int>(L.exportBtn.h), kTextHi);
 
     // ---- Button CARICA SNAP. (offline comparison) ----
-    const bool overCarica = !running && hit(static_cast<int>(mx), static_cast<int>(my), L.caricaBtn);
+    const bool overCarica = editable && hit(static_cast<int>(mx), static_cast<int>(my), L.caricaBtn);
     FillRect(renderer_, static_cast<int>(L.caricaBtn.x), static_cast<int>(L.caricaBtn.y),
              static_cast<int>(L.caricaBtn.w), static_cast<int>(L.caricaBtn.h),
              overCarica ? kAccentHover : (st.useSnapshot ? kAccent : kPanel));
@@ -2916,11 +2951,11 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
         DrawTextCenterIn(renderer_, fontBold_, ToUtf8(carLab),
                          static_cast<int>(L.caricaBtn.x), static_cast<int>(L.caricaBtn.y),
                          static_cast<int>(L.caricaBtn.w), static_cast<int>(L.caricaBtn.h),
-                         kTextHi);
+                         editable ? kTextHi : kTextLo);
     }
 
     // ---- Button RIPRENDI ----
-    const bool overResume = !running && hit(static_cast<int>(mx), static_cast<int>(my),
+    const bool overResume = editable && hit(static_cast<int>(mx), static_cast<int>(my),
                                             L.resumeBtn);
     FillRect(renderer_, static_cast<int>(L.resumeBtn.x), static_cast<int>(L.resumeBtn.y),
              static_cast<int>(L.resumeBtn.w), static_cast<int>(L.resumeBtn.h),
@@ -2929,11 +2964,11 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
              static_cast<int>(L.resumeBtn.w), static_cast<int>(L.resumeBtn.h), kBorder);
     DrawTextCenterIn(renderer_, fontBold_, "RIPRENDI",
                      static_cast<int>(L.resumeBtn.x), static_cast<int>(L.resumeBtn.y),
-                     static_cast<int>(L.resumeBtn.w), static_cast<int>(L.resumeBtn.h), kTextHi);
+                     static_cast<int>(L.resumeBtn.w), static_cast<int>(L.resumeBtn.h), editable ? kTextHi : kTextLo);
 
     // ---- Button SINCRONIZZA (global A -> B sync; idle with results only) ----
-    const bool syncIdle = !running && !st.verifyRunning && !st.syncRunning &&
-                          st.resultsReady && !st.checkpointAborted;
+    const bool syncIdle = GroupSyncBlock(st) == SyncBlock::None &&
+                          uiResults_.enumerationComplete && !st.checkpointAborted;
     const bool overSync =
         syncIdle && hit(static_cast<int>(mx), static_cast<int>(my), L.syncBtn);
     FillRect(renderer_, static_cast<int>(L.syncBtn.x), static_cast<int>(L.syncBtn.y),
@@ -2943,7 +2978,7 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
              static_cast<int>(L.syncBtn.w), static_cast<int>(L.syncBtn.h), kBorder);
     DrawTextCenterIn(renderer_, fontBold_, "SINCRONIZZA",
                      static_cast<int>(L.syncBtn.x), static_cast<int>(L.syncBtn.y),
-                     static_cast<int>(L.syncBtn.w), static_cast<int>(L.syncBtn.h), kTextHi);
+                     static_cast<int>(L.syncBtn.w), static_cast<int>(L.syncBtn.h), syncIdle ? kTextHi : kTextLo);
 
     // ---- Status ----
     std::wstring status = L"Pronto. Specificare sorgente e destinazione.";
@@ -3000,6 +3035,8 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
         status = L"Scansione interrotta per errore di checkpoint.";
     } else if (st.resultsReady && st.cancelled) {
         status = L"Scansione interrotta dall'utente.";
+    } else if (st.resultsReady && st.snapshotCapture && !st.snapshotWritten) {
+        status = L"Creazione snapshot fallita.";
     } else if (st.resultsReady && (!st.sourceOk || !st.destinationOk ||
                                    !uiResults_.enumerationComplete)) {
         // A side failed or was only partially scanned: the run is NOT complete,
@@ -3044,9 +3081,12 @@ void AppUI::render(const bv::ScanOrchestrator::UiSnapshot& st) {
                   localNote_;
     }
     const bool checkpointError = !st.checkpointWarning.empty();
+    const bool inputsChanged = st.resultsReady && !st.inputsMatchResults && !st.busy();
+    if (inputsChanged)
+        status = L"Risultati precedenti. Ripristina i percorsi o avvia un nuovo confronto. " + status;
     if (checkpointError && running) status = st.checkpointWarning + L" — " + status;
     DrawText(renderer_, fontBody_, ToUtf8(status), kMargin, L.y6,
-             checkpointError ? kWarn : kTextHi);
+             checkpointError || inputsChanged ? kWarn : kTextHi);
 
     // ---- Standby-after-run checkbox (footer row above counters, right end) ----
     {

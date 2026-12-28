@@ -26,9 +26,12 @@ public:
     bool finishScan(const ScanOrchestrator::UiSnapshot& st, const ResultSet& results) {
         if (pending_ != Pending::Scan || st.running || !st.resultsReady) return false;
         clearPending();
-        return !st.syncRunning && !st.verifyRunning && !st.cancelled &&
-               st.sourceOk && st.destinationOk && !st.checkpointAborted &&
-               (results.enumerationComplete || results.listingGaps > 0);
+        if (st.syncRunning || st.verifyRunning || st.cancelled || st.checkpointAborted)
+            return false;
+        // A finished capture may request sleep even if enumeration, hashing
+        // or publishing failed. This never changes the reported scan outcome.
+        return st.snapshotCapture || (st.sourceOk && st.destinationOk &&
+               (results.enumerationComplete || results.listingGaps > 0));
     }
 
     bool finishSync(const sync::SyncReport& report) {

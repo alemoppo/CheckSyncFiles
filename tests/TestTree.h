@@ -27,6 +27,9 @@ void CreateDifferingTrees(const std::wstring& root);
 
 // Creates `count` small files spread over `dirsPerLevel` directories
 // (stress / scale test). Returns the number of files actually created.
+// Allocates a fresh child for diagnostic generators. The caller never owns
+// the supplied parent. Empty on failure.
+std::wstring NewStressDirectory(const std::wstring& parent);
 size_t CreateStressTree(const std::wstring& root, size_t count);
 
 // Creates one file of `bytes` bytes with pseudo-random content.

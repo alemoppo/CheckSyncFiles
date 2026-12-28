@@ -5,15 +5,6 @@
 
 namespace bv {
 
-namespace {
-
-bool IsSupportedLink(ReparseKind k) {
-    return k == ReparseKind::SymlinkFile || k == ReparseKind::SymlinkDir ||
-           k == ReparseKind::Junction;
-}
-
-} // namespace
-
 LinkDecision TryClassifyLinks(const FileEntry& src, const FileEntry& dst,
                               const std::wstring& sourceRoot,
                               const std::wstring& destRoot) {
@@ -194,6 +185,7 @@ bool ClassifyMatched(const FileEntry& src, const FileEntry& dst, ScanMode mode,
                 // is taken from `dst` before either entry is used afterwards.
                 ContentCandidate c;
                 c.relativePath = dst.relativePath;
+                if (src.relativePath != dst.relativePath) c.sourceSpelling = src.relativePath;
                 c.sizeSource = src.size;
                 c.sizeDest = dst.size;
                 c.srcMtime = src.lastWriteTime; // for change detection + cache key

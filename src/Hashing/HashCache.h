@@ -42,6 +42,7 @@ public:
     bool Save(std::wstring& error) const;
 
     size_t size() const;
+    bool dirty() const { return dirty_; } // after joining workers
 
     // Text key (path, size, mtime, percent, pattern) + fixed binary version. The
     // separator is a control character, which NTFS forbids inside file names,
@@ -54,6 +55,7 @@ public:
 
 private:
     std::string filePath_; // UTF-8
+    mutable bool dirty_ = false;
     std::unordered_map<std::string, std::array<uint8_t, 32>> map_;
 
     // Guards map_ against concurrent Lookup()/Store() from hash worker threads.

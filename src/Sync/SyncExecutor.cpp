@@ -57,7 +57,7 @@ bool EnsureParentDirs(const SyncPlan& plan, const std::wstring& dstAbs,
         error = L"percorso senza cartella: " + dstAbs;
         return false;
     }
-    return CreateDirAll(plan.destRoot, dstAbs.substr(0, slash), error, winError);
+    return CreateDirAll(plan.destRoot, dstAbs.substr(0, slash == 2 ? 3 : slash), error, winError);
 }
 
 SyncActionResult RunCopy(const SyncPlan& plan, const SyncAction& a,
@@ -103,21 +103,26 @@ SyncActionResult RunLink(const SyncPlan& plan, const SyncAction& a,
                                               chainWhy);
     }
     std::wstring err;
-    if (!EnsureParentDirs(plan, dstAbs, err)) return Fail(a.op, a.relativePath, err);
+    uint32_t code = 0;
+    const auto failure = [&](const std::wstring& message) {
+        auto result = Fail(a.op, a.relativePath, message);
+        result.winError = code;
+        result.cancelled = WasCancelled(cancel);
+        return result;
+    };
+    if (!EnsureParentDirs(plan, dstAbs, err, &code)) return failure(err);
     // Delete-first replace (documented limit): the old object is removed and
     // the new link is created from the fresh live target. If creation fails,
     // the destination stays absent with a clear error: re-running the sync
     // recreates it (the row becomes Missing). No temp-link dance: Windows
     // offers no reliable atomic link swap across symlink/junction/dir kinds.
     if (!MatchesEntry(dstAbs, a.destination) || WasCancelled(cancel))
-        return Fail(a.op, a.relativePath, L"destinazione cambiata o operazione annullata");
+        return failure(L"destinazione cambiata o operazione annullata");
     if (a.destination.present && !DeletePlannedLeaf(plan.destRoot, dstAbs, a.destination, err))
         return Fail(a.op, a.relativePath, err);
     target = RebaseLinkTargetForWrite(target, plan.sourceRoot, plan.destRoot);
-    if (!CreateLink(dstAbs, target, a.source.kind, err)) {
-        return Fail(a.op, a.relativePath,
-                    L"creazione link fallita (ripetere il confronto): " +
-                        err);
+    if (!CreateLink(dstAbs, target, a.source.kind, err, &code)) {
+        return failure(L"creazione link fallita (ripetere il confronto): " + err);
     }
     return Done(a.op, a.relativePath);
 }
@@ -134,6 +139,7 @@ SyncReport ExecutePlan(const SyncPlan& plan, const std::atomic_bool* cancel,
         const auto why = pathutil::LiveRootError(plan.sourceRoot, plan.destRoot);
         if (!why.empty()) {
             report.rootsRejected = true;
+            report.notExecuted = total;
             report.items.push_back(Fail(plan.actions.front().op, L"", why));
             report.failedCount = 1;
             return report;
@@ -144,6 +150,7 @@ SyncReport ExecutePlan(const SyncPlan& plan, const std::atomic_bool* cancel,
         if (onProgress) onProgress(done, total, rel);
     };
     const auto finishItem = [&](SyncActionResult r) {
+        r.finalDirectory = plan.actions[done].source.isDir;
         if (r.ok) ++report.doneCount;
         else if (r.skipped) ++report.skippedCount;
         else ++report.failedCount;
@@ -152,6 +159,7 @@ SyncReport ExecutePlan(const SyncPlan& plan, const std::atomic_bool* cancel,
     };
     const auto abortRemaining = [&](size_t from, bool diskFull,
                                     const std::wstring& why) {
+        report.notExecuted = total - from;
         for (size_t i = from; i < plan.actions.size(); ++i) {
             SyncActionResult r;
             r.op = plan.actions[i].op;
@@ -177,6 +185,7 @@ SyncReport ExecutePlan(const SyncPlan& plan, const std::atomic_bool* cancel,
             report.items.push_back(std::move(r));
             ++report.failedCount;
             report.diskFullAbort = true;
+            report.notExecuted = total;
             if (onProgress) onProgress(0, total, L"");
             return report;
         }
@@ -266,10 +275,7 @@ SyncReport ExecutePlan(const SyncPlan& plan, const std::atomic_bool* cancel,
             case SyncOp::DirDelete: {
                 DeleteDirOutcome o = DeleteDirGuarded(plan.destRoot, dstAbs, cancel);
                 if (o.cancelled) {
-                    SyncActionResult r = Fail(a.op, a.relativePath, o.message);
-                    r.cancelled = true;
-                    finishItem(std::move(r));
-                    abortRemaining(i + 1, /*diskFull=*/false,
+                    abortRemaining(i, /*diskFull=*/false,
                                    L"interrotta dall'utente");
                     return report;
                 }
@@ -286,11 +292,21 @@ SyncReport ExecutePlan(const SyncPlan& plan, const std::atomic_bool* cancel,
             case SyncOp::LinkReplace: {
                 SyncActionResult r =
                     RunLink(plan, a, srcAbs, dstAbs, cancel);
+                if (!r.ok && (r.cancelled || WasCancelled(cancel))) {
+                    abortRemaining(i, false, L"interrotta dall'utente");
+                    return report;
+                }
+                const bool diskFull = !r.ok && IsDiskFullCode(r.winError);
                 finishItem(std::move(r));
+                if (diskFull) {
+                    abortRemaining(i + 1, true, L"interrotta: disco pieno");
+                    return report;
+                }
                 break;
             }
         }
     }
+    report.cancelled = WasCancelled(cancel);
     if (onProgress) onProgress(total, total, L"");
     return report;
 }

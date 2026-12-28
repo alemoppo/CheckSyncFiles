@@ -373,6 +373,53 @@ TEST("session: bad CRC stops the replay at the damaged record", [] {
     for (size_t i = 0; i < loaded.journal.size(); ++i) CHECK(loaded.journal[i] == src.journal[i]);
 });
 
+TEST("session: failed context replacement protects previous journal and unrelated temp files", [] {
+    TempDir tmp;
+    const auto base = tmp.path + L"\\saved";
+    auto old = MakeRichSession();
+    std::wstring err;
+    CHECK(SaveSession(base, old, err));
+    const auto fixedTemp = JournalPath(base) + L".tmp";
+    CHECK(WriteRawBytes(fixedTemp, "mine", 4));
+    HANDLE h = CreateFileW(ContextPath(base).c_str(), GENERIC_READ, FILE_SHARE_READ,
+                           nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    auto next = old;
+    next.settings.mode = ScanMode::Presence;
+    next.journal = {MakeSeqEntry(75)};
+    const bool saved = SaveSession(base, next, err);
+    CloseHandle(h);
+    CHECK(!saved);
+    CHECK(ReadRawBytes(fixedTemp) == "mine");
+    ScanSession loaded;
+    const auto result = LoadSession(base, loaded);
+    CHECK(result.ok && !result.journalTruncated);
+    CHECK(loaded.journal == old.journal);
+    // Simulate process termination between publication of journal and context.
+    const auto ctx = ReadRawBytes(ContextPath(base));
+    CHECK(SaveSession(base, next, err));
+    CHECK(WriteRawBytes(ContextPath(base), ctx.data(), ctx.size()));
+    const auto mixed = LoadSession(base, loaded);
+    CHECK(mixed.ok && mixed.journalTruncated);
+    CHECK(loaded.journal.empty());
+});
+
+TEST("session: a legacy journal requires its entire declared prefix", [] {
+    TempDir tmp;
+    const auto base = tmp.path + L"\\legacy";
+    auto s = MakeRichSession();
+    s.schemaVersion = 2;
+    std::wstring err;
+    CHECK(SaveSession(base, s, err));
+    ScanSession loaded;
+    CHECK(LoadSession(base, loaded).ok);
+    CHECK(loaded.journal == s.journal);
+    const auto file = JournalPath(base);
+    fs::resize_file(file, fs::file_size(file) - 1);
+    auto result = LoadSession(base, loaded);
+    CHECK(result.ok && result.journalTruncated && loaded.journal.empty());
+});
+
 TEST("session: corrupt header fails, .prev fallback recovers", [] {
     TempDir tmp;
     const std::wstring dir = tmp.path;
@@ -390,6 +437,7 @@ TEST("session: corrupt header fails, .prev fallback recovers", [] {
     CHECK(o.ok);
     CHECK(o.fellBackToPrev);
     CHECK(loaded.checkpoint.seq != 99u); // previous good generation
+    CHECK(o.journalTruncated && loaded.journal.empty());
     CHECK(o.journalRecovered == loaded.journal.size());
     // Destroy the backup too: now it must fail as corrupt header.
     CHECK(WriteRawBytes(PrevPath(base), junk, sizeof(junk) - 1));

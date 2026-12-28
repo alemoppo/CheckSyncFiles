@@ -725,7 +725,7 @@ void CompareAndDiag(const std::wstring& root, size_t probeLimit) {
 } // namespace
 
 int MainImpl(int argc, wchar_t** argv) {
-    std::wstring root, genRoot;
+    std::wstring root;
     size_t gen = 0;
     bool churn = false;
     size_t probeLimit = 5;
@@ -738,8 +738,14 @@ int MainImpl(int argc, wchar_t** argv) {
         else if (a == L"--churn") churn = true;
         else { std::wcerr << L"Argomento sconosciuto: " << a << L"\n"; return 1; }
     }
-    if (root.empty()) root = L"C:\\Users\\alemo\\AppData\\Local\\Temp\\opencode_mftdiag_root";
-    if (gen == 0) gen = 5000;
+    if (gen == 0 && (churn || root.empty())) gen = 5000;
+    if (gen) {
+        root = testgen::NewStressDirectory(root);
+        if (root.empty()) {
+            std::wcerr << L"Impossibile creare una cartella di prova isolata.\n";
+            return 1;
+        }
+    }
 
     std::wprintf(L"== bv_mftdiag ==\n");
 
@@ -752,11 +758,20 @@ int MainImpl(int argc, wchar_t** argv) {
 
     if (churn) {
         for (int r = 1; r <= 3; ++r) {
-            testgen::CreateStressTree(root, gen);
+            const auto round = testgen::NewStressDirectory(root);
+            if (round.empty()) {
+                CloseHandle(g_hVol);
+                return 1;
+            }
+            testgen::CreateStressTree(round, gen);
             for (int attempt = 0; attempt < 3; ++attempt) {
                 std::error_code ec;
-                std::filesystem::remove_all(root, ec);
+                std::filesystem::remove_all(round, ec);
                 if (!ec) break;
+                if (attempt == 2) {
+                    CloseHandle(g_hVol);
+                    return 1;
+                }
             }
             std::wprintf(L"  [churn] round %d done (created+deleted)\n", r);
         }

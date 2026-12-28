@@ -6,7 +6,7 @@
 // be interrupted and resumed later. It deliberately contains no runtime state
 // (no threads, pools, handles, MatchTable, profilers, DirTiming): those are
 // rebuilt from scratch by the future resume engine and must never enter the
-// persisted format. See SessionStore.h for the BVSS v2 on-disk layout.
+// persisted format. See SessionStore.h for the BVSS v3 on-disk layout.
 //
 // JOURNAL FINALITY DISCIPLINE (read before journaling anything):
 // The journal holds results that are determined and reusable, never
@@ -38,7 +38,7 @@ namespace session {
 
 // On-disk schema version of the BVSS session format. Bumped only by an
 // explicit format change; SessionStore refuses to load newer versions.
-inline constexpr uint32_t kSchemaVersion = 2;
+inline constexpr uint32_t kSchemaVersion = 3;
 
 enum class SessionState : uint8_t {
     InProgress = 0,  // scan running; checkpoints may be in flight
@@ -119,6 +119,7 @@ struct JournalEntry {
 // decide, per journaled row, "reusable or re-verify", plus the inputs needed
 // to reconstruct the remaining work. No runtime state.
 struct ScanSession {
+    uint64_t journalGeneration = 0; // zero for legacy journals
     uint32_t schemaVersion = kSchemaVersion;
     // Opaque unique id (see GenerateSessionId). Identity semantics: a run
     // that re-saves onto the SAME base it resumed from preserves id and

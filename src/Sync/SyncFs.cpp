@@ -326,7 +326,7 @@ bool CreateDirAll(const std::wstring& root, const std::wstring& dirAbs,
     while (i < rest.size()) {
         size_t j = i;
         while (j < rest.size() && rest[j] != L'\\' && rest[j] != L'/') ++j;
-        cur += L"\\" + rest.substr(i, j - i);
+        cur = pathutil::MakeAbsolute(cur, rest.substr(i, j - i));
         if (!CreateDirectoryW(Prefixed(cur).c_str(), nullptr)) {
             const DWORD code = GetLastError();
             if (code != ERROR_ALREADY_EXISTS) {
@@ -419,9 +419,7 @@ DeleteDirOutcome DeleteDirGuarded(const std::wstring& root, const std::wstring& 
         return out;
     }
     const std::wstring nRoot = pathutil::NormalizeRoot(root);
-    const std::wstring baseRel =
-        dirAbs.size() > nRoot.size() ? dirAbs.substr(nRoot.size() + 1) : std::wstring();
-    if (baseRel.empty()) {
+    if (dirAbs.size() <= nRoot.size()) {
         out.message = L"rifiuto: la radice non si elimina.";
         return out; // never delete the root itself
     }

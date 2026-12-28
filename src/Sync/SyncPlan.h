@@ -34,6 +34,7 @@ struct SyncPlan {
     Summary summary;
     // Human-readable "skipped: reason" lines for the confirm dialog.
     std::vector<std::string> skipped;
+    std::vector<std::wstring> removedLeaves; // implicit deletions during type changes
     bool forceFlush = true; // frozen when the GUI submits a sync
 };
 

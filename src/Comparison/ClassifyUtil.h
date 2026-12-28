@@ -21,6 +21,7 @@ struct ContentCandidate {
     uint64_t sizeDest = 0;
     uint64_t srcMtime = 0; // Windows FILETIME at enumeration time
     uint64_t dstMtime = 0;
+    std::wstring sourceSpelling; // populated only for case differences
 };
 
 // Classifies a matched pair (same relative path present on both sides).

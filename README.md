@@ -1,8 +1,14 @@
 # Backup Verifier
 
-Read-only backup verifier for Windows in **C++17 + SDL3** (GUI activated from Phase 2).
-Compares two file trees (e.g. USB drive or NAS folder via SMB) to ensure they contain the same data,
-**without ever copying, modifying, or deleting anything**.
+Backup verification and synchronization for Windows in **C++17 + SDL3**.
+Comparison reads the two trees (e.g. USB drive or NAS folder via SMB).
+**GUI synchronization can replace and permanently delete files**, including on A
+for reverse actions. Check the source, destination and deletion counts before confirming.
+During a scan, synchronization or recheck, the path fields, folder pickers and
+snapshot/session loaders are locked. Editing a path afterwards keeps the previous
+results visible and exportable. Restore the original paths or run a new comparison
+to enable synchronization and rechecks again. A bare drive letter such as `D:`
+means the drive root `D:\` in the GUI and CLI.
 
 Current state: **Phases 1-5 completed** (Win32 enumeration, indexing, presence/size comparison,
 CLI, SDL3 GUI with progress and thread pool, SHA-256 for content, **NTFS MFT scanner with MFT vs Win32 benchmark,
@@ -281,7 +287,8 @@ and -/+ keys from 1% (0% = Size only) and a run-level banner when the read was a
 size, last-write time, effective verification level and the current file version
 (volume serial, file ID and Windows change time). If the version is unavailable,
 the file is read without a cache hit. Cache format v3 includes a checksum.
-Older caches are ignored and rebuilt, and corrupt caches produce a warning.
+Legacy caches are ignored and rebuilt when new hashes are available. An unreadable,
+corrupt or unrecognized cache is preserved and reported. Unchanged caches are not rewritten.
 
 A cache hit reuses the saved digest without reading the file contents again.
 Silent corruption (bit rot) that leaves the version metadata unchanged can
@@ -336,13 +343,17 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-Produced executables in `build/`:
-- `src/bv_cli.exe` — CLI verifier
-- `tests/bv_tests.exe` — test suite
-- `tests/bv_testgen.exe` — test tree generator
-- `tests/bv_mftbench.exe` — MFT correctness vs Win32 benchmark
-- `tests/bv_mftprobe.exe` — MFT/record NTFS diagnostics
-- `tests/bv_mftdiag.exe` — MFT vs Win32 comparison on real volume + probe (elevated)
+Produced executables in `build/bin/`:
+- `bv_cli.exe` — CLI verifier
+- `bv_tests.exe` — test suite
+- `bv_testgen.exe` — test tree generator
+- `bv_mftbench.exe` — MFT correctness vs Win32 benchmark
+- `bv_mftprobe.exe` — MFT/record NTFS diagnostics
+- `bv_mftdiag.exe` — MFT vs Win32 comparison on real volume + probe (elevated)
+
+For `bv_mftdiag --churn` and generated MFT benchmarks, `--root` specifies an existing
+parent for a new test directory. Use a disposable local directory outside backup trees.
+The churn cycles delete only newly created test subdirectories.
 
 #### SDL3 GUI (Phase 2)
 
@@ -354,7 +365,8 @@ cmake -S . -B build_gui -G Ninja -DCMAKE_BUILD_TYPE=Release `
 cmake --build build_gui
 ```
 
-GUI executable: `build_gui/src/bv_gui.exe`. At startup the GUI must find the SDL DLLs: add
+GUI executable: `build_gui/bin/bv_gui.exe`. The packaged `bin/` used by the profiling
+scripts is updated separately. At startup the GUI must find the SDL DLLs: add
 `C:\msys64\mingw64\bin` to PATH or copy them next to the `.exe`.
 
 The GUI runs the scan on a separate thread, shows progress, progress bar, AVVIA / PAUSA / SNAPSHOT /
@@ -416,8 +428,9 @@ snapshot.
 checking it only affects future runs. The setting stays checked until you clear it.
 Normal comparisons, including those using a loaded snapshot, request sleep
 even with file errors or unreadable subfolders. Unreadable subfolders still
-block synchronization. If they prevent saving a snapshot or resuming a scan,
-the failed operation does not trigger sleep. Syncs also
+block synchronization. A snapshot capture requests sleep even when listing,
+hashing or writing the snapshot fails. An unsuccessful capture leaves any previous
+snapshot intact. An incomplete resume due to unreadable folders still prevents sleep. Syncs also
 request sleep after failed actions or a disk-full stop. Manual cancellation,
 aborted scans, rejected roots, empty plans and individual rechecks do not
 trigger sleep. The sync summary appears after waking.
@@ -519,10 +532,20 @@ bv_cli --source <path> --dest <path> [--mode presence|size|content]
 Exit codes: `0` for a completed run (comparison differences are reported in the results),
 `1` for invalid arguments (including identical or nested roots), `2` for an incomplete
 scan or an unreachable root, and `3` for failure to
-write a requested export, snapshot or session after a completed scan.
+write a requested export, snapshot or session after a completed scan, or a cache error.
 
-Sessions use schema 2 to record file versions for Content verification.
-Schema 1 sessions still load, and Content verdicts without the required
+Use distinct file paths outside both live trees for exports, caches, snapshots and
+sessions, including `.bvj` and `.bvss.prev` sidecars. Overlapping outputs are rejected
+with code `1`. A resume may update its own session. Content snapshot capture fails
+if a regular file cannot be hashed, preserving any previous snapshot. For offline
+comparison of a metadata-only snapshot, JSON records `mode_requested`,
+`mode_effective` and `degraded`. `complete` describes scan completion; `verify.mode`
+under `slowest_dirs` is `none` when content verification is disabled.
+
+New sessions use schema 3: a common generation links each journal record to its
+context. A mismatch forces re-verification. Versions predating schema 3 cannot
+read new sessions. Schema 1 and 2 sessions still load with a verified journal prefix,
+and Content verdicts without the required
 version evidence are reverified when resumed. If the initial enumeration
 is incomplete, the resume stops. If an unreadable subtree is found only
 during the second pass, earlier rows outside that subtree can still be reused
@@ -574,8 +597,10 @@ bv_testgen <root> [--fixture] [--differing] [--stress N] [--large MB]
 
 Run `ctest --test-dir build -V` to see individual results. `bv_tests` reports
 passed/executed, failures, skips and total registrations. Check `[SKIP]` lines:
-raw MFT tests need an elevated process on NTFS, and some link or ACL tests
-depend on Windows privileges. CTest reports the executable as one test.
+raw MFT tests need an elevated process on NTFS. Symbolic link tests require
+permission to create symlinks (e.g. Developer Mode or an elevated process).
+ACL tests probe for the expected denial before checking the application.
+CTest runs the unit suite and CLI regression script separately.
 
 ## Structure
 

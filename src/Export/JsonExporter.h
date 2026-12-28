@@ -25,7 +25,8 @@ namespace exporting {
 // Returns false and fills `error` when the file could not be created/written.
 bool WriteJson(const std::wstring& filePath, const ResultSet& result,
                const profiling::DirTimingReport& timing, uint64_t hashCacheHits,
-               const VerifyInfo& verify, std::wstring& error);
+               const VerifyInfo& verify, std::wstring& error,
+               ScanMode requested = ScanMode::Content, ScanMode effective = ScanMode::Content);
 
 } // namespace exporting
 } // namespace bv

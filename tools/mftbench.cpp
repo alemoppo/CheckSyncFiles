@@ -106,8 +106,8 @@ int MainImpl(int argc, wchar_t** argv) {
     }
 
     if (gen > 0) {
-        const std::wstring tmp = L"C:\\Users\\alemo\\AppData\\Local\\Temp\\bv_mftbench_gen";
-        if (root.empty()) root = tmp;
+        root = testgen::NewStressDirectory(root);
+        if (root.empty()) return 1;
         testgen::CreateStressTree(root, gen);
     }
     if (root.empty()) {

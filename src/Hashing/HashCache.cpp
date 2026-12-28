@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <fstream>
+#include <filesystem>
 #include <mutex>
 
 #include "Filesystem/AtomicOutput.h"
@@ -52,7 +53,10 @@ HashCache::HashCache(const std::wstring& filePath, std::wstring& error) {
 
     std::ifstream in(pathutil::AddLongPathPrefix(filePath).c_str(), std::ios::binary);
     if (!in) {
-        error.clear(); // missing cache is not an error
+        std::error_code ec;
+        if (std::filesystem::exists(std::filesystem::path(filePath), ec) || ec)
+            error = L"Cache non accessibile, file preservato: " + filePath;
+        else error.clear();
         return;
     }
 
@@ -67,7 +71,7 @@ HashCache::HashCache(const std::wstring& filePath, std::wstring& error) {
         return;
     }
     if (!in || magic != kMagic || version != kCacheVersion || count > kMaxEntries) {
-        error = L"cache hash non valida (verra ricreata): " + filePath;
+        error = L"Cache non riconosciuta, file preservato: " + filePath;
         return;
     }
 
@@ -97,7 +101,7 @@ HashCache::HashCache(const std::wstring& filePath, std::wstring& error) {
     in.read(reinterpret_cast<char*>(&stored), sizeof stored);
     if (corrupt || !in || stored != (crc ^ 0xFFFFFFFFu) || in.peek() != EOF) {
         map_.clear();
-        error = L"cache hash danneggiata (verra ricreata): " + filePath;
+        error = L"Cache danneggiata, file preservato: " + filePath;
     } else {
         error.clear();
     }
@@ -120,6 +124,7 @@ void HashCache::Store(const std::wstring& absPath, uint64_t size, uint64_t mtime
     auto key = MakeKey(absPath, size, mtime, effPercent, effPattern, version);
     std::lock_guard<std::mutex> lock(mutex_);
     map_[std::move(key)] = digest;
+    dirty_ = true;
 }
 
 size_t HashCache::size() const {
@@ -157,7 +162,9 @@ bool HashCache::Save(std::wstring& error) const {
     }
     crc ^= 0xFFFFFFFFu;
     out.write(reinterpret_cast<const char*>(&crc), sizeof crc);
-    return output.commit(error);
+    if (!output.commit(error)) return false;
+    dirty_ = false;
+    return true;
 }
 
 } // namespace hashing

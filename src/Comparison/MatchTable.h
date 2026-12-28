@@ -178,12 +178,24 @@ public:
     // against concurrent inserts; call after both workers have finished.
     std::vector<std::pair<int, FileEntry>> remaining() const {
         std::vector<std::pair<int, FileEntry>> out;
+        out.reserve(pendingCount());
         for (size_t i = 0; i < shardCount_; ++i) {
             const auto& map = shards_[i].map;
-            out.reserve(out.size() + map.size());
             for (const auto& kv : map) out.emplace_back(kv.second.side, kv.second.entry);
         }
         return out;
+    }
+
+    // Both producers have joined. Keep the final progress gauges, release
+    // each shard as soon as its unmatched entries have been consumed.
+    template<class Consumer>
+    void drain(Consumer consume) {
+        for (size_t i = 0; i < shardCount_; ++i) {
+            auto& map = shards_[i].map;
+            for (auto& kv : map) consume(kv.second.side, std::move(kv.second.entry));
+            map.clear();
+            map.rehash(0);
+        }
     }
 
     uint64_t pendingCount() const { return pending_.load(std::memory_order_relaxed); }

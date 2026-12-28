@@ -249,8 +249,9 @@ SingleVerifyOutcome VerifySingleFile(const SingleVerifyRequest& req) {
     r.mtimeSource = a.mtime;
     r.sizeDest = b.size;
     r.mtimeDest = b.mtime;
-    r.isDirectory = false;
-    if (req.mode == ScanMode::Content && req.verify.percent < 100) {
+    r.resolution = FileResult::Resolution::Matched;
+    r.isDirectory = a.isDirectory;
+    if (!a.isDirectory && req.mode == ScanMode::Content && req.verify.percent < 100) {
         const partial::PartialReadPlan plan = partial::ComputePartialReadPlan(
             a.size, req.verify.percent, req.verify.pattern);
         const partial::EffectiveVerify eff =
@@ -310,9 +311,10 @@ bool ApplySingleResult(ResultSet& set, const FileResult& fresh) {
             // Retiring a row converges it: a replaced/copied path becomes a
             // matched pair (counted), a deleted Extra path becomes absent
             // (only the Extra counter drops, nothing is "identical").
-            if (oldStatus != Status::Extra) {
+            if (fresh.resolution == FileResult::Resolution::Matched)
+                bumpStatus(fresh.status, +1, fresh.isDirectory);
+            else if (fresh.resolution == FileResult::Resolution::Unspecified && oldStatus != Status::Extra)
                 bumpStatus(fresh.status, +1, oldIsDir);
-            }
             set.problems.erase(set.problems.begin() + static_cast<ptrdiff_t>(i));
         } else {
             bumpStatus(fresh.status, +1, fresh.isDirectory);
@@ -394,9 +396,10 @@ size_t ApplySingleResults(ResultSet& set, const std::vector<FileResult>& fresh) 
             // Retiring a row converges it: a replaced/copied path becomes a
             // matched pair (counted), a deleted Extra path becomes absent
             // (only the Extra counter drops, nothing is "identical").
-            if (oldStatus != Status::Extra) {
+            if (f.resolution == FileResult::Resolution::Matched)
+                bumpStatus(f.status, +1, f.isDirectory);
+            else if (f.resolution == FileResult::Resolution::Unspecified && oldStatus != Status::Extra)
                 bumpStatus(f.status, +1, oldIsDir);
-            }
             retired[i] = 1;
             retiredCount += 1;
             it->second.next += 1; // row gone: next fresh matches the next row

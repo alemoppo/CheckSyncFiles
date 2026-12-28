@@ -51,7 +51,7 @@ bool ParseReparsePayload(const uint8_t* data, size_t bytes, bool isDirectory,
 // SeCreateSymbolicLinkPrivilege or Developer Mode; failures are reported
 // in `error`, never thrown.
 bool CreateLink(const std::wstring& linkPath, const std::wstring& target, ReparseKind kind,
-                std::wstring& error);
+                std::wstring& error, uint32_t* winError = nullptr);
 
 // Deletes a link itself, never its target: DeleteFileW for file symlinks,
 // RemoveDirectoryW for directory symlinks and junctions.
